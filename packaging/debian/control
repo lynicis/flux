@@ -1,0 +1,18 @@
+Source: flux
+Section: devel
+Priority: optional
+Maintainer: Emre Sırmalı <lynicis@protonmail.com>
+Build-Depends: debhelper-compat (= 13), cargo, rustc, pkg-config
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+Homepage: https://github.com/lynicis/flux
+Vcs-Git: https://github.com/lynicis/flux.git
+Vcs-Browser: https://github.com/lynicis/flux
+
+Package: flux
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: native Flutter package manager and script runner
+ flux resolves Flutter/Dart dependencies directly against pub.dev,
+ writes a pub-compatible pubspec.lock and .dart_tool/package_config.json,
+ and runs named scripts from flux.yaml without invoking the pub tool.

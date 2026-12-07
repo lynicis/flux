@@ -1,0 +1,236 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+          - target: aarch64-apple-darwin
+            os: macos-14
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          out="flux-${version}-${{ matrix.target }}"
+          mkdir -p "dist/$out"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp "target/${{ matrix.target }}/release/flux.exe" "dist/$out/"
+            (cd dist && 7z a -bso0 "$out.zip" "$out")
+          else
+            cp "target/${{ matrix.target }}/release/flux" "dist/$out/"
+            tar -C dist -czf "dist/$out.tar.gz" "$out"
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" --generate-notes --verify-tag
+
+  homebrew:
+    needs: release
+    runs-on: ubuntu-latest
+    env:
+      PACKAGES_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download release assets
+        if: env.PACKAGES_TOKEN != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "${GITHUB_REF_NAME}" --dir dist --repo "${GITHUB_REPOSITORY}"
+      - name: Render formula
+        if: env.PACKAGES_TOKEN != ''
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          sha() { sha256sum "dist/flux-${version}-$1.tar.gz" | cut -d' ' -f1; }
+          sed \
+            -e "s/__VERSION__/${version}/g" \
+            -e "s/__SHA_AARCH64_APPLE_DARWIN__/$(sha aarch64-apple-darwin)/g" \
+            -e "s/__SHA_X86_64_APPLE_DARWIN__/$(sha x86_64-apple-darwin)/g" \
+            -e "s/__SHA_AARCH64_LINUX__/$(sha aarch64-unknown-linux-gnu)/g" \
+            -e "s/__SHA_X86_64_LINUX__/$(sha x86_64-unknown-linux-gnu)/g" \
+            packaging/homebrew/flux-cli.rb > flux-cli.rb
+      - name: Push to homebrew-tap
+        if: env.PACKAGES_TOKEN != ''
+        run: |
+          git clone --depth 1 "https://x-access-token:${PACKAGES_TOKEN}@github.com/lynicis/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cp flux-cli.rb tap/Formula/flux-cli.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/flux-cli.rb
+          git diff --cached --quiet || git commit -m "flux-cli ${GITHUB_REF_NAME}"
+          git push
+
+  scoop:
+    needs: release
+    runs-on: ubuntu-latest
+    env:
+      PACKAGES_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download release assets
+        if: env.PACKAGES_TOKEN != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "${GITHUB_REF_NAME}" --dir dist --repo "${GITHUB_REPOSITORY}"
+      - name: Render manifest
+        if: env.PACKAGES_TOKEN != ''
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          sha=$(sha256sum "dist/flux-${version}-x86_64-pc-windows-msvc.zip" | cut -d' ' -f1)
+          sed -e "s/__VERSION__/${version}/g" -e "s/__SHA256_WINDOWS__/${sha}/g" \
+            packaging/scoop/flux.json > flux.json
+      - name: Push to scoop-bucket
+        if: env.PACKAGES_TOKEN != ''
+        run: |
+          git clone --depth 1 "https://x-access-token:${PACKAGES_TOKEN}@github.com/lynicis/scoop-bucket.git" bucket
+          cp flux.json bucket/flux.json
+          cd bucket
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add flux.json
+          git diff --cached --quiet || git commit -m "flux ${GITHUB_REF_NAME}"
+          git push
+
+  chocolatey:
+    needs: release
+    runs-on: windows-latest
+    env:
+      CHOCO_API_KEY: ${{ secrets.CHOCO_API_KEY }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download release assets
+        if: env.CHOCO_API_KEY != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download $env:GITHUB_REF_NAME --dir dist --repo $env:GITHUB_REPOSITORY
+      - name: Pack and push
+        if: env.CHOCO_API_KEY != ''
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          $sha = (Get-FileHash "dist/flux-$version-x86_64-pc-windows-msvc.zip" -Algorithm SHA256).Hash.ToLower()
+          $stage = "choco/flux-cli"
+          New-Item -ItemType Directory -Force "$stage/tools" | Out-Null
+          (Get-Content packaging/chocolatey/flux-cli.nuspec) -replace '__VERSION__', $version | Set-Content "$stage/flux-cli.nuspec"
+          (Get-Content packaging/chocolatey/tools/chocolateyinstall.ps1) `
+            -replace '__VERSION__', $version `
+            -replace '__SHA256_WINDOWS__', $sha | Set-Content "$stage/tools/chocolateyinstall.ps1"
+          choco pack "$stage/flux-cli.nuspec" --outputdirectory dist
+          choco push "dist/flux-cli.$version.nupkg" --source https://push.chocolatey.org/ --api-key $env:CHOCO_API_KEY
+
+  ppa:
+    needs: release
+    runs-on: ubuntu-latest
+    env:
+      GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+      GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+      SERIES: resolute
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Install packaging tools
+        if: env.GPG_PRIVATE_KEY != ''
+        run: sudo apt-get update && sudo apt-get install -y dpkg-dev debhelper dput
+      - name: Build and upload source package
+        if: env.GPG_PRIVATE_KEY != ''
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          work="$RUNNER_TEMP/ppa"
+          stage="$work/flux-$version"
+          mkdir -p "$stage"
+          git archive "$GITHUB_REF_NAME" | tar -x -C "$stage"
+
+          # Launchpad builders have no network access, so vendor the crates.
+          cd "$stage"
+          mkdir -p .cargo
+          cargo vendor --locked vendor > .cargo/config.toml
+
+          # The orig tarball must not contain debian/.
+          cd "$work"
+          tar -czf "flux_${version}.orig.tar.gz" "flux-${version}"
+          cp -a "$GITHUB_WORKSPACE/packaging/debian" "$stage/debian"
+          chmod +x "$stage/debian/rules"
+          sed -i \
+            -e "s/__VERSION__/${version}/g" \
+            -e "s/__SERIES__/${SERIES}/g" \
+            -e "s/__DATE__/$(date -R)/g" \
+            "$stage/debian/changelog"
+
+          mkdir -p ~/.gnupg && chmod 700 ~/.gnupg
+          printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+          keyid=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/{print $10; exit}')
+          if [ -n "${GPG_PASSPHRASE:-}" ]; then
+            mkdir -p "$work/bin"
+            # shellcheck disable=SC2016 # $GPG_PASSPHRASE is expanded by the wrapper, not here
+            printf '%s\n' '#!/bin/sh' 'exec /usr/bin/gpg --batch --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" "$@"' > "$work/bin/gpg"
+            chmod +x "$work/bin/gpg"
+            export PATH="$work/bin:$PATH"
+          fi
+
+          cd "$stage"
+          dpkg-buildpackage -S -sa -d -k"$keyid"
+          dput ppa:lynicis/flux "$work/flux_${version}-1~${SERIES}1_source.changes"
+
+  crates:
+    needs: release
+    runs-on: ubuntu-latest
+    env:
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo publish
+        if: env.CARGO_REGISTRY_TOKEN != ''
+        run: cargo publish --locked
