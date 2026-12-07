@@ -25,6 +25,7 @@ pub struct Candidate {
     pub dir: Option<PathBuf>,
     pub archive_url: Option<String>,
     pub archive_sha256: Option<String>,
+    pub retracted: bool,
     pub resolved_ref: Option<String>,
 }
 
@@ -89,6 +90,7 @@ struct PubGrubProvider<'a, P: Provider> {
     root_dir: PathBuf,
     overrides: BTreeMap<String, Dependency>,
     sources: RefCell<BTreeMap<String, Source>>,
+    root_sources: RefCell<BTreeMap<String, Source>>,
     candidates: RefCell<BTreeMap<String, Vec<Candidate>>>,
     chosen: RefCell<BTreeMap<(String, Version), Candidate>>,
     root_deps: RefCell<DependencyConstraints<String, Ranges<Version>>>,
@@ -100,7 +102,7 @@ impl<'a, P: Provider> PubGrubProvider<'a, P> {
         let mut deps = Vec::new();
         for map in [&self.root.dependencies, &self.root.dev_dependencies] {
             for (name, dep) in map {
-                deps.push(self.register(name, dep, Some(&self.root_dir))?);
+                deps.push(self.register(name, dep, Some(&self.root_dir), true)?);
             }
         }
         *self.root_deps.borrow_mut() = DependencyConstraints::from_iter(deps);
@@ -112,31 +114,39 @@ impl<'a, P: Provider> PubGrubProvider<'a, P> {
         name: &str,
         dep: &Dependency,
         parent_dir: Option<&Path>,
+        from_root: bool,
     ) -> Result<(String, Ranges<Version>)> {
         let mut dep = dep.clone();
+        let mut parent_dir = parent_dir;
         if let Some(overridden) = self.overrides.get(name) {
             dep = overridden.clone();
+            // Root overrides are resolved against the root package, whatever
+            // package required them.
+            parent_dir = Some(&self.root_dir);
         }
         let source = normalize_source(&dep.source, parent_dir)?;
-        if let Source::Sdk { sdk } = &source
-            && self.sdk.package(name).is_none()
-        {
-            bail!("`{name}` requires the {sdk} SDK, but it was not found");
-        }
-        {
-            let mut sources = self.sources.borrow_mut();
-            match sources.get(name) {
-                Some(existing) if !same_source(existing, &source) => bail!(
-                    "`{name}` is required from conflicting sources: {} and {}",
-                    existing.label(),
-                    source.label()
-                ),
-                Some(_) => {}
-                None => {
-                    sources.insert(name.to_string(), source);
-                }
+        if let Source::Sdk { sdk } = &source {
+            if sdk != "flutter" {
+                bail!("`{name}` requires the unsupported SDK `{sdk}`");
+            }
+            if self.sdk.package(name).is_none() {
+                bail!("`{name}` requires the {sdk} SDK, but it was not found");
             }
         }
+        if from_root {
+            self.root_sources
+                .borrow_mut()
+                .insert(name.to_string(), source.clone());
+        } else if let Some(root_source) = self.root_sources.borrow().get(name)
+            && !same_source(root_source, &source)
+        {
+            // The root's source wins; make this version unavailable so the
+            // solver backtracks to one that agrees with the root.
+            return Ok((name.to_string(), Ranges::empty()));
+        }
+        // For transitive-only choices the latest registration wins, so a
+        // source recorded by a rejected version cannot poison a later one.
+        self.sources.borrow_mut().insert(name.to_string(), source);
         Ok((name.to_string(), constraint_range(&dep.constraint)))
     }
 
@@ -183,6 +193,7 @@ impl<'a, P: Provider> PubGrubProvider<'a, P> {
                     dir: Some(package.root.clone()),
                     archive_url: None,
                     archive_sha256: None,
+                    retracted: false,
                     resolved_ref: None,
                 }]
             }
@@ -227,13 +238,21 @@ impl<'a, P: Provider> PubGrubProvider<'a, P> {
         );
 
         let compatible = |candidate: &Candidate| {
+            if !range.contains(&candidate.version) || !self.sdk.supports(&candidate.pubspec) {
+                return false;
+            }
+            // Retracted releases only stay selectable when locked or pinned.
+            !candidate.retracted || range == &Ranges::singleton(candidate.version.clone())
+        };
+
+        let locked_compatible = |candidate: &Candidate| {
             range.contains(&candidate.version) && self.sdk.supports(&candidate.pubspec)
         };
 
         if let Some(locked) = self.locked.get(name)
             && let Some(candidate) = ordered
                 .iter()
-                .find(|candidate| &candidate.version == locked && compatible(candidate))
+                .find(|candidate| &candidate.version == locked && locked_compatible(candidate))
         {
             self.chosen.borrow_mut().insert(
                 (name.to_string(), candidate.version.clone()),
@@ -264,7 +283,7 @@ impl<'a, P: Provider> PubGrubProvider<'a, P> {
         let candidate = self.candidate_for(name, version)?;
         let mut deps = Vec::new();
         for (dep_name, dep) in &candidate.pubspec.dependencies {
-            deps.push(self.register(dep_name, dep, candidate.dir.as_deref())?);
+            deps.push(self.register(dep_name, dep, candidate.dir.as_deref(), false)?);
         }
         Ok(Dependencies::Available(DependencyConstraints::from_iter(
             deps,
@@ -393,6 +412,7 @@ impl<'a, P: Provider> Resolver<'a, P> {
             root_dir: self.root_dir.clone(),
             overrides: self.overrides.clone(),
             sources: RefCell::new(BTreeMap::new()),
+            root_sources: RefCell::new(BTreeMap::new()),
             candidates: RefCell::new(BTreeMap::new()),
             chosen: RefCell::new(BTreeMap::new()),
             root_deps: RefCell::new(DependencyConstraints::default()),
@@ -449,6 +469,8 @@ impl<'a, P: Provider> Resolver<'a, P> {
             );
         }
 
+        validate_sources(root, &packages, &self.root_dir, &self.overrides)?;
+
         let mut dart = Bounds::default();
         let mut flutter = Bounds::default();
         let mut any_flutter = false;
@@ -481,14 +503,23 @@ impl<'a, P: Provider> Resolver<'a, P> {
 
 fn normalize_source(source: &Source, parent_dir: Option<&Path>) -> Result<Source> {
     match source {
-        Source::Path { path } if Path::new(path).is_relative() => {
-            let parent = parent_dir.with_context(|| {
-                format!(
-                    "`{path}` is a path dependency of a hosted package, which pub does not allow"
-                )
-            })?;
+        Source::Path { path } => {
+            let path = Path::new(path);
+            let joined = if path.is_relative() {
+                let parent = parent_dir.with_context(|| {
+                    format!(
+                        "`{}` is a path dependency of a hosted package, which pub does not allow",
+                        path.display()
+                    )
+                })?;
+                parent.join(path)
+            } else {
+                path.to_path_buf()
+            };
+            // Canonicalize so `/app/../shared` and `/shared` compare equal.
+            let canonical = std::fs::canonicalize(&joined).unwrap_or(joined);
             Ok(Source::Path {
-                path: parent.join(path).to_string_lossy().into_owned(),
+                path: canonical.to_string_lossy().into_owned(),
             })
         }
         other => Ok(other.clone()),
@@ -536,6 +567,42 @@ fn normalize_host(url: &Option<String>) -> Option<String> {
     }
 }
 
+/// Re-check every requirement against the concrete final graph so a genuine
+/// source conflict fails instead of being silently rewritten by last-wins.
+fn validate_sources(
+    root: &Pubspec,
+    packages: &BTreeMap<String, ResolvedPackage>,
+    root_dir: &Path,
+    overrides: &BTreeMap<String, Dependency>,
+) -> Result<()> {
+    let check = |name: &str, dep: &Dependency, parent: Option<&Path>| -> Result<()> {
+        let (dep, parent) = match overrides.get(name) {
+            Some(overridden) => (overridden, Some(root_dir)),
+            None => (dep, parent),
+        };
+        let source = normalize_source(&dep.source, parent)?;
+        if let Some(package) = packages.get(name)
+            && !same_source(&source, &package.source)
+        {
+            bail!(
+                "`{name}` is required from conflicting sources: {} and {}",
+                package.source.label(),
+                source.label()
+            );
+        }
+        Ok(())
+    };
+    for (name, dep) in root.dependencies.iter().chain(root.dev_dependencies.iter()) {
+        check(name, dep, Some(root_dir))?;
+    }
+    for package in packages.values() {
+        for (name, dep) in &package.pubspec.dependencies {
+            check(name, dep, package.dir.as_deref())?;
+        }
+    }
+    Ok(())
+}
+
 pub fn format_bounds(bounds: &Bounds) -> Option<String> {
     let mut parts = Vec::new();
     if let Some((v, inclusive)) = &bounds.lower {
@@ -577,6 +644,7 @@ mod tests {
                             dir: None,
                             archive_url: None,
                             archive_sha256: None,
+                            retracted: false,
                             resolved_ref: None,
                         }
                     })
@@ -758,6 +826,86 @@ mod tests {
         )
         .unwrap();
         assert_eq!(res.packages["a"].version.to_string(), "2.0.0-beta.1");
+    }
+
+    #[test]
+    fn excludes_retracted_versions_unless_locked() {
+        let (_guard, sdk) = fake_sdk();
+        let mut provider = FakeProvider::new(&[("a", &[("1.0.0", ""), ("1.1.0", "")])]);
+        provider.packages.get_mut("a").unwrap()[1].retracted = true;
+        let root = "name: root\ndependencies:\n  a: any\n";
+        let res = resolve(&mut provider, &sdk, root, &[]).unwrap();
+        assert_eq!(res.packages["a"].version.to_string(), "1.0.0");
+
+        let res = resolve(&mut provider, &sdk, root, &[("a", "1.1.0")]).unwrap();
+        assert_eq!(res.packages["a"].version.to_string(), "1.1.0");
+    }
+
+    #[test]
+    fn backtracks_when_a_transitive_source_conflicts_with_the_root() {
+        let (_guard, sdk) = fake_sdk();
+        let mut provider = FakeProvider::new(&[
+            (
+                "a",
+                &[
+                    ("1.0.0", ""),
+                    (
+                        "2.0.0",
+                        "dependencies:\n  x: {hosted: https://my.pub, version: ^1.0.0}\n",
+                    ),
+                ],
+            ),
+            ("x", &[("1.0.0", "")]),
+        ]);
+        let res = resolve(
+            &mut provider,
+            &sdk,
+            "name: root\ndependencies:\n  a: any\n  x: ^1.0.0\n",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(res.packages["a"].version.to_string(), "1.0.0");
+    }
+
+    #[test]
+    fn rejects_unsupported_sdk_names() {
+        let (_guard, sdk) = fake_sdk();
+        let mut provider = FakeProvider::new(&[]);
+        let err = resolve(
+            &mut provider,
+            &sdk,
+            "name: root\ndependencies:\n  a: {sdk: othertool}\n",
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unsupported SDK"), "{err}");
+    }
+
+    #[test]
+    fn canonicalizes_path_sources_for_comparison() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("app")).unwrap();
+        std::fs::create_dir(dir.path().join("shared")).unwrap();
+        let relative = normalize_source(
+            &Source::Path {
+                path: "../shared".into(),
+            },
+            Some(&dir.path().join("app")),
+        )
+        .unwrap();
+        let absolute = normalize_source(
+            &Source::Path {
+                path: dir
+                    .path()
+                    .join("shared")
+                    .to_string_lossy()
+                    .into_owned(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(relative, absolute);
     }
 
     #[test]

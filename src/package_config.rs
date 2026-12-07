@@ -39,8 +39,8 @@ pub fn write(
     let mut packages = Vec::with_capacity(resolution.packages.len() + 1);
     for (name, package) in &resolution.packages {
         let dir = match &package.source {
-            Source::Hosted { .. } => cache
-                .hosted_cached(name, &package.version.to_string())
+            Source::Hosted { url } => cache
+                .hosted_cached(name, &package.version.to_string(), url.as_deref())
                 .or_else(|| package.dir.clone())
                 .with_context(|| {
                     format!(

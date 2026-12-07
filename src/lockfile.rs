@@ -4,7 +4,7 @@ use crate::pubspec::Source;
 use crate::resolver::Resolution;
 use crate::version::Version;
 use anyhow::{Context, Result, bail};
-use serde_yaml_ng::Value;
+use serde_norway::Value;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
@@ -70,8 +70,8 @@ impl Lockfile {
                 return Err(error).with_context(|| format!("reading {}", path.display()));
             }
         };
-        let value: Value = serde_yaml_ng::from_str(&text)
-            .with_context(|| format!("parsing {}", path.display()))?;
+        let value: Value =
+            serde_norway::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         Ok(Some(Self::from_value(&value)?))
     }
 
@@ -233,8 +233,8 @@ fn render_description(out: &mut String, source: &LockSource) {
         } => {
             out.push_str("    description:\n");
             out.push_str(&format!(
-                "      path: \"{}\"\n",
-                path.as_deref().unwrap_or(".")
+                "      path: {}\n",
+                plain_or_quoted(path.as_deref().unwrap_or("."))
             ));
             if let Some(reference) = reference {
                 out.push_str(&format!("      ref: {}\n", plain_or_quoted(reference)));
@@ -246,7 +246,7 @@ fn render_description(out: &mut String, source: &LockSource) {
         }
         LockSource::Path { path, relative } => {
             out.push_str("    description:\n");
-            out.push_str(&format!("      path: \"{path}\"\n"));
+            out.push_str(&format!("      path: {}\n", plain_or_quoted(path)));
             out.push_str(&format!(
                 "      relative: {}\n",
                 if *relative { "true" } else { "false" }
@@ -254,7 +254,7 @@ fn render_description(out: &mut String, source: &LockSource) {
         }
         LockSource::Other { description, .. } => {
             out.push_str("    description:\n");
-            match serde_yaml_ng::to_string(description) {
+            match serde_norway::to_string(description) {
                 Ok(text) => {
                     for line in text.lines() {
                         out.push_str(&format!("      {line}\n"));
@@ -425,7 +425,7 @@ sdks:
 
     #[test]
     fn parses_lockfiles() {
-        let value: Value = serde_yaml_ng::from_str(LOCK).unwrap();
+        let value: Value = serde_norway::from_str(LOCK).unwrap();
         let lock = Lockfile::from_value(&value).unwrap();
         assert_eq!(lock.packages.len(), 3);
         assert_eq!(lock.packages["async"].version.to_string(), "2.13.1");
@@ -458,13 +458,34 @@ sdks:
 
     #[test]
     fn round_trips_rendered_lockfiles() {
-        let value: Value = serde_yaml_ng::from_str(LOCK).unwrap();
+        let value: Value = serde_norway::from_str(LOCK).unwrap();
         let lock = Lockfile::from_value(&value).unwrap();
         let rendered = lock.render();
-        let reparsed = Lockfile::from_value(&serde_yaml_ng::from_str(&rendered).unwrap()).unwrap();
+        let reparsed = Lockfile::from_value(&serde_norway::from_str(&rendered).unwrap()).unwrap();
         assert_eq!(lock, reparsed);
         assert!(rendered.contains("  flutter:\n    dependency: \"direct main\"\n    description: flutter\n    source: sdk\n    version: \"0.0.0\"\n"));
         assert!(rendered.contains("      relative: true\n"));
+    }
+
+    #[test]
+    fn round_trips_paths_with_backslashes() {
+        let mut lock = Lockfile::default();
+        lock.packages.insert(
+            "local".into(),
+            LockedPackage {
+                name: "local".into(),
+                version: Version::parse("1.0.0").unwrap(),
+                dependency: Some("direct main".into()),
+                source: LockSource::Path {
+                    path: "../p\\ath".into(),
+                    relative: true,
+                },
+            },
+        );
+        let rendered = lock.render();
+        let reparsed =
+            Lockfile::from_value(&serde_norway::from_str(&rendered).unwrap()).unwrap();
+        assert_eq!(lock, reparsed);
     }
 
     #[test]
@@ -486,7 +507,7 @@ sdks:
     #[test]
     fn writes_lockfile_to_disk() {
         let dir = tempfile::tempdir().unwrap();
-        let value: Value = serde_yaml_ng::from_str(LOCK).unwrap();
+        let value: Value = serde_norway::from_str(LOCK).unwrap();
         let lock = Lockfile::from_value(&value).unwrap();
         let path = dir.path().join("pubspec.lock");
         lock.write(&path).unwrap();

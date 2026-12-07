@@ -35,8 +35,12 @@ impl Sdk {
     }
 
     pub fn from_flutter_root(root: &Path) -> Result<Self> {
-        let dart_version = read_dart_version(root)
-            .with_context(|| format!("could not read the Dart version from {}", root.display()))?;
+        let dart_version = read_flutter_dart_version(root).with_context(|| {
+            format!(
+                "could not read the bundled Dart version from {}",
+                root.join("bin/cache/dart-sdk/version").display()
+            )
+        })?;
         let flutter_version = read_flutter_version(root);
         let mut packages = BTreeMap::new();
         for dir in [root.join("packages"), root.join("bin/cache/pkg")] {
@@ -76,7 +80,7 @@ impl Sdk {
             .parent()
             .and_then(Path::parent)
             .context("unexpected dart executable layout")?;
-        let dart_version = read_dart_version(root)
+        let dart_version = read_standalone_dart_version(root)
             .with_context(|| format!("could not read the Dart version from {}", root.display()))?;
         Ok(Self {
             flutter_root: None,
@@ -194,9 +198,16 @@ fn language_version(constraint: &VersionConstraint) -> (u64, u64) {
     }
 }
 
-fn read_dart_version(root: &Path) -> Result<Version> {
-    let text = std::fs::read_to_string(root.join("bin/cache/dart-sdk/version"))
-        .or_else(|_| std::fs::read_to_string(root.join("version")))?;
+/// A Flutter checkout keeps the Dart version in its bundled SDK, never in the
+/// Flutter root's own `version` file.
+fn read_flutter_dart_version(root: &Path) -> Result<Version> {
+    let text = std::fs::read_to_string(root.join("bin/cache/dart-sdk/version"))?;
+    Version::parse(text.trim())
+}
+
+/// A standalone Dart SDK keeps `version` at its root.
+fn read_standalone_dart_version(root: &Path) -> Result<Version> {
+    let text = std::fs::read_to_string(root.join("version"))?;
     Version::parse(text.trim())
 }
 
@@ -280,6 +291,15 @@ mod tests {
         assert!(sdk.package("flutter").is_some());
         assert!(sdk.package("sky_engine").is_some());
         assert!(sdk.package("flutter_test").is_some());
+    }
+
+    #[test]
+    fn flutter_dart_version_never_uses_the_flutter_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("bin/cache")).unwrap();
+        std::fs::write(root.join("version"), "3.50.2\n").unwrap();
+        assert!(Sdk::from_flutter_root(root).is_err());
     }
 
     #[test]

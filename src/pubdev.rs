@@ -16,6 +16,7 @@ pub struct VersionInfo {
     pub pubspec: serde_json::Value,
     pub archive_url: String,
     pub archive_sha256: Option<String>,
+    pub retracted: bool,
 }
 
 impl VersionInfo {
@@ -162,11 +163,16 @@ fn parse_package(value: &serde_json::Value) -> Result<PackageInfo> {
             .get("archive_sha256")
             .and_then(|v| v.as_str())
             .map(str::to_string);
+        let retracted = entry
+            .get("retracted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         parsed.push(VersionInfo {
             version,
             pubspec: pubspec_value.clone(),
             archive_url,
             archive_sha256,
+            retracted,
         });
     }
     parsed.sort_by(|a, b| b.version.cmp(&a.version));
@@ -201,33 +207,33 @@ fn parse_package(value: &serde_json::Value) -> Result<PackageInfo> {
     })
 }
 
-/// serde_json::Value -> serde_yaml_ng::Value so Pubspec can parse JSON pubspecs.
-fn serde_json_to_yaml(value: &serde_json::Value) -> serde_yaml_ng::Value {
+/// serde_json::Value -> serde_norway::Value so Pubspec can parse JSON pubspecs.
+fn serde_json_to_yaml(value: &serde_json::Value) -> serde_norway::Value {
     match value {
-        serde_json::Value::Null => serde_yaml_ng::Value::Null,
-        serde_json::Value::Bool(b) => serde_yaml_ng::Value::Bool(*b),
+        serde_json::Value::Null => serde_norway::Value::Null,
+        serde_json::Value::Bool(b) => serde_norway::Value::Bool(*b),
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                serde_yaml_ng::Value::Number(i.into())
+                serde_norway::Value::Number(i.into())
             } else if let Some(u) = n.as_u64() {
-                serde_yaml_ng::Value::Number(u.into())
+                serde_norway::Value::Number(u.into())
             } else {
-                serde_yaml_ng::Value::Number(serde_yaml_ng::Number::from(n.as_f64().unwrap_or(0.0)))
+                serde_norway::Value::Number(serde_norway::Number::from(n.as_f64().unwrap_or(0.0)))
             }
         }
-        serde_json::Value::String(s) => serde_yaml_ng::Value::String(s.clone()),
+        serde_json::Value::String(s) => serde_norway::Value::String(s.clone()),
         serde_json::Value::Array(items) => {
-            serde_yaml_ng::Value::Sequence(items.iter().map(serde_json_to_yaml).collect())
+            serde_norway::Value::Sequence(items.iter().map(serde_json_to_yaml).collect())
         }
         serde_json::Value::Object(map) => {
-            let mut out = serde_yaml_ng::Mapping::new();
+            let mut out = serde_norway::Mapping::new();
             for (k, v) in map {
                 out.insert(
-                    serde_yaml_ng::Value::String(k.clone()),
+                    serde_norway::Value::String(k.clone()),
                     serde_json_to_yaml(v),
                 );
             }
-            serde_yaml_ng::Value::Mapping(out)
+            serde_norway::Value::Mapping(out)
         }
     }
 }

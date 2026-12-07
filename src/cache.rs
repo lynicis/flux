@@ -42,14 +42,15 @@ impl Cache {
         &self.root
     }
 
-    pub fn hosted_dir(&self, name: &str, version: &str) -> PathBuf {
+    pub fn hosted_dir(&self, name: &str, version: &str, host: Option<&str>) -> PathBuf {
         self.root
-            .join("hosted/pub.dev")
+            .join("hosted")
+            .join(host_dir(host))
             .join(format!("{name}-{version}"))
     }
 
-    pub fn hosted_cached(&self, name: &str, version: &str) -> Option<PathBuf> {
-        let dir = self.hosted_dir(name, version);
+    pub fn hosted_cached(&self, name: &str, version: &str, host: Option<&str>) -> Option<PathBuf> {
+        let dir = self.hosted_dir(name, version, host);
         dir.join("pubspec.yaml").is_file().then_some(dir)
     }
 
@@ -58,10 +59,11 @@ impl Cache {
         &self,
         name: &str,
         version: &str,
+        host: Option<&str>,
         archive_url: &str,
         expected_sha: Option<&str>,
     ) -> Result<PathBuf> {
-        if let Some(dir) = self.hosted_cached(name, version) {
+        if let Some(dir) = self.hosted_cached(name, version, host) {
             return Ok(dir);
         }
         if self.offline {
@@ -86,6 +88,7 @@ impl Cache {
         self.extract_hosted(
             name,
             version,
+            host,
             &bytes,
             expected_sha.is_some().then_some(actual.as_str()),
         )
@@ -95,10 +98,11 @@ impl Cache {
         &self,
         name: &str,
         version: &str,
+        host: Option<&str>,
         bytes: &[u8],
         sha: Option<&str>,
     ) -> Result<PathBuf> {
-        let hosted = self.root.join("hosted/pub.dev");
+        let hosted = self.root.join("hosted").join(host_dir(host));
         fs::create_dir_all(&hosted)?;
         let dest = hosted.join(format!("{name}-{version}"));
         let unique = unique_suffix();
@@ -136,7 +140,7 @@ impl Cache {
         }
 
         if let Some(sha) = sha {
-            let hashes = self.root.join("hosted-hashes/pub.dev");
+            let hashes = self.root.join("hosted-hashes").join(host_dir(host));
             fs::create_dir_all(&hashes)?;
             fs::write(hashes.join(format!("{name}-{version}.sha256")), sha)?;
         }
@@ -224,6 +228,28 @@ impl Cache {
     }
 }
 
+/// Cache directory for a hosted source, mirroring pub's `hosted/<host>/` layout.
+fn host_dir(url: Option<&str>) -> String {
+    let Some(url) = url else {
+        return "pub.dev".into();
+    };
+    if let Ok(parsed) = url::Url::parse(url)
+        && let Some(host) = parsed.host_str()
+    {
+        return match parsed.port() {
+            Some(port) => format!("{host}_{port}"),
+            None => host.to_string(),
+        };
+    }
+    url.trim_end_matches('/')
+        .chars()
+        .map(|c| match c {
+            '/' | ':' | '\\' => '_',
+            other => other,
+        })
+        .collect()
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -275,19 +301,29 @@ mod tests {
         let bytes = archive_with_pubspec("demo");
         let sha = sha256_hex(&bytes);
         let path = cache
-            .extract_hosted("demo", "1.0.0", &bytes, Some(&sha))
+            .extract_hosted("demo", "1.0.0", None, &bytes, Some(&sha))
             .unwrap();
         assert!(path.join("pubspec.yaml").is_file());
-        assert_eq!(cache.hosted_cached("demo", "1.0.0").unwrap(), path);
+        assert_eq!(cache.hosted_cached("demo", "1.0.0", None).unwrap(), path);
         assert_eq!(
             fs::read_to_string(dir.path().join("hosted-hashes/pub.dev/demo-1.0.0.sha256")).unwrap(),
             sha
         );
         // Reusing the extracted directory is a no-op.
         let again = cache
-            .extract_hosted("demo", "1.0.0", &bytes, Some(&sha))
+            .extract_hosted("demo", "1.0.0", None, &bytes, Some(&sha))
             .unwrap();
         assert_eq!(again, path);
+    }
+
+    #[test]
+    fn separates_custom_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::with_root(dir.path().to_path_buf(), false).unwrap();
+        let pub_dev = cache.hosted_dir("demo", "1.0.0", None);
+        let custom = cache.hosted_dir("demo", "1.0.0", Some("https://my.pub/"));
+        assert_ne!(pub_dev, custom);
+        assert!(custom.ends_with("hosted/my.pub/demo-1.0.0"), "{custom:?}");
     }
 
     #[test]
@@ -304,7 +340,13 @@ mod tests {
         let cache = Cache::with_root(dir.path().to_path_buf(), true).unwrap();
         assert!(
             cache
-                .ensure_hosted("demo", "1.0.0", "https://example.com/demo.tar.gz", None)
+                .ensure_hosted(
+                    "demo",
+                    "1.0.0",
+                    None,
+                    "https://example.com/demo.tar.gz",
+                    None
+                )
                 .is_err()
         );
     }

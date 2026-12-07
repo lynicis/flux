@@ -1,10 +1,12 @@
 [package]
-name = "flux"
+name = "flux-pm"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.92"
 description = "A Flutter package manager and script runner in Rust"
 license = "MIT"
+repository = "https://github.com/lynicis/flux"
+exclude = ["/.github", "/assets", "/docs", "/packaging"]
 
 [dependencies]
 anyhow = "1"
@@ -12,7 +14,7 @@ pubgrub = "0.4"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml_ng = "0.10"
+serde_norway = "0.9"
 reqwest = { version = "0.12", default-features = false, features = [
   "blocking",
   "json",
@@ -30,4 +32,9 @@ time = { version = "0.3", features = ["formatting"] }
 tempfile = "3"
 
 [lib]
+name = "flux"
 doctest = false
+
+[[bin]]
+name = "flux"
+path = "src/main.rs"

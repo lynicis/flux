@@ -2,7 +2,7 @@
 
 use crate::version::{Version, VersionConstraint};
 use anyhow::{Context, Result, bail};
-use serde_yaml_ng::{Mapping, Value};
+use serde_norway::{Mapping, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -92,7 +92,7 @@ impl Pubspec {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        let value: Value = serde_yaml_ng::from_str(text)?;
+        let value: Value = serde_norway::from_str(text)?;
         Self::from_value(&value)
     }
 
@@ -194,30 +194,41 @@ fn parse_dependency(name: &str, value: &Value, kind: DepKind) -> Result<Dependen
             kind,
         }),
         Value::Mapping(map) => {
+            // `version` applies to every source kind, so parse it once.
+            let version = get_string(map, "version");
+            let constraint = match &version {
+                Some(v) => VersionConstraint::parse(v)?,
+                None => VersionConstraint::any(),
+            };
             if let Some(sdk) = get_string(map, "sdk") {
                 return Ok(Dependency {
-                    source: Source::Sdk { sdk: sdk.clone() },
-                    constraint: VersionConstraint::any(),
-                    constraint_text: None,
+                    source: Source::Sdk { sdk },
+                    constraint,
+                    constraint_text: version,
                     kind,
                 });
             }
             if let Some(path) = get_string(map, "path") {
                 return Ok(Dependency {
                     source: Source::Path { path },
-                    constraint: VersionConstraint::any(),
-                    constraint_text: None,
+                    constraint,
+                    constraint_text: version,
                     kind,
                 });
             }
             if let Some(git) = map.get("git") {
                 let (url, reference, path) = match git {
                     Value::String(url) => (url.clone(), None, None),
-                    Value::Mapping(g) => (
-                        get_string(g, "url").context("git dependency is missing `url`")?,
-                        get_string(g, "ref"),
-                        get_string(g, "path"),
-                    ),
+                    Value::Mapping(g) => {
+                        if g.contains_key("tag_pattern") {
+                            bail!("git `tag_pattern` dependencies are not supported");
+                        }
+                        (
+                            get_string(g, "url").context("git dependency is missing `url`")?,
+                            get_string(g, "ref"),
+                            get_string(g, "path"),
+                        )
+                    }
                     _ => bail!("`git` must be a URL or mapping"),
                 };
                 return Ok(Dependency {
@@ -226,14 +237,13 @@ fn parse_dependency(name: &str, value: &Value, kind: DepKind) -> Result<Dependen
                         reference,
                         path,
                     },
-                    constraint: VersionConstraint::any(),
-                    constraint_text: None,
+                    constraint,
+                    constraint_text: version,
                     kind,
                 });
             }
 
             // Hosted dependency: {version: "^1.0.0", hosted: ...}
-            let version = get_string(map, "version");
             let hosted = match map.get("hosted") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(url)) => Some(url.clone()),
@@ -243,10 +253,6 @@ fn parse_dependency(name: &str, value: &Value, kind: DepKind) -> Result<Dependen
                 Some(_) => bail!("`hosted` must be a URL or mapping"),
             };
             let _ = name;
-            let constraint = match &version {
-                Some(v) => VersionConstraint::parse(v)?,
-                None => VersionConstraint::any(),
-            };
             Ok(Dependency {
                 source: Source::Hosted { url: hosted },
                 constraint,
@@ -301,14 +307,24 @@ pub fn set_dependency(text: &str, section: &str, name: &str, rendered: &str) -> 
         return finish(lines, true);
     };
 
+    if let Some(mut map) = inline_section_mapping(&lines[header], section) {
+        let value =
+            serde_norway::from_str(rendered).unwrap_or_else(|_| Value::String(rendered.into()));
+        map.insert(Value::String(name.to_string()), value);
+        replace_inline_section(&mut lines, header, section, &map);
+        return finish(lines, had_final_newline);
+    }
+
+    let indent = mapping_indent(&lines, header + 1, end).unwrap_or(2);
+    let spaces = " ".repeat(indent);
     if let Some((start, stop)) = entry_range(&lines, header + 1, end, name) {
-        lines.splice(start..stop, [format!("  {name}: {rendered}")]);
+        lines.splice(start..stop, [format!("{spaces}{name}: {rendered}")]);
     } else {
         let mut at = end;
         while at > header + 1 && lines[at - 1].trim().is_empty() {
             at -= 1;
         }
-        lines.insert(at, format!("  {name}: {rendered}"));
+        lines.insert(at, format!("{spaces}{name}: {rendered}"));
     }
     finish(lines, had_final_newline)
 }
@@ -317,9 +333,15 @@ pub fn set_dependency(text: &str, section: &str, name: &str, rendered: &str) -> 
 pub fn remove_dependency(text: &str, section: &str, name: &str) -> String {
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     let had_final_newline = text.ends_with('\n');
-    if let Some((header, end)) = section_range(&lines, section)
-        && let Some((start, stop)) = entry_range(&lines, header + 1, end, name)
-    {
+    let Some((header, end)) = section_range(&lines, section) else {
+        return finish(lines, had_final_newline);
+    };
+    if let Some(mut map) = inline_section_mapping(&lines[header], section) {
+        map.remove(Value::String(name.to_string()));
+        replace_inline_section(&mut lines, header, section, &map);
+        return finish(lines, had_final_newline);
+    }
+    if let Some((start, stop)) = entry_range(&lines, header + 1, end, name) {
         lines.drain(start..stop);
     }
     finish(lines, had_final_newline)
@@ -348,7 +370,18 @@ fn is_comment(line: &str) -> bool {
 /// Byte index range of a top-level section body: (header index, exclusive end).
 fn section_range(lines: &[String], section: &str) -> Option<(usize, usize)> {
     let header = lines.iter().position(|l| {
-        indent_of(l) == 0 && !is_comment(l) && l.trim_end() == format!("{section}:")
+        if indent_of(l) != 0 || is_comment(l) {
+            return false;
+        }
+        let Some(tail) = l
+            .trim_end()
+            .strip_prefix(section)
+            .and_then(|r| r.strip_prefix(':'))
+        else {
+            return false;
+        };
+        let tail = tail.trim_start();
+        tail.is_empty() || tail.starts_with('{') || tail.starts_with('[')
     })?;
     let mut end = header + 1;
     while end < lines.len() {
@@ -365,23 +398,62 @@ fn section_range(lines: &[String], section: &str) -> Option<(usize, usize)> {
     Some((header, end))
 }
 
-/// Range of an entry and its continuation lines.
+/// The inline mapping on a `section: {...}` header line, if present.
+fn inline_section_mapping(line: &str, section: &str) -> Option<Mapping> {
+    let rest = line
+        .trim_end()
+        .strip_prefix(section)?
+        .strip_prefix(':')?
+        .trim();
+    if rest.is_empty() {
+        return None;
+    }
+    match serde_norway::from_str(rest).ok()? {
+        Value::Mapping(map) => Some(map),
+        _ => None,
+    }
+}
+
+/// Rewrite an inline section as a block mapping, keeping the edited entries.
+fn replace_inline_section(lines: &mut Vec<String>, header: usize, section: &str, map: &Mapping) {
+    if map.is_empty() {
+        lines[header] = format!("{section}: {{}}");
+        return;
+    }
+    let text =
+        serde_norway::to_string(&Value::Mapping(map.clone())).unwrap_or_else(|_| String::new());
+    let mut replacement = vec![format!("{section}:")];
+    for line in text.lines().filter(|line| *line != "---") {
+        replacement.push(format!("  {line}"));
+    }
+    lines.splice(header..=header, replacement);
+}
+
+/// Indentation used by the first entry of a section, defaulting to two spaces.
+fn mapping_indent(lines: &[String], from: usize, end: usize) -> Option<usize> {
+    (from..end)
+        .find(|&i| !is_blank(&lines[i]) && !is_comment(&lines[i]))
+        .map(|i| indent_of(&lines[i]))
+}
+
+/// Range of an entry and its continuation lines, including blank lines inside
+/// the mapping but not the blank separator that follows it.
 fn entry_range(lines: &[String], from: usize, end: usize, name: &str) -> Option<(usize, usize)> {
+    let indent = mapping_indent(lines, from, end)?;
     let start = (from..end).find(|&i| {
-        indent_of(&lines[i]) == 2
+        indent_of(&lines[i]) == indent
             && !is_comment(&lines[i])
-            && lines[i].trim_start().split(':').next() == Some(name)
             && lines[i].trim_start().starts_with(&format!("{name}:"))
     })?;
     let mut stop = start + 1;
     while stop < end {
-        if is_blank(&lines[stop]) {
-            break;
-        }
-        if indent_of(&lines[stop]) <= 2 {
+        if !is_blank(&lines[stop]) && indent_of(&lines[stop]) <= indent {
             break;
         }
         stop += 1;
+    }
+    while stop > start + 1 && is_blank(&lines[stop - 1]) {
+        stop -= 1;
     }
     Some((start, stop))
 }
@@ -529,6 +601,59 @@ dependency_overrides:
             p.dev_dependencies["test"].constraint_text.as_deref(),
             Some("^1.25.0")
         );
+    }
+
+    #[test]
+    fn edits_mappings_with_existing_indentation() {
+        let text = "name: x\ndependencies:\n    http: ^1.0.0\n    local:\n        path: ../p\n";
+        let out = set_dependency(text, "dependencies", "dio", "^5.0.0");
+        let p = Pubspec::parse(&out).unwrap();
+        assert_eq!(p.dependencies["dio"].constraint_text.as_deref(), Some("^5.0.0"));
+        assert!(out.contains("    dio: ^5.0.0"), "{out}");
+
+        let out = remove_dependency(&out, "dependencies", "http");
+        let p = Pubspec::parse(&out).unwrap();
+        assert!(!p.dependencies.contains_key("http"));
+        assert!(p.dependencies.contains_key("local"));
+    }
+
+    #[test]
+    fn edits_inline_dependency_sections() {
+        let text = "name: x\ndependencies: {http: ^1.0.0}\n";
+        let out = set_dependency(text, "dependencies", "dio", "^5.0.0");
+        let p = Pubspec::parse(&out).unwrap();
+        assert!(p.dependencies.contains_key("http"));
+        assert!(p.dependencies.contains_key("dio"));
+        assert_eq!(out.matches("dependencies:").count(), 1);
+
+        let out = remove_dependency(&out, "dependencies", "http");
+        let p = Pubspec::parse(&out).unwrap();
+        assert!(!p.dependencies.contains_key("http"));
+        assert!(p.dependencies.contains_key("dio"));
+    }
+
+    #[test]
+    fn spans_blank_lines_inside_mappings() {
+        let text = "name: x\ndependencies:\n  demo:\n    path: ../demo\n\n    version: ^2.0.0\n";
+        let out = set_dependency(text, "dependencies", "demo", "^9.0.0");
+        let p = Pubspec::parse(&out).unwrap();
+        assert_eq!(p.dependencies["demo"].constraint_text.as_deref(), Some("^9.0.0"));
+        assert!(!out.contains("version: ^2.0.0"), "{out}");
+    }
+
+    #[test]
+    fn keeps_version_on_non_hosted_sources() {
+        let text = "name: x\ndependencies:\n  a: {path: ../a, version: ^2.0.0}\n  b: {git: {url: u, ref: main}, version: ^3.0.0}\n  c: {sdk: flutter, version: ^4.0.0}\n";
+        let p = Pubspec::parse(text).unwrap();
+        assert_eq!(p.dependencies["a"].constraint_text.as_deref(), Some("^2.0.0"));
+        assert_eq!(p.dependencies["b"].constraint_text.as_deref(), Some("^3.0.0"));
+        assert_eq!(p.dependencies["c"].constraint_text.as_deref(), Some("^4.0.0"));
+    }
+
+    #[test]
+    fn rejects_git_tag_pattern() {
+        let text = "name: x\ndependencies:\n  a: {git: {url: u, tag_pattern: 'v{{version}}'}}\n";
+        assert!(Pubspec::parse(text).is_err());
     }
 
     #[test]

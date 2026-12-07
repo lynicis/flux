@@ -1,7 +1,7 @@
 //! `flux.yaml` script configuration and execution.
 
 use anyhow::{Context, Result, bail};
-use serde_yaml_ng::Value;
+use serde_norway::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -21,7 +21,7 @@ pub struct Config {
 
 impl Config {
     pub fn parse(text: &str) -> Result<Self> {
-        let value: Value = serde_yaml_ng::from_str(text)?;
+        let value: Value = serde_norway::from_str(text)?;
         let Some(map) = value.as_mapping() else {
             bail!("flux.yaml must be a YAML mapping");
         };
@@ -120,7 +120,8 @@ pub fn init(dir: &Path, name: Option<String>) -> Result<PathBuf> {
             .unwrap_or_else(|| "app".into())
     });
     let contents = format!(
-        "# flux scripts — run with `flux run <script>`\nname: {name}\nscripts:\n  get: flux get\n  test: flutter test\n  analyze: dart analyze\n  build: flutter build apk\n"
+        "# flux scripts — run with `flux run <script>`\nname: {}\nscripts:\n  get: flux get\n  test: flutter test\n  analyze: dart analyze\n  build: flutter build apk\n",
+        crate::pubspec::render_constraint(&name)
     );
     std::fs::write(&path, contents).with_context(|| format!("writing {}", path.display()))?;
     Ok(path)
@@ -213,6 +214,14 @@ scripts:
             Some("Static analysis")
         );
         assert_eq!(config.scripts["analyze"].env["CI"], "1");
+    }
+
+    #[test]
+    fn quotes_initialized_names() {
+        let dir = tempfile::tempdir().unwrap();
+        init(dir.path(), Some("demo: tools".into())).unwrap();
+        let config = Config::load(&dir.path().join("flux.yaml")).unwrap();
+        assert_eq!(config.name.as_deref(), Some("demo: tools"));
     }
 
     #[test]

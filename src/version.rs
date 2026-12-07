@@ -34,7 +34,7 @@ pub struct Version {
     pub minor: u64,
     pub patch: u64,
     pub pre: Vec<Identifier>,
-    pub build: Vec<String>,
+    pub build: Vec<Identifier>,
 }
 
 impl PartialEq for Version {
@@ -51,6 +51,7 @@ impl std::hash::Hash for Version {
         self.minor.hash(state);
         self.patch.hash(state);
         self.pre.hash(state);
+        self.build.hash(state);
     }
 }
 
@@ -68,7 +69,7 @@ impl Version {
     pub fn parse(text: &str) -> Result<Self> {
         let text = text.trim();
         let (rest, build) = match text.split_once('+') {
-            Some((a, b)) => (a, b.split('.').map(str::to_string).collect()),
+            Some((a, b)) => (a, parse_pre(b)?),
             None => (text, Vec::new()),
         };
         let (core, pre) = match rest.split_once('-') {
@@ -155,7 +156,16 @@ impl fmt::Display for Version {
             }
         }
         if !self.build.is_empty() {
-            write!(f, "+{}", self.build.join("."))?;
+            write!(f, "+")?;
+            for (i, id) in self.build.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ".")?;
+                }
+                match id {
+                    Identifier::Numeric(n) => write!(f, "{n}")?,
+                    Identifier::Alpha(s) => write!(f, "{s}")?,
+                }
+            }
         }
         Ok(())
     }
@@ -181,7 +191,26 @@ impl Ord for Version {
                     self.pre.len().cmp(&other.pre.len())
                 }
             })
+            .then_with(|| compare_build(&self.build, &other.build))
     }
+}
+
+/// Build metadata ordering follows pub_semver: no build sorts before a build,
+/// numeric identifiers compare numerically, and text identifiers lexically.
+fn compare_build(a: &[Identifier], b: &[Identifier]) -> Ordering {
+    if a.is_empty() && !b.is_empty() {
+        return Ordering::Less;
+    }
+    if !a.is_empty() && b.is_empty() {
+        return Ordering::Greater;
+    }
+    for (x, y) in a.iter().zip(b.iter()) {
+        let ordering = x.cmp(y);
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    a.len().cmp(&b.len())
 }
 
 impl PartialOrd for Version {
@@ -255,10 +284,9 @@ impl VersionConstraint {
     pub fn caret(version: Version) -> Self {
         let upper = if version.major > 0 {
             Version::new(version.major + 1, 0, 0)
-        } else if version.minor > 0 {
-            Version::new(0, version.minor + 1, 0)
         } else {
-            Version::new(0, 0, version.patch + 1)
+            // Pub's `nextBreaking`: every zero-major version bumps the minor.
+            Version::new(0, version.minor + 1, 0)
         };
         Self {
             alternatives: vec![vec![Comparator::Gte(version), Comparator::Lt(upper)]],
@@ -524,7 +552,10 @@ mod tests {
             b.pre,
             vec![Identifier::Alpha("alpha".into()), Identifier::Numeric(1)]
         );
-        assert_eq!(b.build, vec!["build".to_string(), "7".to_string()]);
+        assert_eq!(
+            b.build,
+            vec![Identifier::Alpha("build".into()), Identifier::Numeric(7)]
+        );
         assert_eq!(b.to_string(), "1.2.3-alpha.1+build.7");
         assert!(Version::parse("1.2").is_err());
         assert!(Version::parse("1.2.x").is_err());
@@ -546,7 +577,10 @@ mod tests {
         for pair in chain.windows(2) {
             assert!(v(pair[0]) < v(pair[1]), "{} < {}", pair[0], pair[1]);
         }
-        assert_eq!(v("1.0.0+a"), v("1.0.0+b"));
+        assert!(v("1.0.0+a") < v("1.0.0+b"));
+        assert_ne!(v("1.0.0+a"), v("1.0.0+b"));
+        assert!(v("1.0.0+1") < v("1.0.0+2"));
+        assert_eq!(v("1.0.0+1"), v("1.0.0+01"));
     }
 
     #[test]
@@ -563,7 +597,8 @@ mod tests {
 
         let c = VersionConstraint::parse("^0.0.3").unwrap();
         assert!(c.allows(&v("0.0.3")));
-        assert!(!c.allows(&v("0.0.4")));
+        assert!(c.allows(&v("0.0.4")));
+        assert!(!c.allows(&v("0.1.0")));
     }
 
     #[test]

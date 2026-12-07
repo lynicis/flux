@@ -36,9 +36,10 @@ impl Provider for NetworkProvider<'_> {
                     version: version.version,
                     pubspec,
                     source: source.clone(),
-                    dir: self.cache.hosted_cached(name, &version_text),
+                    dir: self.cache.hosted_cached(name, &version_text, host),
                     archive_url: Some(version.archive_url),
                     archive_sha256: version.archive_sha256,
+                    retracted: version.retracted,
                     resolved_ref: None,
                 }),
                 Err(error) => {
@@ -66,6 +67,7 @@ impl Provider for NetworkProvider<'_> {
             dir: Some(dir),
             archive_url: None,
             archive_sha256: None,
+            retracted: false,
             resolved_ref: None,
         })
     }
@@ -79,7 +81,16 @@ impl Provider for NetworkProvider<'_> {
     ) -> Result<Candidate> {
         let (checkout, resolved_ref) = self.cache.ensure_git(name, url, reference)?;
         let dir = match path {
-            Some(sub) if sub != "." => checkout.join(sub),
+            Some(sub) if sub != "." => {
+                let joined = checkout.join(sub);
+                let dir = std::fs::canonicalize(&joined)
+                    .with_context(|| format!("resolving git path `{sub}` for `{name}`"))?;
+                let root = std::fs::canonicalize(&checkout).unwrap_or_else(|_| checkout.clone());
+                if !dir.starts_with(&root) {
+                    bail!("git dependency path `{sub}` escapes its checkout for `{name}`");
+                }
+                dir
+            }
             _ => checkout,
         };
         let pubspec = read_pubspec(name, &dir)?;
@@ -94,6 +105,7 @@ impl Provider for NetworkProvider<'_> {
             dir: Some(dir),
             archive_url: None,
             archive_sha256: None,
+            retracted: false,
             resolved_ref: Some(resolved_ref),
         })
     }

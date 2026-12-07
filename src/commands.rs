@@ -144,10 +144,15 @@ fn count_missing_hosted(cache: &Cache, resolution: &Resolution) -> usize {
     resolution
         .packages
         .values()
-        .filter(|package| matches!(package.source, Source::Hosted { .. }))
-        .filter(|package| {
+        .filter_map(|package| {
+            let Source::Hosted { url } = &package.source else {
+                return None;
+            };
+            Some((package, url))
+        })
+        .filter(|(package, host)| {
             cache
-                .hosted_cached(&package.name, &package.version.to_string())
+                .hosted_cached(&package.name, &package.version.to_string(), host.as_deref())
                 .is_none()
         })
         .count()
@@ -155,7 +160,7 @@ fn count_missing_hosted(cache: &Cache, resolution: &Resolution) -> usize {
 
 fn materialize(cache: &Cache, resolution: &Resolution) -> Result<()> {
     for package in resolution.packages.values() {
-        if matches!(package.source, Source::Hosted { .. }) {
+        if let Source::Hosted { url: host } = &package.source {
             let url = package
                 .archive_url
                 .as_deref()
@@ -163,6 +168,7 @@ fn materialize(cache: &Cache, resolution: &Resolution) -> Result<()> {
             cache.ensure_hosted(
                 &package.name,
                 &package.version.to_string(),
+                host.as_deref(),
                 url,
                 package.archive_sha256.as_deref(),
             )?;
@@ -251,7 +257,7 @@ fn resolution_from_lock(project: &Project, lock: &Lockfile) -> Result<Resolution
             LockSource::Hosted { url, .. } => {
                 let dir = project
                     .cache
-                    .hosted_cached(name, &entry.version.to_string())
+                    .hosted_cached(name, &entry.version.to_string(), Some(url))
                     .with_context(|| {
                         format!(
                             "`{name} {}` is not in the pub cache; run `flux get` online",
@@ -619,9 +625,11 @@ fn lock_children(project: &Project, lock: &Lockfile) -> BTreeMap<String, Vec<Str
     let mut children = BTreeMap::new();
     for (name, entry) in &lock.packages {
         let dir = match &entry.source {
-            LockSource::Hosted { .. } => project
-                .cache
-                .hosted_cached(name, &entry.version.to_string()),
+            LockSource::Hosted { url, .. } => {
+                project
+                    .cache
+                    .hosted_cached(name, &entry.version.to_string(), Some(url))
+            }
             LockSource::Sdk { .. } => project.sdk.package(name).map(|p| p.root.clone()),
             LockSource::Path { path, .. } => {
                 let dir = if Path::new(path).is_absolute() {
