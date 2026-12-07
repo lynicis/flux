@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>flux-cli</id>
+    <version>__VERSION__</version>
+    <title>flux</title>
+    <authors>lynicis</authors>
+    <projectUrl>https://github.com/lynicis/flux</projectUrl>
+    <license type="expression">MIT</license>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <description>A native Flutter package manager and script runner.</description>
+    <tags>flutter dart package-manager cli</tags>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>
