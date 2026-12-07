@@ -3,11 +3,35 @@
 use crate::pubspec::Pubspec;
 use crate::version::Version;
 use anyhow::{Context, Result, bail};
-use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const DEFAULT_HOST: &str = "https://pub.dev";
+pub const DEFAULT_HOST: &str = "https://pub.dev";
+
+/// Lazily-initialized, shareable HTTP client so offline commands never initialize TLS.
+#[derive(Clone, Default)]
+pub struct SharedHttp(Arc<Mutex<Option<reqwest::blocking::Client>>>);
+
+impl SharedHttp {
+    pub fn get(&self) -> Result<reqwest::blocking::Client> {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(client) = guard.as_ref() {
+            return Ok(client.clone());
+        }
+        let client = reqwest::blocking::Client::builder()
+            .user_agent(concat!(
+                "flux/",
+                env!("CARGO_PKG_VERSION"),
+                " (native pub client)"
+            ))
+            .timeout(Duration::from_secs(120))
+            .build()
+            .context("building HTTP client")?;
+        *guard = Some(client.clone());
+        Ok(client)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct VersionInfo {
@@ -45,29 +69,24 @@ impl PackageInfo {
 }
 
 pub struct Client {
-    http: reqwest::blocking::Client,
+    http: SharedHttp,
     offline: bool,
-    packages: RefCell<HashMap<String, PackageInfo>>,
-    searches: RefCell<HashMap<String, Vec<String>>>,
+    packages: Mutex<HashMap<String, PackageInfo>>,
+    searches: Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl Client {
     pub fn new(offline: bool) -> Result<Self> {
-        let http = reqwest::blocking::Client::builder()
-            .user_agent(concat!(
-                "flux/",
-                env!("CARGO_PKG_VERSION"),
-                " (native pub client)"
-            ))
-            .timeout(Duration::from_secs(60))
-            .build()
-            .context("building HTTP client")?;
-        Ok(Self {
+        Ok(Self::with_http(offline, SharedHttp::default()))
+    }
+
+    pub fn with_http(offline: bool, http: SharedHttp) -> Self {
+        Self {
             http,
             offline,
-            packages: RefCell::new(HashMap::new()),
-            searches: RefCell::new(HashMap::new()),
-        })
+            packages: Mutex::new(HashMap::new()),
+            searches: Mutex::new(HashMap::new()),
+        }
     }
 
     pub fn package_info(&self, name: &str, host: Option<&str>) -> Result<PackageInfo> {
@@ -77,29 +96,42 @@ impl Client {
             .trim_end_matches('/')
             .to_string();
         let key = format!("{base}/{name}");
-        if let Some(info) = self.packages.borrow().get(&key) {
+        if let Some(info) = self
+            .packages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
             return Ok(info.clone());
         }
         if self.offline {
             bail!("cannot fetch `{name}` while offline");
         }
         let url = format!("{base}/api/packages/{name}");
-        let body = self.get_json(&url, name)?;
+        let body = self.get_json(&url, name, &base)?;
         let info =
             parse_package(&body).with_context(|| format!("parsing metadata for `{name}`"))?;
-        self.packages.borrow_mut().insert(key, info.clone());
+        self.packages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, info.clone());
         Ok(info)
     }
 
     pub fn search(&self, query: &str) -> Result<Vec<String>> {
-        if let Some(names) = self.searches.borrow().get(query) {
+        if let Some(names) = self
+            .searches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(query)
+        {
             return Ok(names.clone());
         }
         if self.offline {
             bail!("cannot search while offline");
         }
         let url = format!("{DEFAULT_HOST}/api/search?q={}", urlencode(query));
-        let body = self.get_json(&url, query)?;
+        let body = self.get_json(&url, query, DEFAULT_HOST)?;
         let packages = body
             .get("packages")
             .and_then(|v| v.as_array())
@@ -110,25 +142,28 @@ impl Client {
             .map(str::to_string)
             .collect::<Vec<_>>();
         self.searches
-            .borrow_mut()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(query.to_string(), names.clone());
         Ok(names)
     }
 
-    fn get_json(&self, url: &str, subject: &str) -> Result<serde_json::Value> {
+    fn get_json(&self, url: &str, subject: &str, host: &str) -> Result<serde_json::Value> {
         let response = self
             .http
+            .get()?
             .get(url)
+            .timeout(Duration::from_secs(60))
             .send()
             .with_context(|| format!("requesting {url}"))?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_FOUND {
-            bail!("package `{subject}` was not found on pub.dev");
+            bail!("package `{subject}` was not found on {host}");
         }
         if !status.is_success() {
             let text = response.text().unwrap_or_default();
             let snippet: String = text.chars().take(200).collect();
-            bail!("pub.dev returned {status} for {url}: {snippet}");
+            bail!("{host} returned {status} for {url}: {snippet}");
         }
         response
             .json()

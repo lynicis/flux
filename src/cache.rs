@@ -1,5 +1,6 @@
 //! The on-disk package cache, shared with the Dart SDK where possible.
 
+use crate::pubdev::SharedHttp;
 use anyhow::{Context, Result, bail};
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
@@ -11,30 +12,33 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct Cache {
     root: PathBuf,
     offline: bool,
-    http: reqwest::blocking::Client,
+    http: SharedHttp,
 }
 
 impl Cache {
     pub fn new(offline: bool) -> Result<Self> {
+        Self::new_with_http(offline, SharedHttp::default())
+    }
+
+    pub fn new_with_http(offline: bool, http: SharedHttp) -> Result<Self> {
         let root = match std::env::var_os("PUB_CACHE") {
             Some(path) => PathBuf::from(path),
             None => dirs::home_dir()
                 .context("could not determine the home directory; set PUB_CACHE")?
                 .join(".pub-cache"),
         };
-        Self::with_root(root, offline)
-    }
-
-    pub fn with_root(root: PathBuf, offline: bool) -> Result<Self> {
-        let http = reqwest::blocking::Client::builder()
-            .user_agent(concat!("flux/", env!("CARGO_PKG_VERSION")))
-            .timeout(std::time::Duration::from_secs(120))
-            .build()
-            .context("building HTTP client")?;
         Ok(Self {
             root,
             offline,
             http,
+        })
+    }
+
+    pub fn with_root(root: PathBuf, offline: bool) -> Result<Self> {
+        Ok(Self {
+            root,
+            offline,
+            http: SharedHttp::default(),
         })
     }
 
@@ -71,6 +75,7 @@ impl Cache {
         }
         let response = self
             .http
+            .get()?
             .get(archive_url)
             .send()
             .with_context(|| format!("downloading {name} {version}"))?

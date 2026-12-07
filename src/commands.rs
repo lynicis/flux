@@ -4,7 +4,7 @@ use crate::cache::Cache;
 use crate::lockfile::{LockSource, Lockfile};
 use crate::package_config;
 use crate::provider::NetworkProvider;
-use crate::pubdev::{Client, PackageInfo};
+use crate::pubdev::{Client, PackageInfo, SharedHttp};
 use crate::pubspec::{self, Pubspec, Source};
 use crate::resolver::{LockedPackages, Resolution, ResolvedPackage, ResolvedSdks, Resolver};
 use crate::scripts;
@@ -13,6 +13,10 @@ use crate::version::{Version, VersionConstraint};
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+const MAX_CONCURRENT_REQUESTS: usize = 8;
 
 pub struct Project {
     pub dir: PathBuf,
@@ -29,8 +33,9 @@ impl Project {
         let dir = find_project_dir(dir)?;
         let (pubspec, text) = Pubspec::load(&dir.join("pubspec.yaml"))?;
         let sdk = Sdk::detect()?;
-        let cache = Cache::new(offline)?;
-        let client = Client::new(offline)?;
+        let http = SharedHttp::default();
+        let cache = Cache::new_with_http(offline, http.clone())?;
+        let client = Client::with_http(offline, http);
         let lock = Lockfile::load(&dir.join("pubspec.lock"))?;
         if verbose {
             eprintln!("flux {}", env!("CARGO_PKG_VERSION"));
@@ -157,22 +162,73 @@ fn count_missing_hosted(cache: &Cache, resolution: &Resolution) -> usize {
 }
 
 fn materialize(cache: &Cache, resolution: &Resolution) -> Result<()> {
-    for package in resolution.packages.values() {
-        if let Source::Hosted { url: host } = &package.source {
-            let url = package
-                .archive_url
-                .as_deref()
-                .with_context(|| format!("no archive URL for `{}`", package.name))?;
-            cache.ensure_hosted(
-                &package.name,
-                &package.version.to_string(),
-                host.as_deref(),
-                url,
-                package.archive_sha256.as_deref(),
-            )?;
+    let hosted: Vec<(&ResolvedPackage, Option<&str>)> = resolution
+        .packages
+        .values()
+        .filter_map(|package| match &package.source {
+            Source::Hosted { url } => Some((package, url.as_deref())),
+            _ => None,
+        })
+        .collect();
+    parallel_map(&hosted, |(package, host)| {
+        let url = package
+            .archive_url
+            .as_deref()
+            .with_context(|| format!("no archive URL for `{}`", package.name))?;
+        cache.ensure_hosted(
+            &package.name,
+            &package.version.to_string(),
+            *host,
+            url,
+            package.archive_sha256.as_deref(),
+        )?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn parallel_map<T, R, F>(items: &[T], f: F) -> Result<Vec<R>>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> Result<R> + Sync,
+{
+    if items.len() <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let workers = items.len().min(MAX_CONCURRENT_REQUESTS);
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let slots: Vec<Mutex<Option<Result<R>>>> = (0..items.len()).map(|_| Mutex::new(None)).collect();
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    if failed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= items.len() {
+                        break;
+                    }
+                    let res = f(&items[index]);
+                    if res.is_err() {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                    *slots[index].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                }
+            });
+        }
+    });
+
+    let mut out = Vec::with_capacity(items.len());
+    for slot in slots {
+        if let Some(res) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            out.push(res?);
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 fn print_changes(old: Option<&Lockfile>, new: &Lockfile) {
@@ -571,30 +627,31 @@ pub fn outdated(dir: Option<&Path>, json: bool, verbose: bool) -> Result<()> {
     let Some(lock) = project.lock.as_ref() else {
         bail!("no pubspec.lock; run `flux get` first");
     };
-    let mut rows = Vec::new();
-    for deps in [
-        &project.pubspec.dependencies,
-        &project.pubspec.dev_dependencies,
-    ] {
-        for (name, dep) in deps {
-            let Source::Hosted { url } = &dep.source else {
-                continue;
-            };
-            let info = project.client.package_info(name, url.as_deref())?;
-            let latest = latest_version(&info)?.version.clone();
-            let upgradable = upgradable_version(&info, &dep.constraint, &project.sdk);
-            rows.push(OutdatedRow {
-                name: name.clone(),
-                current: lock
-                    .packages
-                    .get(name)
-                    .map(|package| package.version.to_string())
-                    .unwrap_or_else(|| "—".into()),
-                upgradable,
-                latest,
-            });
-        }
-    }
+    let hosted_deps: Vec<(&String, &pubspec::Dependency, Option<&str>)> = project
+        .pubspec
+        .dependencies
+        .iter()
+        .chain(project.pubspec.dev_dependencies.iter())
+        .filter_map(|(name, dep)| match &dep.source {
+            Source::Hosted { url } => Some((name, dep, url.as_deref())),
+            _ => None,
+        })
+        .collect();
+    let mut rows = parallel_map(&hosted_deps, |(name, dep, url)| {
+        let info = project.client.package_info(name, *url)?;
+        let latest = latest_version(&info)?.version.clone();
+        let upgradable = upgradable_version(&info, &dep.constraint, &project.sdk);
+        Ok(OutdatedRow {
+            name: (*name).clone(),
+            current: lock
+                .packages
+                .get(*name)
+                .map(|package| package.version.to_string())
+                .unwrap_or_else(|| "—".into()),
+            upgradable,
+            latest,
+        })
+    })?;
     rows.sort_by(|a, b| a.name.cmp(&b.name));
 
     if json {
@@ -791,17 +848,16 @@ pub fn search(query: &str, limit: usize, json: bool) -> Result<()> {
         bail!("provide a search query");
     }
     let client = Client::new(false)?;
-    let names = client.search(query)?;
-    let mut results = Vec::new();
-    for name in names.into_iter().take(limit) {
-        match client.package_info(&name, None) {
+    let names: Vec<String> = client.search(query)?.into_iter().take(limit).collect();
+    let results = parallel_map(&names, |name| {
+        Ok(match client.package_info(name, None) {
             Ok(info) => {
                 let version = latest_version(&info).map(|v| v.version.clone()).ok();
-                results.push((info.name, version, info.description));
+                (info.name, version, info.description)
             }
-            Err(_) => results.push((name, None, None)),
-        }
-    }
+            Err(_) => (name.clone(), None, None),
+        })
+    })?;
     if json {
         let value: Vec<serde_json::Value> = results
             .iter()
@@ -1241,5 +1297,22 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("escapes its checkout"), "{err}");
+    }
+
+    #[test]
+    fn parallel_map_preserves_order_and_propagates_errors() {
+        let items: Vec<usize> = (0..16).collect();
+        let doubled = parallel_map(&items, |x| Ok(x * 2)).unwrap();
+        assert_eq!(doubled, items.iter().map(|x| x * 2).collect::<Vec<_>>());
+
+        let err = parallel_map(&items, |x| {
+            if *x == 5 {
+                bail!("boom at 5");
+            }
+            Ok(*x)
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("boom at 5"), "{err}");
     }
 }
