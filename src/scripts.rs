@@ -3,8 +3,21 @@
 use anyhow::{Context, Result, bail};
 use serde_norway::Value;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+/// Returned when a user script finishes with a non-zero exit code.
+#[derive(Debug)]
+pub struct ScriptExit(pub i32);
+
+impl fmt::Display for ScriptExit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "script exited with status {}", self.0)
+    }
+}
+
+impl std::error::Error for ScriptExit {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Script {
@@ -155,17 +168,8 @@ pub fn execute(project_dir: &Path, config: &Config, name: &str, args: &[String])
         bail!("script `{name}` is not defined in flux.yaml (available: {available})");
     };
 
-    let program = if uses_positional(&script.run) {
-        script.run.clone()
-    } else {
-        format!("{} \"$@\"", script.run)
-    };
-    let mut command = Command::new("sh");
+    let mut command = build_shell_command(&script.run, name, args);
     command
-        .arg("-c")
-        .arg(program)
-        .arg(name)
-        .args(args)
         .current_dir(project_dir)
         .env("FLUX_ROOT", project_dir)
         .env("FLUX_SCRIPT", name)
@@ -179,15 +183,38 @@ pub fn execute(project_dir: &Path, config: &Config, name: &str, args: &[String])
         .status()
         .with_context(|| format!("running script `{name}`"))?;
     if !status.success() {
-        std::process::exit(status.code().unwrap_or(1));
+        return Err(ScriptExit(status.code().unwrap_or(1)).into());
     }
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn build_shell_command(run: &str, name: &str, args: &[String]) -> Command {
+    let program = if uses_positional(run) {
+        run.to_string()
+    } else {
+        format!("{run} \"$@\"")
+    };
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(program).arg(name).args(args);
+    command
+}
+
+#[cfg(windows)]
+fn build_shell_command(run: &str, _name: &str, args: &[String]) -> Command {
+    let mut command = Command::new("cmd");
+    command.arg("/C").arg(run).args(args);
+    command
 }
 
 fn uses_positional(command: &str) -> bool {
     command.contains("$@")
         || command.contains("${@}")
-        || (1..=9).any(|index| command.contains(&format!("${index}")))
+        || command.contains("$*")
+        || command.contains("${*}")
+        || (1..=9).any(|index| {
+            command.contains(&format!("${index}")) || command.contains(&format!("${{{index}"))
+        })
 }
 
 #[cfg(test)]
@@ -232,8 +259,19 @@ scripts:
     #[test]
     fn detects_positional_arguments() {
         assert!(uses_positional("echo $1"));
+        assert!(uses_positional("echo ${1:-default}"));
         assert!(uses_positional("run \"$@\""));
+        assert!(uses_positional("run \"$*\""));
+        assert!(uses_positional("run \"${*}\""));
         assert!(!uses_positional("flutter test"));
+    }
+
+    #[test]
+    fn returns_script_exit_code_without_aborting_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::parse("scripts:\n  fail: exit 7\n").unwrap();
+        let err = execute(dir.path(), &config, "fail", &[]).unwrap_err();
+        assert_eq!(err.downcast_ref::<ScriptExit>().unwrap().0, 7);
     }
 
     #[test]

@@ -243,9 +243,25 @@ fn find_flutter_root() -> Result<Option<PathBuf>> {
 
 fn find_on_path(exe: &str) -> Option<PathBuf> {
     let paths = std::env::var_os("PATH")?;
-    std::env::split_paths(&paths)
-        .map(|dir| dir.join(exe))
-        .find(|candidate| candidate.is_file())
+    #[cfg(windows)]
+    let candidates = [
+        format!("{exe}.bat"),
+        format!("{exe}.cmd"),
+        format!("{exe}.exe"),
+        exe.to_string(),
+    ];
+    #[cfg(not(windows))]
+    let candidates = [exe];
+
+    for dir in std::env::split_paths(&paths) {
+        for name in &candidates {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

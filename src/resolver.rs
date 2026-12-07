@@ -416,35 +416,7 @@ impl<'a, P: Provider> Resolver<'a, P> {
     }
 
     pub fn resolve(&mut self, root: &Pubspec) -> Result<Resolution> {
-        if root.has_workspace {
-            bail!("workspace pubspecs are not supported by flux yet");
-        }
-        let dart_constraint = self
-            .sdk
-            .effective_dart_constraint(root.environment_sdk.as_ref());
-        if !dart_constraint.allows(&self.sdk.dart_version) {
-            bail!(
-                "this package requires Dart {dart_constraint}, but the current SDK is {}",
-                self.sdk.dart_version
-            );
-        }
-        if let Some(constraint) = &root.environment_flutter {
-            let effective = self.sdk.effective_flutter_constraint(
-                constraint,
-                true,
-                root.environment_sdk.as_ref(),
-            );
-            match &self.sdk.flutter_version {
-                Some(version) if effective.allows(version) => {}
-                Some(version) => bail!(
-                    "this package requires Flutter {effective}, but the current SDK is {version}"
-                ),
-                None if !self.sdk.packages.is_empty() => {}
-                None => {
-                    bail!("this package requires Flutter {effective}, but no Flutter SDK was found")
-                }
-            }
-        }
+        check_root_environment(self.sdk, root)?;
 
         let graph = PubGrubProvider {
             provider: RefCell::new(self.provider),
@@ -542,7 +514,36 @@ impl<'a, P: Provider> Resolver<'a, P> {
     }
 }
 
-fn normalize_source(source: &Source, parent_dir: Option<&Path>) -> Result<Source> {
+/// Validate that the root pubspec is supported by the active Dart/Flutter SDK.
+pub fn check_root_environment(sdk: &Sdk, root: &Pubspec) -> Result<()> {
+    if root.has_workspace {
+        bail!("workspace pubspecs are not supported by flux yet");
+    }
+    let dart_constraint = sdk.effective_dart_constraint(root.environment_sdk.as_ref());
+    if !dart_constraint.allows(&sdk.dart_version) {
+        bail!(
+            "this package requires Dart {dart_constraint}, but the current SDK is {}",
+            sdk.dart_version
+        );
+    }
+    if let Some(constraint) = &root.environment_flutter {
+        let effective =
+            sdk.effective_flutter_constraint(constraint, true, root.environment_sdk.as_ref());
+        match &sdk.flutter_version {
+            Some(version) if effective.allows(version) => {}
+            Some(version) => {
+                bail!("this package requires Flutter {effective}, but the current SDK is {version}")
+            }
+            None if !sdk.packages.is_empty() => {}
+            None => {
+                bail!("this package requires Flutter {effective}, but no Flutter SDK was found")
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn normalize_source(source: &Source, parent_dir: Option<&Path>) -> Result<Source> {
     match source {
         Source::Hosted { url } => Ok(Source::Hosted {
             url: normalize_host(url),
@@ -570,7 +571,7 @@ fn normalize_source(source: &Source, parent_dir: Option<&Path>) -> Result<Source
     }
 }
 
-fn normalized_git_path(path: Option<&str>) -> &str {
+pub(crate) fn normalized_git_path(path: Option<&str>) -> &str {
     match path {
         None | Some("") | Some(".") => ".",
         Some(other) => other,
@@ -609,7 +610,7 @@ fn comparator_range(comparator: &Comparator) -> Ranges<Version> {
     }
 }
 
-fn same_source(a: &Source, b: &Source) -> bool {
+pub(crate) fn same_source(a: &Source, b: &Source) -> bool {
     match (a, b) {
         (Source::Hosted { url: a }, Source::Hosted { url: b }) => {
             normalize_host(a) == normalize_host(b)
@@ -618,7 +619,7 @@ fn same_source(a: &Source, b: &Source) -> bool {
     }
 }
 
-fn normalize_host(url: &Option<String>) -> Option<String> {
+pub(crate) fn normalize_host(url: &Option<String>) -> Option<String> {
     match url.as_deref() {
         None | Some("https://pub.dev") | Some("https://pub.dev/") => None,
         Some(other) => Some(other.trim_end_matches('/').to_string()),

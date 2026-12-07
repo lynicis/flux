@@ -134,6 +134,9 @@ fn main() {
     };
 
     if let Err(error) = result {
+        if let Some(exit) = error.downcast_ref::<flux::scripts::ScriptExit>() {
+            std::process::exit(exit.0);
+        }
         eprintln!("error: {error:#}");
         std::process::exit(1);
     }

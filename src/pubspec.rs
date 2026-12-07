@@ -398,7 +398,10 @@ pub fn set_dependency(text: &str, section: &str, name: &str, rendered: &str) -> 
         lines.splice(start..stop, [format!("{spaces}{name}: {rendered}")]);
     } else {
         let mut at = end;
-        while at > header + 1 && lines[at - 1].trim().is_empty() {
+        while at > header + 1
+            && (is_blank(&lines[at - 1])
+                || (indent_of(&lines[at - 1]) == 0 && is_comment(&lines[at - 1])))
+        {
             at -= 1;
         }
         lines.insert(at, format!("{spaces}{name}: {rendered}"));
@@ -458,12 +461,12 @@ fn section_range(lines: &[String], section: &str) -> Option<(usize, usize)> {
             return false;
         };
         let tail = tail.trim_start();
-        tail.is_empty() || tail.starts_with('{') || tail.starts_with('[')
+        tail.is_empty() || tail.starts_with('#') || tail.starts_with('{') || tail.starts_with('[')
     })?;
     let mut end = header + 1;
     while end < lines.len() {
         let line = &lines[end];
-        if is_blank(line) {
+        if is_blank(line) || is_comment(line) {
             end += 1;
             continue;
         }
@@ -482,7 +485,7 @@ fn inline_section_mapping(line: &str, section: &str) -> Option<Mapping> {
         .strip_prefix(section)?
         .strip_prefix(':')?
         .trim();
-    if rest.is_empty() {
+    if rest.is_empty() || rest.starts_with('#') {
         return None;
     }
     match serde_norway::from_str(rest).ok()? {
@@ -524,12 +527,13 @@ fn entry_range(lines: &[String], from: usize, end: usize, name: &str) -> Option<
     })?;
     let mut stop = start + 1;
     while stop < end {
-        if !is_blank(&lines[stop]) && indent_of(&lines[stop]) <= indent {
+        if !is_blank(&lines[stop]) && !is_comment(&lines[stop]) && indent_of(&lines[stop]) <= indent
+        {
             break;
         }
         stop += 1;
     }
-    while stop > start + 1 && is_blank(&lines[stop - 1]) {
+    while stop > start + 1 && (is_blank(&lines[stop - 1]) || is_comment(&lines[stop - 1])) {
         stop -= 1;
     }
     Some((start, stop))
@@ -762,5 +766,29 @@ dependency_overrides:
         assert!(Pubspec::parse("name: ../evil\n").is_err());
         assert!(Pubspec::parse("name: app\ndependencies:\n  ../evil: ^1.0.0\n").is_err());
         assert!(Pubspec::parse("name: app\ndependencies:\n  a/b: ^1.0.0\n").is_err());
+    }
+
+    #[test]
+    fn edits_sections_with_header_and_column_zero_comments() {
+        let text = "name: x\ndependencies: # runtime\n  flutter:\n    sdk: flutter\n# local packages\n  http: ^1.0.0\n\n# dev section\ndev_dependencies:\n  test: ^1.0.0\n";
+        let out = set_dependency(text, "dependencies", "http", "^1.5.0");
+        let p = Pubspec::parse(&out).unwrap();
+        assert_eq!(out.matches("dependencies:").count(), 2); // dependencies + dev_dependencies
+        assert_eq!(out.matches("  http:").count(), 1);
+        assert_eq!(
+            p.dependencies["http"].constraint_text.as_deref(),
+            Some("^1.5.0")
+        );
+
+        let out = set_dependency(&out, "dependencies", "dio", "^5.0.0");
+        assert!(
+            out.contains("  dio: ^5.0.0\n\n# dev section\ndev_dependencies:"),
+            "{out}"
+        );
+
+        let out = remove_dependency(&out, "dependencies", "http");
+        let p = Pubspec::parse(&out).unwrap();
+        assert!(!p.dependencies.contains_key("http"));
+        assert!(p.dependencies.contains_key("dio"));
     }
 }

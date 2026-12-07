@@ -206,7 +206,8 @@ pub fn get(dir: Option<&Path>, offline: bool, dry_run: bool, verbose: bool) -> R
         let Some(lock) = project.lock.as_ref() else {
             bail!("no pubspec.lock; run `flux get` without --offline first");
         };
-        verify_lock_satisfies_pubspec(&project.pubspec, lock)?;
+        crate::resolver::check_root_environment(&project.sdk, &project.pubspec)?;
+        verify_lock_satisfies_pubspec(&project.dir, &project.pubspec, lock)?;
         let resolution = resolution_from_lock(&project, lock)?;
         if dry_run {
             println!("Dry run: no files were changed.");
@@ -222,14 +223,19 @@ pub fn get(dir: Option<&Path>, offline: bool, dry_run: bool, verbose: bool) -> R
     apply(&project, &plan, None, &project.pubspec, dry_run)
 }
 
-fn verify_lock_satisfies_pubspec(pubspec: &Pubspec, lock: &Lockfile) -> Result<()> {
+fn verify_lock_satisfies_pubspec(
+    project_dir: &Path,
+    pubspec: &Pubspec,
+    lock: &Lockfile,
+) -> Result<()> {
     for deps in [&pubspec.dependencies, &pubspec.dev_dependencies] {
         for (name, dep) in deps {
+            let effective = pubspec.dependency_overrides.get(name).unwrap_or(dep);
             let Some(entry) = lock.packages.get(name) else {
                 bail!("`{name}` is not in pubspec.lock; run `flux get` online");
             };
-            if !dep.constraint.allows(&entry.version)
-                || !same_lock_source(&dep.source, &entry.source)
+            if !effective.constraint.allows(&entry.version)
+                || !same_lock_source(project_dir, &effective.source, &entry.source)
             {
                 bail!("pubspec.lock is out of date for `{name}`; run `flux get` online");
             }
@@ -238,12 +244,53 @@ fn verify_lock_satisfies_pubspec(pubspec: &Pubspec, lock: &Lockfile) -> Result<(
     Ok(())
 }
 
-fn same_lock_source(source: &Source, locked: &LockSource) -> bool {
+fn same_lock_source(project_dir: &Path, source: &Source, locked: &LockSource) -> bool {
     match (source, locked) {
-        (Source::Hosted { .. }, LockSource::Hosted { .. }) => true,
-        (Source::Sdk { .. }, LockSource::Sdk { .. }) => true,
-        (Source::Path { path }, LockSource::Path { path: locked, .. }) => locked == path,
-        (Source::Git { url, .. }, LockSource::Git { url: locked, .. }) => url == locked,
+        (
+            Source::Hosted { url },
+            LockSource::Hosted {
+                url: locked_url, ..
+            },
+        ) => {
+            crate::resolver::normalize_host(url)
+                == crate::resolver::normalize_host(&Some(locked_url.clone()))
+        }
+        (Source::Sdk { sdk }, LockSource::Sdk { name }) => sdk == name,
+        (
+            Source::Path { .. },
+            LockSource::Path {
+                path: locked_path, ..
+            },
+        ) => {
+            let locked_source = Source::Path {
+                path: locked_path.clone(),
+            };
+            match (
+                crate::resolver::normalize_source(source, Some(project_dir)),
+                crate::resolver::normalize_source(&locked_source, Some(project_dir)),
+            ) {
+                (Ok(a), Ok(b)) => crate::resolver::same_source(&a, &b),
+                _ => false,
+            }
+        }
+        (
+            Source::Git {
+                url,
+                reference,
+                path,
+            },
+            LockSource::Git {
+                url: locked_url,
+                reference: locked_ref,
+                path: locked_path,
+                ..
+            },
+        ) => {
+            url == locked_url
+                && reference == locked_ref
+                && crate::resolver::normalized_git_path(path.as_deref())
+                    == crate::resolver::normalized_git_path(locked_path.as_deref())
+        }
         _ => false,
     }
 }
@@ -484,9 +531,30 @@ fn parse_package_spec(spec: &str) -> Result<(String, Option<String>)> {
 fn latest_version(info: &PackageInfo) -> Result<&crate::pubdev::VersionInfo> {
     info.versions
         .iter()
-        .find(|version| !version.version.is_prerelease())
+        .find(|version| !version.retracted && !version.version.is_prerelease())
+        .or_else(|| info.versions.iter().find(|version| !version.retracted))
         .or_else(|| info.versions.first())
         .with_context(|| format!("package `{}` has no published versions", info.name))
+}
+
+fn upgradable_version(
+    info: &PackageInfo,
+    constraint: &VersionConstraint,
+    sdk: &Sdk,
+) -> Option<Version> {
+    let matches = |version: &&crate::pubdev::VersionInfo| {
+        !version.retracted
+            && constraint.allows(&version.version)
+            && version
+                .pubspec()
+                .map(|pubspec| sdk.supports(&pubspec))
+                .unwrap_or(false)
+    };
+    info.versions
+        .iter()
+        .find(|version| !version.version.is_prerelease() && matches(version))
+        .or_else(|| info.versions.iter().find(matches))
+        .map(|version| version.version.clone())
 }
 
 // --- outdated / deps --------------------------------------------------------
@@ -514,17 +582,7 @@ pub fn outdated(dir: Option<&Path>, json: bool, verbose: bool) -> Result<()> {
             };
             let info = project.client.package_info(name, url.as_deref())?;
             let latest = latest_version(&info)?.version.clone();
-            let upgradable = info
-                .versions
-                .iter()
-                .find(|version| {
-                    dep.constraint.allows(&version.version)
-                        && version
-                            .pubspec()
-                            .map(|pubspec| project.sdk.supports(&pubspec))
-                            .unwrap_or(false)
-                })
-                .map(|version| version.version.clone());
+            let upgradable = upgradable_version(&info, &dep.constraint, &project.sdk);
             rows.push(OutdatedRow {
                 name: name.clone(),
                 current: lock
@@ -589,12 +647,22 @@ pub fn deps(dir: Option<&Path>, include_dev: bool, json: bool, verbose: bool) ->
         let mut root = serde_json::Map::new();
         root.insert(
             "dependencies".into(),
-            tree_json(&main.keys().cloned().collect::<Vec<_>>(), lock, &children),
+            tree_json(
+                &main.keys().cloned().collect::<Vec<_>>(),
+                lock,
+                &children,
+                &mut Vec::new(),
+            ),
         );
         if include_dev {
             root.insert(
                 "devDependencies".into(),
-                tree_json(&dev.keys().cloned().collect::<Vec<_>>(), lock, &children),
+                tree_json(
+                    &dev.keys().cloned().collect::<Vec<_>>(),
+                    lock,
+                    &children,
+                    &mut Vec::new(),
+                ),
             );
         }
         println!(
@@ -686,6 +754,7 @@ fn tree_json(
     deps: &[String],
     lock: &Lockfile,
     children: &BTreeMap<String, Vec<String>>,
+    ancestors: &mut Vec<String>,
 ) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     for name in deps {
@@ -700,20 +769,15 @@ fn tree_json(
                 .map(serde_json::Value::String)
                 .unwrap_or(serde_json::Value::Null),
         );
-        let mut nested = serde_json::Map::new();
-        if let Some(children) = children.get(name) {
-            for child in children {
-                nested.insert(
-                    child.clone(),
-                    lock.packages
-                        .get(child)
-                        .map(|p| serde_json::json!({"version": p.version.to_string()}))
-                        .unwrap_or(serde_json::Value::Null),
-                );
-            }
-        }
-        if !nested.is_empty() {
-            entry.insert("dependencies".into(), serde_json::Value::Object(nested));
+        if ancestors.contains(name) {
+            entry.insert("circular".into(), serde_json::Value::Bool(true));
+        } else if let Some(nested) = children.get(name)
+            && !nested.is_empty()
+        {
+            ancestors.push(name.clone());
+            let sub = tree_json(nested, lock, children, ancestors);
+            ancestors.pop();
+            entry.insert("dependencies".into(), sub);
         }
         map.insert(name.clone(), serde_json::Value::Object(entry));
     }
@@ -779,7 +843,7 @@ pub fn info(package: &str, json: bool) -> Result<()> {
             .collect();
         let value = serde_json::json!({
             "name": info.name,
-            "latest": info.latest().map(|v| v.version.to_string()),
+            "latest": latest.version.to_string(),
             "description": info.description,
             "homepage": info.homepage,
             "repository": info.repository,
@@ -931,12 +995,32 @@ mod tests {
             repository: None,
             versions: vec![
                 version_info("2.0.0-beta.1", false),
+                version_info("1.5.0", true),
                 version_info("1.4.0", false),
             ],
         };
         assert_eq!(
             latest_version(&info).unwrap().version,
             Version::new(1, 4, 0)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = fake_project(dir.path(), "name: app\n", None);
+        let constraint = VersionConstraint::parse("^1.0.0").unwrap();
+        let info_with_pre = PackageInfo {
+            name: "demo".into(),
+            description: None,
+            homepage: None,
+            repository: None,
+            versions: vec![
+                version_info("1.6.0-beta.1", false),
+                version_info("1.5.0", true),
+                version_info("1.4.0", false),
+            ],
+        };
+        assert_eq!(
+            upgradable_version(&info_with_pre, &constraint, &project.sdk),
+            Some(Version::new(1, 4, 0))
         );
 
         let pre_only = PackageInfo {
@@ -963,19 +1047,21 @@ mod tests {
 
     #[test]
     fn verifies_lock_against_pubspec() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("local_pkg")).unwrap();
         let pubspec = Pubspec::parse(
-            "name: app\nenvironment:\n  sdk: ^3.0.0\ndependencies:\n  http: ^1.0.0\n",
+            "name: app\nenvironment:\n  sdk: ^3.0.0\ndependencies:\n  http: ^1.0.0\n  local_pkg:\n    path: ./local_pkg\ndependency_overrides:\n  http: ^2.0.0\n",
         )
         .unwrap();
         let mut lock = Lockfile::default();
-        assert!(verify_lock_satisfies_pubspec(&pubspec, &lock).is_err());
+        assert!(verify_lock_satisfies_pubspec(dir.path(), &pubspec, &lock).is_err());
 
         lock.packages.insert(
             "http".into(),
             LockedPackage {
                 name: "http".into(),
-                version: Version::new(1, 2, 0),
-                dependency: Some("direct main".into()),
+                version: Version::new(2, 1, 0),
+                dependency: Some("direct overridden".into()),
                 source: LockSource::Hosted {
                     name: "http".into(),
                     url: "https://pub.dev".into(),
@@ -983,10 +1069,27 @@ mod tests {
                 },
             },
         );
-        assert!(verify_lock_satisfies_pubspec(&pubspec, &lock).is_ok());
+        lock.packages.insert(
+            "local_pkg".into(),
+            LockedPackage {
+                name: "local_pkg".into(),
+                version: Version::new(0, 1, 0),
+                dependency: Some("direct main".into()),
+                source: LockSource::Path {
+                    path: "local_pkg".into(),
+                    relative: true,
+                },
+            },
+        );
+        assert!(verify_lock_satisfies_pubspec(dir.path(), &pubspec, &lock).is_ok());
 
-        lock.packages.get_mut("http").unwrap().version = Version::new(2, 0, 0);
-        assert!(verify_lock_satisfies_pubspec(&pubspec, &lock).is_err());
+        // Switching hosted URL must be detected as stale.
+        lock.packages.get_mut("http").unwrap().source = LockSource::Hosted {
+            name: "http".into(),
+            url: "https://custom.pub".into(),
+            sha256: None,
+        };
+        assert!(verify_lock_satisfies_pubspec(dir.path(), &pubspec, &lock).is_err());
     }
 
     #[test]
@@ -1063,8 +1166,42 @@ mod tests {
 
         let children = lock_children(&project, &lock);
         assert_eq!(children["http"], vec!["meta".to_string()]);
-        let json = tree_json(&["http".into()], &lock, &children);
+        let json = tree_json(&["http".into()], &lock, &children, &mut Vec::new());
         assert_eq!(json["http"]["version"], "1.2.0");
+    }
+
+    #[test]
+    fn tree_json_recurses_deep_and_marks_cycles() {
+        let mut lock = Lockfile::default();
+        for name in ["a", "b", "c"] {
+            lock.packages.insert(
+                name.into(),
+                LockedPackage {
+                    name: name.into(),
+                    version: Version::new(1, 0, 0),
+                    dependency: Some("transitive".into()),
+                    source: LockSource::Hosted {
+                        name: name.into(),
+                        url: "https://pub.dev".into(),
+                        sha256: None,
+                    },
+                },
+            );
+        }
+        let mut children = BTreeMap::new();
+        children.insert("a".into(), vec!["b".into()]);
+        children.insert("b".into(), vec!["c".into()]);
+        children.insert("c".into(), vec!["a".into()]);
+
+        let json = tree_json(&["a".into()], &lock, &children, &mut Vec::new());
+        assert_eq!(
+            json["a"]["dependencies"]["b"]["dependencies"]["c"]["version"],
+            "1.0.0"
+        );
+        assert_eq!(
+            json["a"]["dependencies"]["b"]["dependencies"]["c"]["dependencies"]["a"]["circular"],
+            true
+        );
     }
 
     #[test]

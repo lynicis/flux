@@ -187,7 +187,7 @@ impl Lockfile {
                     LockSource::Path {
                         path: relative
                             .as_ref()
-                            .map(|p| p.to_string_lossy().into_owned())
+                            .map(|p| path_to_posix(p))
                             .unwrap_or_else(|| path.clone()),
                         relative: relative.is_some(),
                     }
@@ -396,6 +396,24 @@ fn value_as_string(value: &Value) -> Option<String> {
         Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
         _ => None,
+    }
+}
+
+/// Render a relative `Path` using forward slashes so lockfiles match pub across OSes.
+fn path_to_posix(path: &Path) -> String {
+    let parts: Vec<String> = path
+        .components()
+        .map(|c| match c {
+            Component::CurDir => ".".into(),
+            Component::ParentDir => "..".into(),
+            Component::Normal(s) => s.to_string_lossy().into_owned(),
+            other => other.as_os_str().to_string_lossy().into_owned(),
+        })
+        .collect();
+    if parts.is_empty() {
+        ".".into()
+    } else {
+        parts.join("/")
     }
 }
 
