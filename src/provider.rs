@@ -130,3 +130,116 @@ fn absolute(path: &Path) -> Result<PathBuf> {
         .or_else(|_| std::path::absolute(path))
         .with_context(|| format!("resolving {}", path.display()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn fake_sdk(root: &Path) -> Sdk {
+        std::fs::create_dir_all(root.join("bin/cache/dart-sdk")).unwrap();
+        std::fs::write(root.join("bin/cache/dart-sdk/version"), "3.14.2\n").unwrap();
+        Sdk::from_flutter_root(root).unwrap()
+    }
+
+    fn init_git_repo(dir: &Path) -> String {
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn read_pubspec_checks_declared_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("pubspec.yaml"),
+            "name: alpha\nversion: 1.0.0\n",
+        )
+        .unwrap();
+        assert_eq!(read_pubspec("alpha", dir.path()).unwrap().name, "alpha");
+        let err = read_pubspec("beta", dir.path()).unwrap_err().to_string();
+        assert!(err.contains("declares the name `alpha`"), "{err}");
+    }
+
+    #[test]
+    fn path_provider_resolves_local_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("pubspec.yaml"),
+            "name: local_pkg\nversion: 2.3.4\n",
+        )
+        .unwrap();
+
+        let sdk = fake_sdk(&dir.path().join("sdk"));
+        let cache = Cache::with_root(dir.path().join("cache"), true).unwrap();
+        let client = Client::new(true).unwrap();
+        let mut provider = NetworkProvider::new(&client, &sdk, &cache);
+
+        let candidate = provider.path("local_pkg", &pkg).unwrap();
+        assert_eq!(candidate.version, Version::new(2, 3, 4));
+        assert_eq!(candidate.dir.unwrap(), std::fs::canonicalize(&pkg).unwrap());
+        assert!(provider.path("missing", &dir.path().join("nope")).is_err());
+    }
+
+    #[test]
+    fn git_provider_resolves_subdir_and_rejects_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("packages/sub")).unwrap();
+        std::fs::write(
+            repo.join("packages/sub/pubspec.yaml"),
+            "name: sub_pkg\nversion: 0.4.0\n",
+        )
+        .unwrap();
+        // Outside package that a malicious path might try to escape into.
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("pubspec.yaml"),
+            "name: sub_pkg\nversion: 9.9.9\n",
+        )
+        .unwrap();
+        let sha = init_git_repo(&repo);
+
+        let sdk = fake_sdk(&dir.path().join("sdk"));
+        let cache = Cache::with_root(dir.path().join("cache"), false).unwrap();
+        let client = Client::new(false).unwrap();
+        let mut provider = NetworkProvider::new(&client, &sdk, &cache);
+
+        let url = repo.to_string_lossy().into_owned();
+        let candidate = provider
+            .git("sub_pkg", &url, Some(&sha), Some("packages/sub"))
+            .unwrap();
+        assert_eq!(candidate.version, Version::new(0, 4, 0));
+        assert_eq!(candidate.resolved_ref.as_deref(), Some(sha.as_str()));
+
+        let err = provider
+            .git("sub_pkg", &url, Some(&sha), Some("../../../outside"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("escapes its checkout"), "{err}");
+    }
+}

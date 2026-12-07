@@ -858,3 +858,218 @@ pub fn run(dir: Option<&Path>, list: bool, script: Option<&str>, args: &[String]
     };
     scripts::execute(&project_dir, &config, script, args)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lockfile::LockedPackage;
+    use crate::pubdev::VersionInfo;
+
+    fn fake_project(root: &Path, pubspec_yaml: &str, lock: Option<Lockfile>) -> Project {
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(root.join("pubspec.yaml"), pubspec_yaml).unwrap();
+        let sdk_dir = root.join(".fake_sdk");
+        std::fs::create_dir_all(sdk_dir.join("bin/cache/dart-sdk")).unwrap();
+        std::fs::write(sdk_dir.join("bin/cache/dart-sdk/version"), "3.14.2\n").unwrap();
+        std::fs::write(
+            sdk_dir.join("bin/cache/flutter.version.json"),
+            r#"{"frameworkVersion":"3.50.2"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(sdk_dir.join("packages/flutter")).unwrap();
+        std::fs::write(
+            sdk_dir.join("packages/flutter/pubspec.yaml"),
+            "name: flutter\nenvironment:\n  sdk: ^3.13.0-0\n",
+        )
+        .unwrap();
+        let sdk = Sdk::from_flutter_root(&sdk_dir).unwrap();
+        let cache = Cache::with_root(root.join(".pub_cache"), true).unwrap();
+        let client = Client::new(true).unwrap();
+        let pubspec = Pubspec::parse(pubspec_yaml).unwrap();
+        Project {
+            dir: root.to_path_buf(),
+            pubspec,
+            text: pubspec_yaml.to_string(),
+            sdk,
+            cache,
+            client,
+            lock,
+        }
+    }
+
+    fn version_info(ver: &str, retracted: bool) -> VersionInfo {
+        VersionInfo {
+            version: Version::parse(ver).unwrap(),
+            pubspec: serde_json::json!({
+                "name": "demo",
+                "version": ver,
+                "environment": { "sdk": "^3.0.0" }
+            }),
+            archive_url: format!("https://pub.dev/api/archives/demo-{ver}.tar.gz"),
+            archive_sha256: None,
+            retracted,
+        }
+    }
+
+    #[test]
+    fn parses_package_specs() {
+        assert_eq!(parse_package_spec("http").unwrap(), ("http".into(), None));
+        assert_eq!(
+            parse_package_spec("http@^1.2.0").unwrap(),
+            ("http".into(), Some("^1.2.0".into()))
+        );
+        assert_eq!(
+            parse_package_spec("http:>=1.0.0 <2.0.0").unwrap(),
+            ("http".into(), Some(">=1.0.0 <2.0.0".into()))
+        );
+        assert!(parse_package_spec("../evil").is_err());
+        assert!(parse_package_spec("BadName").is_err());
+        assert!(parse_package_spec("http@").is_err());
+        assert!(parse_package_spec("http:   ").is_err());
+    }
+
+    #[test]
+    fn selects_latest_stable_version() {
+        let info = PackageInfo {
+            name: "demo".into(),
+            description: None,
+            homepage: None,
+            repository: None,
+            versions: vec![
+                version_info("2.0.0-beta.1", false),
+                version_info("1.4.0", false),
+            ],
+        };
+        assert_eq!(
+            latest_version(&info).unwrap().version,
+            Version::new(1, 4, 0)
+        );
+
+        let pre_only = PackageInfo {
+            name: "demo".into(),
+            description: None,
+            homepage: None,
+            repository: None,
+            versions: vec![version_info("0.1.0-dev.1", false)],
+        };
+        assert_eq!(
+            latest_version(&pre_only).unwrap().version.to_string(),
+            "0.1.0-dev.1"
+        );
+
+        let empty = PackageInfo {
+            name: "demo".into(),
+            description: None,
+            homepage: None,
+            repository: None,
+            versions: vec![],
+        };
+        assert!(latest_version(&empty).is_err());
+    }
+
+    #[test]
+    fn verifies_lock_against_pubspec() {
+        let pubspec = Pubspec::parse(
+            "name: app\nenvironment:\n  sdk: ^3.0.0\ndependencies:\n  http: ^1.0.0\n",
+        )
+        .unwrap();
+        let mut lock = Lockfile::default();
+        assert!(verify_lock_satisfies_pubspec(&pubspec, &lock).is_err());
+
+        lock.packages.insert(
+            "http".into(),
+            LockedPackage {
+                name: "http".into(),
+                version: Version::new(1, 2, 0),
+                dependency: Some("direct main".into()),
+                source: LockSource::Hosted {
+                    name: "http".into(),
+                    url: "https://pub.dev".into(),
+                    sha256: None,
+                },
+            },
+        );
+        assert!(verify_lock_satisfies_pubspec(&pubspec, &lock).is_ok());
+
+        lock.packages.get_mut("http").unwrap().version = Version::new(2, 0, 0);
+        assert!(verify_lock_satisfies_pubspec(&pubspec, &lock).is_err());
+    }
+
+    #[test]
+    fn hydrates_resolution_from_lock_and_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cached_http = dir.path().join(".pub_cache/hosted/pub.dev/http-1.2.0");
+        std::fs::create_dir_all(&cached_http).unwrap();
+        std::fs::write(
+            cached_http.join("pubspec.yaml"),
+            "name: http\nversion: 1.2.0\ndependencies:\n  meta: ^1.0.0\n",
+        )
+        .unwrap();
+        let local_pkg = dir.path().join("local_pkg");
+        std::fs::create_dir_all(&local_pkg).unwrap();
+        std::fs::write(
+            local_pkg.join("pubspec.yaml"),
+            "name: local_pkg\nversion: 0.1.0\n",
+        )
+        .unwrap();
+
+        let mut lock = Lockfile::default();
+        lock.packages.insert(
+            "http".into(),
+            LockedPackage {
+                name: "http".into(),
+                version: Version::new(1, 2, 0),
+                dependency: Some("direct main".into()),
+                source: LockSource::Hosted {
+                    name: "http".into(),
+                    url: "https://pub.dev".into(),
+                    sha256: Some("abc".into()),
+                },
+            },
+        );
+        lock.packages.insert(
+            "local_pkg".into(),
+            LockedPackage {
+                name: "local_pkg".into(),
+                version: Version::new(0, 1, 0),
+                dependency: Some("direct main".into()),
+                source: LockSource::Path {
+                    path: "local_pkg".into(),
+                    relative: true,
+                },
+            },
+        );
+        lock.packages.insert(
+            "flutter".into(),
+            LockedPackage {
+                name: "flutter".into(),
+                version: Version::new(0, 0, 0),
+                dependency: Some("direct main".into()),
+                source: LockSource::Sdk {
+                    name: "flutter".into(),
+                },
+            },
+        );
+
+        let project = fake_project(
+            dir.path(),
+            "name: app\nenvironment:\n  sdk: ^3.0.0\ndependencies:\n  http: ^1.0.0\n  local_pkg:\n    path: local_pkg\n  flutter:\n    sdk: flutter\n",
+            Some(lock.clone()),
+        );
+        let res = resolution_from_lock(&project, &lock).unwrap();
+        assert_eq!(res.packages.len(), 3);
+        assert_eq!(
+            res.packages["http"].dir.as_deref(),
+            Some(cached_http.as_path())
+        );
+        assert_eq!(
+            res.packages["local_pkg"].dir.as_deref(),
+            Some(local_pkg.as_path())
+        );
+
+        let children = lock_children(&project, &lock);
+        assert_eq!(children["http"], vec!["meta".to_string()]);
+        let json = tree_json(&["http".into()], &lock, &children);
+        assert_eq!(json["http"]["version"], "1.2.0");
+    }
+}
