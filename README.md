@@ -1,9 +1,17 @@
+<p align="center">
+  <img src="assets/logo.png" width="240" alt="flux logo: an orange crab in a mechanic apron running a package conveyor belt">
+</p>
+
 # flux
 
 A native Flutter/Dart package manager and script runner, written in Rust. flux
 talks to pub.dev directly (no `flutter pub` subprocess), writes a pub-compatible
 `pubspec.lock` and `.dart_tool/package_config.json`, and runs named scripts from
 `flux.yaml`.
+
+> **Status: early.** Version 0.1.0, pre-1.0, expect breaking changes between
+> releases. The dependency path is exercised against real Flutter apps; the
+> corners listed under [Limitations](#limitations) are not implemented yet.
 
 ## Install
 
@@ -83,3 +91,7 @@ the lockfile is missing or stale relative to `pubspec.yaml`.
 - Workspace/monorepo pubspecs (`workspace:`) are not supported.
 - `flux publish` is not implemented.
 - `outdated` reports hosted direct dependencies only.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
