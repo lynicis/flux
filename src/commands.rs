@@ -1,0 +1,852 @@
+//! CLI command implementations.
+
+use crate::cache::Cache;
+use crate::lockfile::{LockSource, Lockfile};
+use crate::package_config;
+use crate::provider::NetworkProvider;
+use crate::pubdev::{Client, PackageInfo};
+use crate::pubspec::{self, Pubspec, Source};
+use crate::resolver::{Resolution, ResolvedPackage, ResolvedSdks, Resolver};
+use crate::scripts;
+use crate::sdk::Sdk;
+use crate::version::{Version, VersionConstraint};
+use anyhow::{Context, Result, bail};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub struct Project {
+    pub dir: PathBuf,
+    pub pubspec: Pubspec,
+    pub text: String,
+    pub sdk: Sdk,
+    pub cache: Cache,
+    pub client: Client,
+    pub lock: Option<Lockfile>,
+}
+
+impl Project {
+    pub fn load(dir: Option<&Path>, offline: bool, verbose: bool) -> Result<Self> {
+        let dir = find_project_dir(dir)?;
+        let (pubspec, text) = Pubspec::load(&dir.join("pubspec.yaml"))?;
+        let sdk = Sdk::detect()?;
+        let cache = Cache::new(offline)?;
+        let client = Client::new(offline)?;
+        let lock = Lockfile::load(&dir.join("pubspec.lock"))?;
+        if verbose {
+            eprintln!("flux {}", env!("CARGO_PKG_VERSION"));
+            eprintln!(
+                "project: {} ({} {})",
+                dir.display(),
+                pubspec.name,
+                pubspec
+                    .version
+                    .as_ref()
+                    .map(|v| v.to_string())
+                    .unwrap_or_default()
+            );
+            eprintln!(
+                "Dart {} / Flutter {}",
+                sdk.dart_version,
+                sdk.flutter_version
+                    .as_ref()
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "none".into())
+            );
+            eprintln!("pub cache: {}", cache.root().display());
+        }
+        Ok(Self {
+            dir,
+            pubspec,
+            text,
+            sdk,
+            cache,
+            client,
+            lock,
+        })
+    }
+
+    fn resolve(&self, pubspec: &Pubspec, locked: BTreeMap<String, Version>) -> Result<Resolution> {
+        let mut provider = NetworkProvider::new(&self.client, &self.sdk, &self.cache);
+        let mut resolver =
+            Resolver::new(&mut provider, &self.sdk, self.dir.clone(), pubspec, locked);
+        resolver.resolve(pubspec)
+    }
+
+    fn locked_versions(&self) -> BTreeMap<String, Version> {
+        self.lock
+            .as_ref()
+            .map(Lockfile::versions)
+            .unwrap_or_default()
+    }
+}
+
+fn find_project_dir(dir: Option<&Path>) -> Result<PathBuf> {
+    let start = match dir {
+        Some(dir) => absolute(dir)?,
+        None => std::env::current_dir().context("reading the current directory")?,
+    };
+    for ancestor in start.ancestors() {
+        if ancestor.join("pubspec.yaml").is_file() {
+            return Ok(ancestor.to_path_buf());
+        }
+    }
+    bail!(
+        "could not find pubspec.yaml in {} or any parent directory",
+        start.display()
+    )
+}
+
+fn absolute(path: &Path) -> Result<PathBuf> {
+    std::path::absolute(path).with_context(|| format!("resolving {}", path.display()))
+}
+
+struct Plan {
+    resolution: Resolution,
+    lock: Lockfile,
+}
+
+fn plan(project: &Project, pubspec: &Pubspec, locked: BTreeMap<String, Version>) -> Result<Plan> {
+    let resolution = project.resolve(pubspec, locked)?;
+    let lock = Lockfile::from_resolution(&project.dir, &resolution);
+    Ok(Plan { resolution, lock })
+}
+
+fn apply(
+    project: &Project,
+    plan: &Plan,
+    new_text: Option<&str>,
+    root_pubspec: &Pubspec,
+    dry_run: bool,
+) -> Result<()> {
+    print_changes(project.lock.as_ref(), &plan.lock);
+
+    if dry_run {
+        println!("Dry run: no files were changed.");
+        return Ok(());
+    }
+
+    let missing = count_missing_hosted(&project.cache, &plan.resolution);
+    if missing > 0 {
+        println!("Downloading packages...");
+    }
+    materialize(&project.cache, &plan.resolution)?;
+
+    if let Some(text) = new_text {
+        std::fs::write(project.dir.join("pubspec.yaml"), text).context("writing pubspec.yaml")?;
+    }
+    plan.lock.write(&project.dir.join("pubspec.lock"))?;
+    package_config::write(&project.dir, root_pubspec, &plan.resolution, &project.cache)?;
+    println!("Got dependencies!");
+    Ok(())
+}
+
+fn count_missing_hosted(cache: &Cache, resolution: &Resolution) -> usize {
+    resolution
+        .packages
+        .values()
+        .filter(|package| matches!(package.source, Source::Hosted { .. }))
+        .filter(|package| {
+            cache
+                .hosted_cached(&package.name, &package.version.to_string())
+                .is_none()
+        })
+        .count()
+}
+
+fn materialize(cache: &Cache, resolution: &Resolution) -> Result<()> {
+    for package in resolution.packages.values() {
+        if matches!(package.source, Source::Hosted { .. }) {
+            let url = package
+                .archive_url
+                .as_deref()
+                .with_context(|| format!("no archive URL for `{}`", package.name))?;
+            cache.ensure_hosted(
+                &package.name,
+                &package.version.to_string(),
+                url,
+                package.archive_sha256.as_deref(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn print_changes(old: Option<&Lockfile>, new: &Lockfile) {
+    let empty = BTreeMap::new();
+    let old_packages = old.map(|lock| &lock.packages).unwrap_or(&empty);
+    for name in new.packages.keys() {
+        match old_packages.get(name) {
+            None => {
+                let version = &new.packages[name].version;
+                println!("+ {name} {version}");
+            }
+            Some(before) if before.version != new.packages[name].version => {
+                let version = &new.packages[name].version;
+                println!("> {name} {version} (was {})", before.version);
+            }
+            Some(_) => {}
+        }
+    }
+    for (name, before) in old_packages {
+        if !new.packages.contains_key(name) {
+            println!("- {name} {}", before.version);
+        }
+    }
+}
+
+// --- get -------------------------------------------------------------------
+
+pub fn get(dir: Option<&Path>, offline: bool, dry_run: bool, verbose: bool) -> Result<()> {
+    let project = Project::load(dir, offline, verbose)?;
+    if offline {
+        let Some(lock) = project.lock.as_ref() else {
+            bail!("no pubspec.lock; run `flux get` without --offline first");
+        };
+        verify_lock_satisfies_pubspec(&project.pubspec, lock)?;
+        let resolution = resolution_from_lock(&project, lock)?;
+        if dry_run {
+            println!("Dry run: no files were changed.");
+            return Ok(());
+        }
+        package_config::write(&project.dir, &project.pubspec, &resolution, &project.cache)?;
+        println!("Got dependencies!");
+        return Ok(());
+    }
+    println!("Resolving dependencies...");
+    let locked = project.locked_versions();
+    let plan = plan(&project, &project.pubspec, locked)?;
+    apply(&project, &plan, None, &project.pubspec, dry_run)
+}
+
+fn verify_lock_satisfies_pubspec(pubspec: &Pubspec, lock: &Lockfile) -> Result<()> {
+    for deps in [&pubspec.dependencies, &pubspec.dev_dependencies] {
+        for (name, dep) in deps {
+            let Some(entry) = lock.packages.get(name) else {
+                bail!("`{name}` is not in pubspec.lock; run `flux get` online");
+            };
+            if !dep.constraint.allows(&entry.version)
+                || !same_lock_source(&dep.source, &entry.source)
+            {
+                bail!("pubspec.lock is out of date for `{name}`; run `flux get` online");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn same_lock_source(source: &Source, locked: &LockSource) -> bool {
+    match (source, locked) {
+        (Source::Hosted { .. }, LockSource::Hosted { .. }) => true,
+        (Source::Sdk { .. }, LockSource::Sdk { .. }) => true,
+        (Source::Path { path }, LockSource::Path { path: locked, .. }) => locked == path,
+        (Source::Git { url, .. }, LockSource::Git { url: locked, .. }) => url == locked,
+        _ => false,
+    }
+}
+
+fn resolution_from_lock(project: &Project, lock: &Lockfile) -> Result<Resolution> {
+    let mut packages = BTreeMap::new();
+    for (name, entry) in &lock.packages {
+        let (source, dir, pubspec) = match &entry.source {
+            LockSource::Hosted { url, .. } => {
+                let dir = project
+                    .cache
+                    .hosted_cached(name, &entry.version.to_string())
+                    .with_context(|| {
+                        format!(
+                            "`{name} {}` is not in the pub cache; run `flux get` online",
+                            entry.version
+                        )
+                    })?;
+                let (pubspec, _) = Pubspec::load(&dir.join("pubspec.yaml"))?;
+                (
+                    Source::Hosted {
+                        url: (url != "https://pub.dev").then(|| url.clone()),
+                    },
+                    dir,
+                    pubspec,
+                )
+            }
+            LockSource::Sdk { name: sdk_name } => {
+                let package = project
+                    .sdk
+                    .package(name)
+                    .with_context(|| format!("the {sdk_name} SDK does not provide `{name}`"))?;
+                (
+                    Source::Sdk {
+                        sdk: sdk_name.clone(),
+                    },
+                    package.root.clone(),
+                    package.pubspec.clone(),
+                )
+            }
+            LockSource::Git {
+                url,
+                reference,
+                resolved_ref,
+                path,
+            } => {
+                let resolved = resolved_ref
+                    .as_deref()
+                    .context("git lock entry has no resolved-ref")?;
+                let root = project
+                    .cache
+                    .root()
+                    .join("git")
+                    .join(format!("{name}-{resolved}"));
+                let dir = match path.as_deref() {
+                    Some(sub) if sub != "." => root.join(sub),
+                    _ => root,
+                };
+                let (pubspec, _) = Pubspec::load(&dir.join("pubspec.yaml"))?;
+                (
+                    Source::Git {
+                        url: url.clone(),
+                        reference: reference.clone(),
+                        path: path.clone(),
+                    },
+                    dir,
+                    pubspec,
+                )
+            }
+            LockSource::Path { path, .. } => {
+                let dir = if Path::new(path).is_absolute() {
+                    PathBuf::from(path)
+                } else {
+                    project.dir.join(path)
+                };
+                let (pubspec, _) = Pubspec::load(&dir.join("pubspec.yaml"))?;
+                (
+                    Source::Path {
+                        path: dir.to_string_lossy().into_owned(),
+                    },
+                    dir,
+                    pubspec,
+                )
+            }
+            LockSource::Other { source, .. } => {
+                bail!("unsupported lock source `{source}` for `{name}`")
+            }
+        };
+        packages.insert(
+            name.clone(),
+            ResolvedPackage {
+                name: name.clone(),
+                version: entry.version.clone(),
+                source,
+                pubspec,
+                label: static_label(entry.dependency.as_deref()),
+                dir: Some(dir),
+                archive_url: None,
+                archive_sha256: match &entry.source {
+                    LockSource::Hosted { sha256, .. } => sha256.clone(),
+                    _ => None,
+                },
+                resolved_ref: match &entry.source {
+                    LockSource::Git { resolved_ref, .. } => resolved_ref.clone(),
+                    _ => None,
+                },
+            },
+        );
+    }
+    Ok(Resolution {
+        packages,
+        sdks: ResolvedSdks {
+            dart: lock.sdks.get("dart").cloned(),
+            flutter: lock.sdks.get("flutter").cloned(),
+        },
+    })
+}
+
+fn static_label(label: Option<&str>) -> &'static str {
+    match label {
+        Some("direct main") => "direct main",
+        Some("direct dev") => "direct dev",
+        Some("direct overridden") => "direct overridden",
+        _ => "transitive",
+    }
+}
+
+// --- add / remove / upgrade -------------------------------------------------
+
+pub fn add(
+    dir: Option<&Path>,
+    specs: &[String],
+    dev: bool,
+    dry_run: bool,
+    verbose: bool,
+) -> Result<()> {
+    if specs.is_empty() {
+        bail!("provide at least one package to add");
+    }
+    let project = Project::load(dir, false, verbose)?;
+    let section = if dev {
+        "dev_dependencies"
+    } else {
+        "dependencies"
+    };
+    let other = if dev {
+        "dependencies"
+    } else {
+        "dev_dependencies"
+    };
+    let mut text = project.text.clone();
+
+    for spec in specs {
+        let (name, constraint) = parse_package_spec(spec)?;
+        let constraint_text = match constraint {
+            Some(constraint) => {
+                VersionConstraint::parse(&constraint)
+                    .with_context(|| format!("invalid constraint for `{name}`"))?;
+                project.client.package_info(&name, None)?;
+                constraint
+            }
+            None => {
+                let info = project.client.package_info(&name, None)?;
+                format!("^{}", latest_version(&info)?.version)
+            }
+        };
+        text = pubspec::remove_dependency(&text, other, &name);
+        text = pubspec::set_dependency(
+            &text,
+            section,
+            &name,
+            &pubspec::render_constraint(&constraint_text),
+        );
+    }
+
+    let new_pubspec = Pubspec::parse(&text).context("editing pubspec.yaml")?;
+    println!("Resolving dependencies...");
+    let plan = plan(&project, &new_pubspec, project.locked_versions())?;
+    apply(&project, &plan, Some(&text), &new_pubspec, dry_run)
+}
+
+pub fn remove(dir: Option<&Path>, names: &[String], dry_run: bool, verbose: bool) -> Result<()> {
+    if names.is_empty() {
+        bail!("provide at least one package to remove");
+    }
+    let project = Project::load(dir, false, verbose)?;
+    let mut text = project.text.clone();
+    for name in names {
+        if !project.pubspec.dependencies.contains_key(name)
+            && !project.pubspec.dev_dependencies.contains_key(name)
+        {
+            bail!("`{name}` is not a direct dependency");
+        }
+        text = pubspec::remove_dependency(&text, "dependencies", name);
+        text = pubspec::remove_dependency(&text, "dev_dependencies", name);
+    }
+    let new_pubspec = Pubspec::parse(&text).context("editing pubspec.yaml")?;
+    println!("Resolving dependencies...");
+    let plan = plan(&project, &new_pubspec, project.locked_versions())?;
+    apply(&project, &plan, Some(&text), &new_pubspec, dry_run)
+}
+
+pub fn upgrade(dir: Option<&Path>, names: &[String], dry_run: bool, verbose: bool) -> Result<()> {
+    let project = Project::load(dir, false, verbose)?;
+    let mut locked = project.locked_versions();
+    if names.is_empty() {
+        locked.clear();
+    } else {
+        for name in names {
+            if !locked.contains_key(name) {
+                bail!("`{name}` is not in pubspec.lock");
+            }
+            locked.remove(name);
+        }
+    }
+    println!("Resolving dependencies...");
+    let plan = plan(&project, &project.pubspec, locked)?;
+    apply(&project, &plan, None, &project.pubspec, dry_run)
+}
+
+fn parse_package_spec(spec: &str) -> Result<(String, Option<String>)> {
+    let split = spec.find(['@', ':']);
+    let (name, constraint) = match split {
+        Some(index) => (&spec[..index], Some(spec[index + 1..].to_string())),
+        None => (spec, None),
+    };
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        bail!("invalid package name `{name}`");
+    }
+    if let Some(constraint) = &constraint
+        && constraint.trim().is_empty()
+    {
+        bail!("empty version constraint for `{name}`");
+    }
+    Ok((name.to_string(), constraint))
+}
+
+fn latest_version(info: &PackageInfo) -> Result<&crate::pubdev::VersionInfo> {
+    info.versions
+        .iter()
+        .find(|version| !version.version.is_prerelease())
+        .or_else(|| info.versions.first())
+        .with_context(|| format!("package `{}` has no published versions", info.name))
+}
+
+// --- outdated / deps --------------------------------------------------------
+
+struct OutdatedRow {
+    name: String,
+    current: String,
+    upgradable: Option<Version>,
+    latest: Version,
+}
+
+pub fn outdated(dir: Option<&Path>, json: bool, verbose: bool) -> Result<()> {
+    let project = Project::load(dir, false, verbose)?;
+    let Some(lock) = project.lock.as_ref() else {
+        bail!("no pubspec.lock; run `flux get` first");
+    };
+    let mut rows = Vec::new();
+    for deps in [
+        &project.pubspec.dependencies,
+        &project.pubspec.dev_dependencies,
+    ] {
+        for (name, dep) in deps {
+            let Source::Hosted { url } = &dep.source else {
+                continue;
+            };
+            let info = project.client.package_info(name, url.as_deref())?;
+            let latest = latest_version(&info)?.version.clone();
+            let upgradable = info
+                .versions
+                .iter()
+                .find(|version| {
+                    dep.constraint.allows(&version.version)
+                        && version
+                            .pubspec()
+                            .map(|pubspec| project.sdk.supports(&pubspec))
+                            .unwrap_or(false)
+                })
+                .map(|version| version.version.clone());
+            rows.push(OutdatedRow {
+                name: name.clone(),
+                current: lock
+                    .packages
+                    .get(name)
+                    .map(|package| package.version.to_string())
+                    .unwrap_or_else(|| "—".into()),
+                upgradable,
+                latest,
+            });
+        }
+    }
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+
+    if json {
+        let value: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|row| {
+                serde_json::json!({
+                    "name": row.name,
+                    "current": row.current,
+                    "upgradable": row.upgradable.as_ref().map(|v| v.to_string()),
+                    "latest": row.latest.to_string(),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+
+    let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+    let name_width = names.iter().map(|n| n.len()).max().unwrap_or(7).max(7);
+    println!(
+        "{:<name_width$}  {:<10}  {:<10}  {:<10}",
+        "Package", "Current", "Upgradable", "Latest"
+    );
+    for row in &rows {
+        println!(
+            "{:<name_width$}  {:<10}  {:<10}  {:<10}",
+            row.name,
+            row.current,
+            row.upgradable
+                .as_ref()
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "—".into()),
+            row.latest
+        );
+    }
+    Ok(())
+}
+
+pub fn deps(dir: Option<&Path>, include_dev: bool, json: bool, verbose: bool) -> Result<()> {
+    let project = Project::load(dir, true, verbose)?;
+    let Some(lock) = project.lock.as_ref() else {
+        bail!("no pubspec.lock; run `flux get` first");
+    };
+    let children = lock_children(&project, lock);
+    let main = &project.pubspec.dependencies;
+    let dev = &project.pubspec.dev_dependencies;
+
+    if json {
+        let mut root = serde_json::Map::new();
+        root.insert(
+            "dependencies".into(),
+            tree_json(&main.keys().cloned().collect::<Vec<_>>(), lock, &children),
+        );
+        if include_dev {
+            root.insert(
+                "devDependencies".into(),
+                tree_json(&dev.keys().cloned().collect::<Vec<_>>(), lock, &children),
+            );
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::Value::Object(root))?
+        );
+        return Ok(());
+    }
+
+    let main_names: Vec<String> = main.keys().cloned().collect();
+    let dev_names: Vec<String> = dev.keys().cloned().collect();
+    println!("dependencies:");
+    print_tree(&main_names, lock, &children, 1, &mut Vec::new());
+    if include_dev {
+        println!("dev dependencies:");
+        print_tree(&dev_names, lock, &children, 1, &mut Vec::new());
+    }
+    Ok(())
+}
+
+fn lock_children(project: &Project, lock: &Lockfile) -> BTreeMap<String, Vec<String>> {
+    let mut children = BTreeMap::new();
+    for (name, entry) in &lock.packages {
+        let dir = match &entry.source {
+            LockSource::Hosted { .. } => project
+                .cache
+                .hosted_cached(name, &entry.version.to_string()),
+            LockSource::Sdk { .. } => project.sdk.package(name).map(|p| p.root.clone()),
+            LockSource::Path { path, .. } => {
+                let dir = if Path::new(path).is_absolute() {
+                    PathBuf::from(path)
+                } else {
+                    project.dir.join(path)
+                };
+                Some(dir)
+            }
+            LockSource::Git {
+                resolved_ref, path, ..
+            } => resolved_ref.as_ref().map(|sha| {
+                let root = project
+                    .cache
+                    .root()
+                    .join("git")
+                    .join(format!("{name}-{sha}"));
+                match path.as_deref() {
+                    Some(sub) if sub != "." => root.join(sub),
+                    _ => root,
+                }
+            }),
+            LockSource::Other { .. } => None,
+        };
+        let deps = dir
+            .and_then(|dir| Pubspec::load(&dir.join("pubspec.yaml")).ok())
+            .map(|(pubspec, _)| pubspec.dependencies.keys().cloned().collect())
+            .unwrap_or_default();
+        children.insert(name.clone(), deps);
+    }
+    children
+}
+
+fn print_tree(
+    deps: &[String],
+    lock: &Lockfile,
+    children: &BTreeMap<String, Vec<String>>,
+    depth: usize,
+    ancestors: &mut Vec<String>,
+) {
+    for name in deps {
+        let indent = "  ".repeat(depth);
+        if ancestors.contains(name) {
+            println!("{indent}{name} (circular)");
+            continue;
+        }
+        match lock.packages.get(name) {
+            Some(package) => println!("{indent}{name} {}", package.version),
+            None => println!("{indent}{name} (not installed)"),
+        }
+        ancestors.push(name.clone());
+        if let Some(nested) = children.get(name) {
+            print_tree(nested, lock, children, depth + 1, ancestors);
+        }
+        ancestors.pop();
+    }
+}
+
+fn tree_json(
+    deps: &[String],
+    lock: &Lockfile,
+    children: &BTreeMap<String, Vec<String>>,
+) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for name in deps {
+        let mut entry = serde_json::Map::new();
+        let version = lock
+            .packages
+            .get(name)
+            .map(|package| package.version.to_string());
+        entry.insert(
+            "version".into(),
+            version
+                .map(serde_json::Value::String)
+                .unwrap_or(serde_json::Value::Null),
+        );
+        let mut nested = serde_json::Map::new();
+        if let Some(children) = children.get(name) {
+            for child in children {
+                nested.insert(
+                    child.clone(),
+                    lock.packages
+                        .get(child)
+                        .map(|p| serde_json::json!({"version": p.version.to_string()}))
+                        .unwrap_or(serde_json::Value::Null),
+                );
+            }
+        }
+        if !nested.is_empty() {
+            entry.insert("dependencies".into(), serde_json::Value::Object(nested));
+        }
+        map.insert(name.clone(), serde_json::Value::Object(entry));
+    }
+    serde_json::Value::Object(map)
+}
+
+// --- search / info ----------------------------------------------------------
+
+pub fn search(query: &str, limit: usize, json: bool) -> Result<()> {
+    if query.trim().is_empty() {
+        bail!("provide a search query");
+    }
+    let client = Client::new(false)?;
+    let names = client.search(query)?;
+    let mut results = Vec::new();
+    for name in names.into_iter().take(limit) {
+        match client.package_info(&name, None) {
+            Ok(info) => {
+                let version = latest_version(&info).map(|v| v.version.clone()).ok();
+                results.push((info.name, version, info.description));
+            }
+            Err(_) => results.push((name, None, None)),
+        }
+    }
+    if json {
+        let value: Vec<serde_json::Value> = results
+            .iter()
+            .map(|(name, version, description)| {
+                serde_json::json!({
+                    "name": name,
+                    "version": version.as_ref().map(|v| v.to_string()),
+                    "description": description,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+    if results.is_empty() {
+        println!("No packages found for `{query}`.");
+        return Ok(());
+    }
+    for (name, version, description) in results {
+        let version = version.map(|v| v.to_string()).unwrap_or_default();
+        match description {
+            Some(description) => println!("{name} {version} — {description}"),
+            None => println!("{name} {version}"),
+        }
+    }
+    Ok(())
+}
+
+pub fn info(package: &str, json: bool) -> Result<()> {
+    let client = Client::new(false)?;
+    let info = client.package_info(package, None)?;
+    let latest = latest_version(&info)?;
+    let latest_pubspec = latest.pubspec().ok();
+    if json {
+        let versions: Vec<String> = info
+            .versions
+            .iter()
+            .map(|v| v.version.to_string())
+            .collect();
+        let value = serde_json::json!({
+            "name": info.name,
+            "latest": info.latest().map(|v| v.version.to_string()),
+            "description": info.description,
+            "homepage": info.homepage,
+            "repository": info.repository,
+            "versions": versions,
+            "environment": latest_pubspec.as_ref().map(|pubspec| serde_json::json!({
+                "sdk": pubspec.environment_sdk.as_ref().map(|c| c.to_string()),
+                "flutter": pubspec.environment_flutter.as_ref().map(|c| c.to_string()),
+            })),
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+    println!("{} {}", info.name, latest.version);
+    if let Some(description) = &info.description {
+        println!("{description}");
+    }
+    if let Some(homepage) = &info.homepage {
+        println!("Homepage: {homepage}");
+    }
+    if let Some(repository) = &info.repository {
+        println!("Repository: {repository}");
+    }
+    if let Some(pubspec) = &latest_pubspec {
+        if let Some(sdk) = &pubspec.environment_sdk {
+            println!("Dart SDK: {sdk}");
+        }
+        if let Some(flutter) = &pubspec.environment_flutter {
+            println!("Flutter SDK: {flutter}");
+        }
+    }
+    let versions: Vec<String> = info
+        .versions
+        .iter()
+        .take(10)
+        .map(|v| v.version.to_string())
+        .collect();
+    println!("Versions: {}", versions.join(", "));
+    Ok(())
+}
+
+// --- init / run -------------------------------------------------------------
+
+pub fn init(dir: Option<&Path>, name: Option<String>) -> Result<()> {
+    let dir = match dir {
+        Some(dir) => absolute(dir)?,
+        None => std::env::current_dir().context("reading the current directory")?,
+    };
+    let path = scripts::init(&dir, name)?;
+    println!("Created {}", path.display());
+    Ok(())
+}
+
+pub fn run(dir: Option<&Path>, list: bool, script: Option<&str>, args: &[String]) -> Result<()> {
+    let start = match dir {
+        Some(dir) => absolute(dir)?,
+        None => std::env::current_dir().context("reading the current directory")?,
+    };
+    let Some((project_dir, config)) = scripts::find_config(&start)? else {
+        bail!(
+            "no flux.yaml found in {} or any parent directory; run `flux init` first",
+            start.display()
+        );
+    };
+    if list {
+        scripts::print_list(&config);
+        return Ok(());
+    }
+    let Some(script) = script else {
+        bail!("provide a script name, or use `flux run --list`");
+    };
+    scripts::execute(&project_dir, &config, script, args)
+}

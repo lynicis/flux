@@ -1,0 +1,283 @@
+//! Minimal client for the pub.dev HTTP API.
+
+use crate::pubspec::Pubspec;
+use crate::version::Version;
+use anyhow::{Context, Result, bail};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::Duration;
+
+const DEFAULT_HOST: &str = "https://pub.dev";
+
+#[derive(Clone, Debug)]
+pub struct VersionInfo {
+    pub version: Version,
+    /// Raw pubspec JSON; parsed lazily because old versions can be malformed.
+    pub pubspec: serde_json::Value,
+    pub archive_url: String,
+    pub archive_sha256: Option<String>,
+}
+
+impl VersionInfo {
+    pub fn pubspec(&self) -> Result<Pubspec> {
+        Pubspec::from_value(&serde_json_to_yaml(&self.pubspec))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PackageInfo {
+    pub name: String,
+    pub description: Option<String>,
+    pub homepage: Option<String>,
+    pub repository: Option<String>,
+    pub versions: Vec<VersionInfo>,
+}
+
+impl PackageInfo {
+    pub fn latest(&self) -> Option<&VersionInfo> {
+        self.versions.first()
+    }
+
+    pub fn version(&self, version: &Version) -> Option<&VersionInfo> {
+        self.versions.iter().find(|v| &v.version == version)
+    }
+}
+
+pub struct Client {
+    http: reqwest::blocking::Client,
+    offline: bool,
+    packages: RefCell<HashMap<String, PackageInfo>>,
+    searches: RefCell<HashMap<String, Vec<String>>>,
+}
+
+impl Client {
+    pub fn new(offline: bool) -> Result<Self> {
+        let http = reqwest::blocking::Client::builder()
+            .user_agent(concat!(
+                "flux/",
+                env!("CARGO_PKG_VERSION"),
+                " (native pub client)"
+            ))
+            .timeout(Duration::from_secs(60))
+            .build()
+            .context("building HTTP client")?;
+        Ok(Self {
+            http,
+            offline,
+            packages: RefCell::new(HashMap::new()),
+            searches: RefCell::new(HashMap::new()),
+        })
+    }
+
+    pub fn package_info(&self, name: &str, host: Option<&str>) -> Result<PackageInfo> {
+        let base = host
+            .unwrap_or(DEFAULT_HOST)
+            .trim_end_matches('/')
+            .to_string();
+        let key = format!("{base}/{name}");
+        if let Some(info) = self.packages.borrow().get(&key) {
+            return Ok(info.clone());
+        }
+        if self.offline {
+            bail!("cannot fetch `{name}` while offline");
+        }
+        let url = format!("{base}/api/packages/{name}");
+        let body = self.get_json(&url, name)?;
+        let info =
+            parse_package(&body).with_context(|| format!("parsing metadata for `{name}`"))?;
+        self.packages.borrow_mut().insert(key, info.clone());
+        Ok(info)
+    }
+
+    pub fn search(&self, query: &str) -> Result<Vec<String>> {
+        if let Some(names) = self.searches.borrow().get(query) {
+            return Ok(names.clone());
+        }
+        if self.offline {
+            bail!("cannot search while offline");
+        }
+        let url = format!("{DEFAULT_HOST}/api/search?q={}", urlencode(query));
+        let body = self.get_json(&url, query)?;
+        let packages = body
+            .get("packages")
+            .and_then(|v| v.as_array())
+            .context("unexpected search response")?;
+        let names = packages
+            .iter()
+            .filter_map(|p| p.get("package").and_then(|v| v.as_str()))
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        self.searches
+            .borrow_mut()
+            .insert(query.to_string(), names.clone());
+        Ok(names)
+    }
+
+    fn get_json(&self, url: &str, subject: &str) -> Result<serde_json::Value> {
+        let response = self
+            .http
+            .get(url)
+            .send()
+            .with_context(|| format!("requesting {url}"))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            bail!("package `{subject}` was not found on pub.dev");
+        }
+        if !status.is_success() {
+            let text = response.text().unwrap_or_default();
+            let snippet: String = text.chars().take(200).collect();
+            bail!("pub.dev returned {status} for {url}: {snippet}");
+        }
+        response
+            .json()
+            .with_context(|| format!("decoding response from {url}"))
+    }
+}
+
+fn parse_package(value: &serde_json::Value) -> Result<PackageInfo> {
+    let name = value
+        .get("name")
+        .and_then(|v| v.as_str())
+        .context("missing package name")?
+        .to_string();
+    let Some(versions) = value.get("versions").and_then(|v| v.as_array()) else {
+        // The API returns a lighter object when only the latest version exists.
+        bail!("package `{name}` has no versions");
+    };
+    let mut parsed = Vec::with_capacity(versions.len());
+    for entry in versions {
+        let Some(version_text) = entry.get("version").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let version = Version::parse(version_text)?;
+        let Some(pubspec_value) = entry.get("pubspec") else {
+            continue;
+        };
+        let archive_url = entry
+            .get("archive_url")
+            .and_then(|v| v.as_str())
+            .with_context(|| format!("missing archive_url for {name} {version}"))?
+            .to_string();
+        let archive_sha256 = entry
+            .get("archive_sha256")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        parsed.push(VersionInfo {
+            version,
+            pubspec: pubspec_value.clone(),
+            archive_url,
+            archive_sha256,
+        });
+    }
+    parsed.sort_by(|a, b| b.version.cmp(&a.version));
+    let first = value.get("latest").cloned();
+    Ok(PackageInfo {
+        name,
+        description: first
+            .as_ref()
+            .and_then(|latest| latest.get("pubspec"))
+            .and_then(|pubspec| pubspec.get("description"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| {
+                value
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            }),
+        homepage: first.as_ref().and_then(|v| {
+            v.get("pubspec")
+                .and_then(|p| p.get("homepage"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        }),
+        repository: first.as_ref().and_then(|v| {
+            v.get("pubspec")
+                .and_then(|p| p.get("repository"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        }),
+        versions: parsed,
+    })
+}
+
+/// serde_json::Value -> serde_yaml_ng::Value so Pubspec can parse JSON pubspecs.
+fn serde_json_to_yaml(value: &serde_json::Value) -> serde_yaml_ng::Value {
+    match value {
+        serde_json::Value::Null => serde_yaml_ng::Value::Null,
+        serde_json::Value::Bool(b) => serde_yaml_ng::Value::Bool(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                serde_yaml_ng::Value::Number(i.into())
+            } else if let Some(u) = n.as_u64() {
+                serde_yaml_ng::Value::Number(u.into())
+            } else {
+                serde_yaml_ng::Value::Number(serde_yaml_ng::Number::from(n.as_f64().unwrap_or(0.0)))
+            }
+        }
+        serde_json::Value::String(s) => serde_yaml_ng::Value::String(s.clone()),
+        serde_json::Value::Array(items) => {
+            serde_yaml_ng::Value::Sequence(items.iter().map(serde_json_to_yaml).collect())
+        }
+        serde_json::Value::Object(map) => {
+            let mut out = serde_yaml_ng::Mapping::new();
+            for (k, v) in map {
+                out.insert(
+                    serde_yaml_ng::Value::String(k.clone()),
+                    serde_json_to_yaml(v),
+                );
+            }
+            serde_yaml_ng::Value::Mapping(out)
+        }
+    }
+}
+
+fn urlencode(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIXTURE: &str = r#"{
+      "name": "demo",
+      "latest": {"version": "2.0.0", "pubspec": {"name": "demo", "version": "2.0.0"}},
+      "versions": [
+        {"version": "1.0.0", "pubspec": {"name": "demo", "version": "1.0.0", "environment": {"sdk": "^3.0.0"}, "dependencies": {"http": "^1.0.0"}}, "archive_url": "https://pub.dev/api/archives/demo-1.0.0.tar.gz", "archive_sha256": "aa"},
+        {"version": "2.0.0", "pubspec": {"name": "demo", "version": "2.0.0", "environment": {"sdk": "^3.4.0"}}, "archive_url": "https://pub.dev/api/archives/demo-2.0.0.tar.gz", "archive_sha256": "bb"}
+      ]
+    }"#;
+
+    #[test]
+    fn parses_package_metadata() {
+        let value: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+        let info = parse_package(&value).unwrap();
+        assert_eq!(info.name, "demo");
+        assert_eq!(info.versions.len(), 2);
+        assert_eq!(info.latest().unwrap().version.to_string(), "2.0.0");
+        assert_eq!(
+            info.versions[1].pubspec().unwrap().dependencies["http"]
+                .constraint_text
+                .as_deref(),
+            Some("^1.0.0")
+        );
+        assert_eq!(info.versions[0].archive_sha256.as_deref(), Some("bb"));
+    }
+
+    #[test]
+    fn encodes_queries() {
+        assert_eq!(urlencode("http client"), "http+client");
+        assert_eq!(urlencode("a/b"), "a%2Fb");
+    }
+}

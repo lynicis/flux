@@ -1,0 +1,301 @@
+//! Locating the Flutter/Dart SDK and its bundled packages.
+
+use crate::pubspec::Pubspec;
+use crate::version::{Comparator, Version, VersionConstraint};
+use anyhow::{Context, Result, bail};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug)]
+pub struct SdkPackage {
+    pub name: String,
+    pub root: PathBuf,
+    pub pubspec: Pubspec,
+}
+
+#[derive(Clone, Debug)]
+pub struct Sdk {
+    pub flutter_root: Option<PathBuf>,
+    pub dart_version: Version,
+    pub flutter_version: Option<Version>,
+    pub packages: BTreeMap<String, SdkPackage>,
+}
+
+impl Sdk {
+    pub fn detect() -> Result<Self> {
+        if let Some(root) = std::env::var_os("FLUTTER_ROOT").map(PathBuf::from)
+            && root.join("packages").is_dir()
+        {
+            return Self::from_flutter_root(&root);
+        }
+        if let Some(root) = find_flutter_root()? {
+            return Self::from_flutter_root(&root);
+        }
+        Self::from_dart_sdk()
+    }
+
+    pub fn from_flutter_root(root: &Path) -> Result<Self> {
+        let dart_version = read_dart_version(root)
+            .with_context(|| format!("could not read the Dart version from {}", root.display()))?;
+        let flutter_version = read_flutter_version(root);
+        let mut packages = BTreeMap::new();
+        for dir in [root.join("packages"), root.join("bin/cache/pkg")] {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let pkg_root = entry.path();
+                let pubspec_path = pkg_root.join("pubspec.yaml");
+                if !pubspec_path.is_file() {
+                    continue;
+                }
+                if let Ok((spec, _)) = Pubspec::load(&pubspec_path) {
+                    packages
+                        .entry(spec.name.clone())
+                        .or_insert_with(|| SdkPackage {
+                            name: spec.name.clone(),
+                            root: pkg_root,
+                            pubspec: spec,
+                        });
+                }
+            }
+        }
+        Ok(Self {
+            flutter_root: Some(root.to_path_buf()),
+            dart_version,
+            flutter_version,
+            packages,
+        })
+    }
+
+    fn from_dart_sdk() -> Result<Self> {
+        let dart = find_on_path("dart")
+            .context("could not find Flutter or Dart on PATH (set FLUTTER_ROOT)")?;
+        let dart = dart.canonicalize().unwrap_or(dart);
+        let root = dart
+            .parent()
+            .and_then(Path::parent)
+            .context("unexpected dart executable layout")?;
+        let dart_version = read_dart_version(root)
+            .with_context(|| format!("could not read the Dart version from {}", root.display()))?;
+        Ok(Self {
+            flutter_root: None,
+            dart_version,
+            flutter_version: None,
+            packages: BTreeMap::new(),
+        })
+    }
+
+    pub fn package(&self, name: &str) -> Option<&SdkPackage> {
+        self.packages.get(name)
+    }
+
+    /// Whether a dependency's `environment` constraints accept this SDK.
+    pub fn supports(&self, pubspec: &Pubspec) -> bool {
+        self.supports_with(pubspec, false)
+    }
+
+    /// Whether the root package's `environment` constraints accept this SDK.
+    pub fn supports_root(&self, pubspec: &Pubspec) -> bool {
+        self.supports_with(pubspec, true)
+    }
+
+    fn supports_with(&self, pubspec: &Pubspec, is_root: bool) -> bool {
+        let dart = self.effective_dart_constraint(pubspec.environment_sdk.as_ref());
+        if !dart.allows(&self.dart_version) {
+            return false;
+        }
+        let Some(constraint) = &pubspec.environment_flutter else {
+            return true;
+        };
+        let flutter = self.effective_flutter_constraint(
+            constraint,
+            is_root,
+            pubspec.environment_sdk.as_ref(),
+        );
+        match &self.flutter_version {
+            Some(version) => flutter.allows(version),
+            None => false,
+        }
+    }
+
+    /// Pub's interpretation of `environment.sdk`, including the Dart 3
+    /// null-safety compatibility rule and the historical default upper bound.
+    pub fn effective_dart_constraint(
+        &self,
+        constraint: Option<&VersionConstraint>,
+    ) -> VersionConstraint {
+        let Some(constraint) = constraint else {
+            return VersionConstraint::parse("<2.0.0").expect("valid constraint");
+        };
+        let bounds = constraint.bounds();
+        let language = language_version(constraint);
+        let mut comparators = Vec::new();
+        if let Some((version, inclusive)) = bounds.lower {
+            comparators.push(if inclusive {
+                Comparator::Gte(version)
+            } else {
+                Comparator::Gt(version)
+            });
+        }
+        let mut upper = bounds.upper;
+        if self.dart_version.major >= 3
+            && language >= (2, 12)
+            && upper.as_ref().is_some_and(|(version, inclusive)| {
+                !*inclusive && version.major == 3 && version.minor == 0 && version.patch == 0
+            })
+        {
+            upper = Some((Version::new(4, 0, 0), false));
+        }
+        if let Some((version, inclusive)) = upper {
+            comparators.push(if inclusive {
+                Comparator::Lte(version)
+            } else {
+                Comparator::Lt(version)
+            });
+        }
+        VersionConstraint::from_comparators(comparators)
+    }
+
+    /// Pub ignores Flutter upper bounds for dependencies; roots at language
+    /// version 3.9+ keep theirs.
+    pub fn effective_flutter_constraint(
+        &self,
+        constraint: &VersionConstraint,
+        is_root: bool,
+        dart_constraint: Option<&VersionConstraint>,
+    ) -> VersionConstraint {
+        let bounds = constraint.bounds();
+        let language = dart_constraint.map(language_version).unwrap_or((2, 7));
+        let keep_upper = is_root && language >= (3, 9);
+        let mut comparators = Vec::new();
+        if let Some((version, inclusive)) = bounds.lower {
+            comparators.push(if inclusive {
+                Comparator::Gte(version)
+            } else {
+                Comparator::Gt(version)
+            });
+        }
+        if keep_upper && let Some((version, inclusive)) = bounds.upper {
+            comparators.push(if inclusive {
+                Comparator::Lte(version)
+            } else {
+                Comparator::Lt(version)
+            });
+        }
+        VersionConstraint::from_comparators(comparators)
+    }
+}
+
+fn language_version(constraint: &VersionConstraint) -> (u64, u64) {
+    match constraint.bounds().lower {
+        Some((version, _)) => (version.major, version.minor),
+        None => (2, 7),
+    }
+}
+
+fn read_dart_version(root: &Path) -> Result<Version> {
+    let text = std::fs::read_to_string(root.join("bin/cache/dart-sdk/version"))
+        .or_else(|_| std::fs::read_to_string(root.join("version")))?;
+    Version::parse(text.trim())
+}
+
+fn read_flutter_version(root: &Path) -> Option<Version> {
+    let json_path = root.join("bin/cache/flutter.version.json");
+    if let Ok(text) = std::fs::read_to_string(&json_path)
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(text) = value.get("frameworkVersion").and_then(|v| v.as_str())
+    {
+        return Version::parse(text).ok();
+    }
+    let version_path = root.join("version");
+    let text = std::fs::read_to_string(version_path).ok()?;
+    Version::parse(text.trim()).ok()
+}
+
+fn find_flutter_root() -> Result<Option<PathBuf>> {
+    let Some(flutter) = find_on_path("flutter") else {
+        return Ok(None);
+    };
+    let flutter = flutter.canonicalize().unwrap_or(flutter);
+    let Some(bin) = flutter.parent() else {
+        return Ok(None);
+    };
+    if bin.file_name().is_some_and(|n| n == "bin") {
+        return Ok(bin.parent().map(Path::to_path_buf));
+    }
+    bail!(
+        "unexpected flutter executable layout: {}",
+        flutter.display()
+    )
+}
+
+fn find_on_path(exe: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(exe))
+        .find(|candidate| candidate.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_flutter_root() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("bin/cache/dart-sdk")).unwrap();
+        std::fs::write(root.join("bin/cache/dart-sdk/version"), "3.14.2\n").unwrap();
+        std::fs::write(
+            root.join("bin/cache/flutter.version.json"),
+            r#"{"frameworkVersion":"3.50.2"}"#,
+        )
+        .unwrap();
+        for (rel, name, env) in [
+            ("packages/flutter", "flutter", "sdk: ^3.13.0-0"),
+            ("packages/flutter_test", "flutter_test", "sdk: ^3.13.0-0"),
+        ] {
+            std::fs::create_dir_all(root.join(rel)).unwrap();
+            std::fs::write(
+                root.join(rel).join("pubspec.yaml"),
+                format!("name: {name}\nenvironment:\n  {env}\n"),
+            )
+            .unwrap();
+        }
+        std::fs::create_dir_all(root.join("bin/cache/pkg/sky_engine")).unwrap();
+        std::fs::write(
+            root.join("bin/cache/pkg/sky_engine/pubspec.yaml"),
+            "name: sky_engine\nenvironment:\n  sdk: ^3.13.0-0\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn reads_flutter_sdk() {
+        let dir = fake_flutter_root();
+        let sdk = Sdk::from_flutter_root(dir.path()).unwrap();
+        assert_eq!(sdk.dart_version.to_string(), "3.14.2");
+        assert_eq!(sdk.flutter_version.as_ref().unwrap().to_string(), "3.50.2");
+        assert!(sdk.package("flutter").is_some());
+        assert!(sdk.package("sky_engine").is_some());
+        assert!(sdk.package("flutter_test").is_some());
+    }
+
+    #[test]
+    fn filters_by_sdk_constraints() {
+        let dir = fake_flutter_root();
+        let sdk = Sdk::from_flutter_root(dir.path()).unwrap();
+        let spec =
+            Pubspec::parse("name: ok\nenvironment:\n  sdk: ^3.13.0\n  flutter: '>=3.47.0'\n")
+                .unwrap();
+        assert!(sdk.supports(&spec));
+
+        let spec = Pubspec::parse("name: too_new\nenvironment:\n  sdk: ^4.0.0\n").unwrap();
+        assert!(!sdk.supports(&spec));
+
+        let spec =
+            Pubspec::parse("name: flutter_too_new\nenvironment:\n  flutter: '>=4.0.0'\n").unwrap();
+        assert!(!sdk.supports(&spec));
+    }
+}

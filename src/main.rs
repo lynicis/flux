@@ -1,0 +1,140 @@
+use clap::{Parser, Subcommand};
+use flux::commands;
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    name = "flux",
+    version,
+    about = "A native Flutter package manager and script runner",
+    after_help = "Run `flux <command> --help` for command-specific options."
+)]
+struct Cli {
+    /// Directory to operate in (defaults to the current directory)
+    #[arg(short = 'C', long, global = true, value_name = "PATH")]
+    directory: Option<PathBuf>,
+
+    /// Print extra diagnostics
+    #[arg(short = 'v', long, global = true, action = clap::ArgAction::Count)]
+    verbose: u8,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Create a flux.yaml with default scripts
+    Init {
+        /// Name to record in flux.yaml
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Resolve dependencies and install them into the pub cache
+    Get {
+        /// Use only packages already in the pub cache and the existing lockfile
+        #[arg(long)]
+        offline: bool,
+        /// Resolve without writing any files
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+    },
+    /// Add dependencies to pubspec.yaml
+    Add {
+        /// Packages to add, optionally as name@constraint (or name:constraint)
+        #[arg(required = true)]
+        packages: Vec<String>,
+        /// Add to dev_dependencies
+        #[arg(long)]
+        dev: bool,
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+    },
+    /// Remove direct dependencies
+    Remove {
+        #[arg(required = true)]
+        packages: Vec<String>,
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+    },
+    /// Re-resolve dependencies, ignoring locked versions
+    Upgrade {
+        /// Only upgrade these packages
+        packages: Vec<String>,
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+    },
+    /// Show direct dependencies with newer available versions
+    Outdated {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the resolved dependency tree
+    Deps {
+        /// Include dev dependencies
+        #[arg(long)]
+        dev: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search pub.dev
+    Search {
+        #[arg(required = true)]
+        query: Vec<String>,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show information about a package
+    Info {
+        package: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a script from flux.yaml
+    Run {
+        /// List the available scripts
+        #[arg(long)]
+        list: bool,
+        /// Script name
+        script: Option<String>,
+        /// Arguments passed to the script
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
+fn main() {
+    let Cli {
+        directory,
+        verbose,
+        command,
+    } = Cli::parse();
+    let dir = directory.as_deref();
+    let verbose = verbose > 0;
+
+    let result = match command {
+        Command::Init { name } => commands::init(dir, name),
+        Command::Get { offline, dry_run } => commands::get(dir, offline, dry_run, verbose),
+        Command::Add {
+            packages,
+            dev,
+            dry_run,
+        } => commands::add(dir, &packages, dev, dry_run, verbose),
+        Command::Remove { packages, dry_run } => commands::remove(dir, &packages, dry_run, verbose),
+        Command::Upgrade { packages, dry_run } => {
+            commands::upgrade(dir, &packages, dry_run, verbose)
+        }
+        Command::Outdated { json } => commands::outdated(dir, json, verbose),
+        Command::Deps { dev, json } => commands::deps(dir, dev, json, verbose),
+        Command::Search { query, limit, json } => commands::search(&query.join(" "), limit, json),
+        Command::Info { package, json } => commands::info(&package, json),
+        Command::Run { list, script, args } => commands::run(dir, list, script.as_deref(), &args),
+    };
+
+    if let Err(error) = result {
+        eprintln!("error: {error:#}");
+        std::process::exit(1);
+    }
+}

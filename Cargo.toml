@@ -1,0 +1,33 @@
+[package]
+name = "flux"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "A Flutter package manager and script runner in Rust"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+pubgrub = "0.4"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+reqwest = { version = "0.12", default-features = false, features = [
+  "blocking",
+  "json",
+  "gzip",
+  "rustls-tls",
+] }
+sha2 = "0.10"
+flate2 = "1"
+tar = "0.4"
+url = "2"
+dirs = "7"
+time = { version = "0.3", features = ["formatting"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lib]
+doctest = false

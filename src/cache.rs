@@ -1,0 +1,311 @@
+//! The on-disk package cache, shared with the Dart SDK where possible.
+
+use anyhow::{Context, Result, bail};
+use flate2::read::GzDecoder;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub struct Cache {
+    root: PathBuf,
+    offline: bool,
+    http: reqwest::blocking::Client,
+}
+
+impl Cache {
+    pub fn new(offline: bool) -> Result<Self> {
+        let root = match std::env::var_os("PUB_CACHE") {
+            Some(path) => PathBuf::from(path),
+            None => dirs::home_dir()
+                .context("could not determine the home directory; set PUB_CACHE")?
+                .join(".pub-cache"),
+        };
+        Self::with_root(root, offline)
+    }
+
+    pub fn with_root(root: PathBuf, offline: bool) -> Result<Self> {
+        let http = reqwest::blocking::Client::builder()
+            .user_agent(concat!("flux/", env!("CARGO_PKG_VERSION")))
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .context("building HTTP client")?;
+        Ok(Self {
+            root,
+            offline,
+            http,
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn hosted_dir(&self, name: &str, version: &str) -> PathBuf {
+        self.root
+            .join("hosted/pub.dev")
+            .join(format!("{name}-{version}"))
+    }
+
+    pub fn hosted_cached(&self, name: &str, version: &str) -> Option<PathBuf> {
+        let dir = self.hosted_dir(name, version);
+        dir.join("pubspec.yaml").is_file().then_some(dir)
+    }
+
+    /// Ensure a hosted package archive is extracted into the cache.
+    pub fn ensure_hosted(
+        &self,
+        name: &str,
+        version: &str,
+        archive_url: &str,
+        expected_sha: Option<&str>,
+    ) -> Result<PathBuf> {
+        if let Some(dir) = self.hosted_cached(name, version) {
+            return Ok(dir);
+        }
+        if self.offline {
+            bail!("`{name} {version}` is not in the pub cache and `--offline` was given");
+        }
+        let response = self
+            .http
+            .get(archive_url)
+            .send()
+            .with_context(|| format!("downloading {name} {version}"))?
+            .error_for_status()
+            .with_context(|| format!("downloading {archive_url}"))?;
+        let bytes = response
+            .bytes()
+            .with_context(|| format!("reading archive for {name} {version}"))?;
+        let actual = sha256_hex(&bytes);
+        if let Some(expected) = expected_sha
+            && !expected.eq_ignore_ascii_case(&actual)
+        {
+            bail!("checksum mismatch for {name} {version}: expected {expected}, got {actual}");
+        }
+        self.extract_hosted(
+            name,
+            version,
+            &bytes,
+            expected_sha.is_some().then_some(actual.as_str()),
+        )
+    }
+
+    fn extract_hosted(
+        &self,
+        name: &str,
+        version: &str,
+        bytes: &[u8],
+        sha: Option<&str>,
+    ) -> Result<PathBuf> {
+        let hosted = self.root.join("hosted/pub.dev");
+        fs::create_dir_all(&hosted)?;
+        let dest = hosted.join(format!("{name}-{version}"));
+        let unique = unique_suffix();
+        let tmp = hosted.join(format!(".tmp-{name}-{version}-{unique}"));
+        if tmp.exists() {
+            fs::remove_dir_all(&tmp)?;
+        }
+        fs::create_dir_all(&tmp)?;
+
+        let result = (|| -> Result<()> {
+            let decoder = GzDecoder::new(Cursor::new(bytes));
+            let mut archive = tar::Archive::new(decoder);
+            archive
+                .unpack(&tmp)
+                .with_context(|| format!("extracting archive for {name} {version}"))?;
+            if !tmp.join("pubspec.yaml").is_file() {
+                bail!("archive for {name} {version} does not contain a pubspec.yaml");
+            }
+            Ok(())
+        })();
+
+        if let Err(error) = result {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(error);
+        }
+
+        if dest.join("pubspec.yaml").is_file() {
+            let _ = fs::remove_dir_all(&tmp);
+        } else {
+            if dest.exists() {
+                fs::remove_dir_all(&dest)?;
+            }
+            fs::rename(&tmp, &dest)
+                .with_context(|| format!("moving {name} {version} into the cache"))?;
+        }
+
+        if let Some(sha) = sha {
+            let hashes = self.root.join("hosted-hashes/pub.dev");
+            fs::create_dir_all(&hashes)?;
+            fs::write(hashes.join(format!("{name}-{version}.sha256")), sha)?;
+        }
+        Ok(dest)
+    }
+
+    /// Clone/checkout a git dependency, returning the checkout and its commit.
+    pub fn ensure_git(
+        &self,
+        name: &str,
+        url: &str,
+        reference: Option<&str>,
+    ) -> Result<(PathBuf, String)> {
+        let git_root = self.root.join("git");
+        fs::create_dir_all(&git_root)?;
+
+        if let Some(reference) = reference
+            && is_commit_hash(reference)
+        {
+            let dir = git_root.join(format!("{name}-{reference}"));
+            if dir.join("pubspec.yaml").is_file() {
+                return Ok((dir, reference.to_string()));
+            }
+        }
+
+        if self.offline {
+            bail!("`{name}` is a git dependency and `--offline` was given");
+        }
+
+        let unique = unique_suffix();
+        let tmp = git_root.join(format!(".tmp-{name}-{unique}"));
+        let cloned = std::process::Command::new("git")
+            .args(["clone", "--quiet", "--", url])
+            .arg(&tmp)
+            .output()
+            .with_context(|| format!("running git clone for {url}"))?;
+        if !cloned.status.success() {
+            let _ = fs::remove_dir_all(&tmp);
+            bail!(
+                "git clone failed for {url}: {}",
+                String::from_utf8_lossy(&cloned.stderr).trim()
+            );
+        }
+
+        if let Some(reference) = reference {
+            if reference.starts_with('-') {
+                let _ = fs::remove_dir_all(&tmp);
+                bail!("invalid git reference `{reference}` for {url}");
+            }
+            let checkout = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&tmp)
+                .args(["checkout", "--quiet", reference])
+                .output()
+                .with_context(|| format!("checking out {reference} for {url}"))?;
+            if !checkout.status.success() {
+                let _ = fs::remove_dir_all(&tmp);
+                bail!(
+                    "git checkout {reference} failed for {url}: {}",
+                    String::from_utf8_lossy(&checkout.stderr).trim()
+                );
+            }
+        }
+
+        let head = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&tmp)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .context("running git rev-parse")?;
+        if !head.status.success() {
+            let _ = fs::remove_dir_all(&tmp);
+            bail!("could not resolve the git commit for {url}");
+        }
+        let sha = String::from_utf8_lossy(&head.stdout).trim().to_string();
+
+        let dest = git_root.join(format!("{name}-{sha}"));
+        if dest.exists() {
+            let _ = fs::remove_dir_all(&tmp);
+        } else {
+            fs::rename(&tmp, &dest)
+                .with_context(|| format!("moving git checkout for {name} into the cache"))?;
+        }
+        Ok((dest, sha))
+    }
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn is_commit_hash(reference: &str) -> bool {
+    reference.len() == 40 && reference.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn unique_suffix() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{nanos}", std::process::id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    fn archive_with_pubspec(name: &str) -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        let contents = format!("name: {name}\nversion: 1.0.0\n");
+        let mut header = tar::Header::new_gnu();
+        header.set_size(contents.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, "pubspec.yaml", contents.as_bytes())
+            .unwrap();
+        let tar_bytes = tar.into_inner().unwrap();
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&tar_bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn extracts_archives_into_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::with_root(dir.path().to_path_buf(), false).unwrap();
+        let bytes = archive_with_pubspec("demo");
+        let sha = sha256_hex(&bytes);
+        let path = cache
+            .extract_hosted("demo", "1.0.0", &bytes, Some(&sha))
+            .unwrap();
+        assert!(path.join("pubspec.yaml").is_file());
+        assert_eq!(cache.hosted_cached("demo", "1.0.0").unwrap(), path);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("hosted-hashes/pub.dev/demo-1.0.0.sha256")).unwrap(),
+            sha
+        );
+        // Reusing the extracted directory is a no-op.
+        let again = cache
+            .extract_hosted("demo", "1.0.0", &bytes, Some(&sha))
+            .unwrap();
+        assert_eq!(again, path);
+    }
+
+    #[test]
+    fn hashes_bytes() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn offline_rejects_missing_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::with_root(dir.path().to_path_buf(), true).unwrap();
+        assert!(
+            cache
+                .ensure_hosted("demo", "1.0.0", "https://example.com/demo.tar.gz", None)
+                .is_err()
+        );
+    }
+}

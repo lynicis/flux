@@ -1,0 +1,799 @@
+//! Dependency resolution, built on the PubGrub algorithm.
+
+use crate::pubspec::{DepKind, Dependency, Pubspec, Source};
+use crate::sdk::Sdk;
+use crate::version::{Bounds, Comparator, Version, VersionConstraint};
+use anyhow::{Context, Result, bail};
+use pubgrub::{
+    DefaultStringReporter, Dependencies, DependencyConstraints, DependencyProvider,
+    PackageResolutionStatistics, PubGrubError, Ranges, Reporter, resolve,
+};
+use std::cell::RefCell;
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+const ROOT: &str = "<root>";
+
+#[derive(Clone, Debug)]
+pub struct Candidate {
+    pub version: Version,
+    pub pubspec: Pubspec,
+    pub source: Source,
+    /// Directory of the package contents, when already available locally.
+    pub dir: Option<PathBuf>,
+    pub archive_url: Option<String>,
+    pub archive_sha256: Option<String>,
+    pub resolved_ref: Option<String>,
+}
+
+pub trait Provider {
+    fn hosted(&mut self, name: &str, host: Option<&str>) -> Result<Vec<Candidate>>;
+    fn path(&mut self, name: &str, path: &Path) -> Result<Candidate>;
+    fn git(
+        &mut self,
+        name: &str,
+        url: &str,
+        reference: Option<&str>,
+        path: Option<&str>,
+    ) -> Result<Candidate>;
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedPackage {
+    pub name: String,
+    pub version: Version,
+    pub source: Source,
+    pub pubspec: Pubspec,
+    pub label: &'static str,
+    pub dir: Option<PathBuf>,
+    pub archive_url: Option<String>,
+    pub archive_sha256: Option<String>,
+    pub resolved_ref: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Resolution {
+    pub packages: BTreeMap<String, ResolvedPackage>,
+    pub sdks: ResolvedSdks,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ResolvedSdks {
+    pub dart: Option<String>,
+    pub flutter: Option<String>,
+}
+
+#[derive(Debug)]
+struct ProviderError(anyhow::Error);
+
+impl fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for ProviderError {}
+
+impl From<anyhow::Error> for ProviderError {
+    fn from(error: anyhow::Error) -> Self {
+        Self(error)
+    }
+}
+
+struct PubGrubProvider<'a, P: Provider> {
+    provider: RefCell<&'a mut P>,
+    sdk: &'a Sdk,
+    root: Pubspec,
+    root_dir: PathBuf,
+    overrides: BTreeMap<String, Dependency>,
+    sources: RefCell<BTreeMap<String, Source>>,
+    candidates: RefCell<BTreeMap<String, Vec<Candidate>>>,
+    chosen: RefCell<BTreeMap<(String, Version), Candidate>>,
+    root_deps: RefCell<DependencyConstraints<String, Ranges<Version>>>,
+    locked: BTreeMap<String, Version>,
+}
+
+impl<'a, P: Provider> PubGrubProvider<'a, P> {
+    fn prepare_root(&self) -> Result<()> {
+        let mut deps = Vec::new();
+        for map in [&self.root.dependencies, &self.root.dev_dependencies] {
+            for (name, dep) in map {
+                deps.push(self.register(name, dep, Some(&self.root_dir))?);
+            }
+        }
+        *self.root_deps.borrow_mut() = DependencyConstraints::from_iter(deps);
+        Ok(())
+    }
+
+    fn register(
+        &self,
+        name: &str,
+        dep: &Dependency,
+        parent_dir: Option<&Path>,
+    ) -> Result<(String, Ranges<Version>)> {
+        let mut dep = dep.clone();
+        if let Some(overridden) = self.overrides.get(name) {
+            dep = overridden.clone();
+        }
+        let source = normalize_source(&dep.source, parent_dir)?;
+        if let Source::Sdk { sdk } = &source
+            && self.sdk.package(name).is_none()
+        {
+            bail!("`{name}` requires the {sdk} SDK, but it was not found");
+        }
+        {
+            let mut sources = self.sources.borrow_mut();
+            match sources.get(name) {
+                Some(existing) if !same_source(existing, &source) => bail!(
+                    "`{name}` is required from conflicting sources: {} and {}",
+                    existing.label(),
+                    source.label()
+                ),
+                Some(_) => {}
+                None => {
+                    sources.insert(name.to_string(), source);
+                }
+            }
+        }
+        Ok((name.to_string(), constraint_range(&dep.constraint)))
+    }
+
+    fn candidates_for(&self, name: &str) -> Result<Vec<Candidate>> {
+        if let Some(cached) = self.candidates.borrow().get(name) {
+            return Ok(cached.clone());
+        }
+        let source = self
+            .sources
+            .borrow()
+            .get(name)
+            .cloned()
+            .with_context(|| format!("internal error: no source registered for `{name}`"))?;
+        let candidates = match &source {
+            Source::Hosted { url } => self.provider.borrow_mut().hosted(name, url.as_deref())?,
+            Source::Path { path } => {
+                vec![self.provider.borrow_mut().path(name, Path::new(path))?]
+            }
+            Source::Git {
+                url,
+                reference,
+                path,
+            } => {
+                vec![self.provider.borrow_mut().git(
+                    name,
+                    url,
+                    reference.as_deref(),
+                    path.as_deref(),
+                )?]
+            }
+            Source::Sdk { .. } => {
+                let package = self
+                    .sdk
+                    .package(name)
+                    .with_context(|| format!("the SDK does not provide `{name}`"))?;
+                vec![Candidate {
+                    version: package
+                        .pubspec
+                        .version
+                        .clone()
+                        .unwrap_or(Version::new(0, 0, 0)),
+                    pubspec: package.pubspec.clone(),
+                    source: source.clone(),
+                    dir: Some(package.root.clone()),
+                    archive_url: None,
+                    archive_sha256: None,
+                    resolved_ref: None,
+                }]
+            }
+        };
+        self.candidates
+            .borrow_mut()
+            .insert(name.to_string(), candidates.clone());
+        Ok(candidates)
+    }
+
+    fn candidate_for(&self, name: &str, version: &Version) -> Result<Candidate> {
+        if let Some(candidate) = self
+            .chosen
+            .borrow()
+            .get(&(name.to_string(), version.clone()))
+            .cloned()
+        {
+            return Ok(candidate);
+        }
+        self.candidates_for(name)?
+            .into_iter()
+            .find(|candidate| &candidate.version == version)
+            .with_context(|| format!("no metadata for `{name} {version}`"))
+    }
+
+    fn choose(&self, name: &str, range: &Ranges<Version>) -> Result<Option<Version>> {
+        if name == ROOT {
+            return Ok(Some(Version::new(0, 0, 0)));
+        }
+        let mut candidates = self.candidates_for(name)?;
+        candidates.sort_by(|a, b| b.version.cmp(&a.version));
+        let mut ordered: Vec<Candidate> = candidates
+            .iter()
+            .filter(|candidate| !candidate.version.is_prerelease())
+            .cloned()
+            .collect();
+        ordered.extend(
+            candidates
+                .iter()
+                .filter(|candidate| candidate.version.is_prerelease())
+                .cloned(),
+        );
+
+        let compatible = |candidate: &Candidate| {
+            range.contains(&candidate.version) && self.sdk.supports(&candidate.pubspec)
+        };
+
+        if let Some(locked) = self.locked.get(name)
+            && let Some(candidate) = ordered
+                .iter()
+                .find(|candidate| &candidate.version == locked && compatible(candidate))
+        {
+            self.chosen.borrow_mut().insert(
+                (name.to_string(), candidate.version.clone()),
+                candidate.clone(),
+            );
+            return Ok(Some(candidate.version.clone()));
+        }
+
+        if let Some(candidate) = ordered.iter().find(|candidate| compatible(candidate)) {
+            self.chosen.borrow_mut().insert(
+                (name.to_string(), candidate.version.clone()),
+                candidate.clone(),
+            );
+            let version = candidate.version.clone();
+            return Ok(Some(version));
+        }
+        Ok(None)
+    }
+
+    fn deps_for(
+        &self,
+        name: &str,
+        version: &Version,
+    ) -> Result<Dependencies<String, Ranges<Version>, String>> {
+        if name == ROOT {
+            return Ok(Dependencies::Available(self.root_deps.borrow().clone()));
+        }
+        let candidate = self.candidate_for(name, version)?;
+        let mut deps = Vec::new();
+        for (dep_name, dep) in &candidate.pubspec.dependencies {
+            deps.push(self.register(dep_name, dep, candidate.dir.as_deref())?);
+        }
+        Ok(Dependencies::Available(DependencyConstraints::from_iter(
+            deps,
+        )))
+    }
+
+    fn priority(
+        &self,
+        name: &str,
+        range: &Ranges<Version>,
+        statistics: &PackageResolutionStatistics,
+    ) -> (u32, Reverse<usize>) {
+        if name == ROOT {
+            return (0, Reverse(0));
+        }
+        let count = match self.candidates_for(name) {
+            Ok(candidates) => candidates
+                .iter()
+                .filter(|candidate| {
+                    range.contains(&candidate.version) && self.sdk.supports(&candidate.pubspec)
+                })
+                .count(),
+            Err(_) => 0,
+        };
+        if count == 0 {
+            return (u32::MAX, Reverse(0));
+        }
+        (statistics.conflict_count(), Reverse(count))
+    }
+}
+
+impl<P: Provider> DependencyProvider for PubGrubProvider<'_, P> {
+    type P = String;
+    type V = Version;
+    type VS = Ranges<Version>;
+    type Priority = (u32, Reverse<usize>);
+    type M = String;
+    type Err = ProviderError;
+
+    fn prioritize(
+        &self,
+        package: &Self::P,
+        range: &Self::VS,
+        package_statistics: &PackageResolutionStatistics,
+    ) -> Self::Priority {
+        self.priority(package, range, package_statistics)
+    }
+
+    fn choose_version(
+        &self,
+        package: &Self::P,
+        range: &Self::VS,
+    ) -> Result<Option<Self::V>, Self::Err> {
+        self.choose(package, range).map_err(ProviderError)
+    }
+
+    fn get_dependencies(
+        &self,
+        package: &Self::P,
+        version: &Self::V,
+    ) -> Result<Dependencies<Self::P, Self::VS, Self::M>, Self::Err> {
+        self.deps_for(package, version).map_err(ProviderError)
+    }
+}
+
+pub struct Resolver<'a, P: Provider> {
+    provider: &'a mut P,
+    sdk: &'a Sdk,
+    root_dir: PathBuf,
+    overrides: BTreeMap<String, Dependency>,
+    locked: BTreeMap<String, Version>,
+}
+
+impl<'a, P: Provider> Resolver<'a, P> {
+    pub fn new(
+        provider: &'a mut P,
+        sdk: &'a Sdk,
+        root_dir: PathBuf,
+        root: &Pubspec,
+        locked: BTreeMap<String, Version>,
+    ) -> Self {
+        Self {
+            provider,
+            sdk,
+            root_dir,
+            overrides: root.dependency_overrides.clone(),
+            locked,
+        }
+    }
+
+    pub fn resolve(&mut self, root: &Pubspec) -> Result<Resolution> {
+        if root.has_workspace {
+            bail!("workspace pubspecs are not supported by flux yet");
+        }
+        let dart_constraint = self
+            .sdk
+            .effective_dart_constraint(root.environment_sdk.as_ref());
+        if !dart_constraint.allows(&self.sdk.dart_version) {
+            bail!(
+                "this package requires Dart {dart_constraint}, but the current SDK is {}",
+                self.sdk.dart_version
+            );
+        }
+        if let Some(constraint) = &root.environment_flutter {
+            let effective = self.sdk.effective_flutter_constraint(
+                constraint,
+                true,
+                root.environment_sdk.as_ref(),
+            );
+            match &self.sdk.flutter_version {
+                Some(version) if effective.allows(version) => {}
+                Some(version) => bail!(
+                    "this package requires Flutter {effective}, but the current SDK is {version}"
+                ),
+                None if !self.sdk.packages.is_empty() => {}
+                None => {
+                    bail!("this package requires Flutter {effective}, but no Flutter SDK was found")
+                }
+            }
+        }
+
+        let graph = PubGrubProvider {
+            provider: RefCell::new(self.provider),
+            sdk: self.sdk,
+            root: root.clone(),
+            root_dir: self.root_dir.clone(),
+            overrides: self.overrides.clone(),
+            sources: RefCell::new(BTreeMap::new()),
+            candidates: RefCell::new(BTreeMap::new()),
+            chosen: RefCell::new(BTreeMap::new()),
+            root_deps: RefCell::new(DependencyConstraints::default()),
+            locked: self.locked.clone(),
+        };
+        graph.prepare_root()?;
+
+        let selected = match resolve(&graph, ROOT.to_string(), Version::new(0, 0, 0)) {
+            Ok(selected) => selected,
+            Err(PubGrubError::NoSolution(mut tree)) => {
+                tree.collapse_no_versions();
+                let report = DefaultStringReporter::report(&tree);
+                bail!("failed to resolve dependencies:\n{report}");
+            }
+            Err(PubGrubError::ErrorChoosingVersion { package, source }) => {
+                bail!("failed to choose a version for `{package}`: {source}")
+            }
+            Err(PubGrubError::ErrorRetrievingDependencies {
+                package,
+                version,
+                source,
+            }) => bail!("failed to read the dependencies of `{package} {version}`: {source}"),
+            Err(error) => bail!("failed to resolve dependencies: {error}"),
+        };
+
+        let mut packages = BTreeMap::new();
+        for (name, version) in selected {
+            if name == ROOT {
+                continue;
+            }
+            let candidate = graph.candidate_for(&name, &version)?;
+            let label = if graph.overrides.contains_key(&name) {
+                "direct overridden"
+            } else if root.dependencies.contains_key(&name) {
+                DepKind::Main.lock_label()
+            } else if root.dev_dependencies.contains_key(&name) {
+                DepKind::Dev.lock_label()
+            } else {
+                "transitive"
+            };
+            packages.insert(
+                name.clone(),
+                ResolvedPackage {
+                    name: name.clone(),
+                    version,
+                    source: candidate.source,
+                    pubspec: candidate.pubspec,
+                    label,
+                    dir: candidate.dir,
+                    archive_url: candidate.archive_url,
+                    archive_sha256: candidate.archive_sha256,
+                    resolved_ref: candidate.resolved_ref,
+                },
+            );
+        }
+
+        let mut dart = Bounds::default();
+        let mut flutter = Bounds::default();
+        let mut any_flutter = false;
+        for (pubspec, is_root) in
+            std::iter::once((root, true)).chain(packages.values().map(|p| (&p.pubspec, false)))
+        {
+            let dart_constraint = self
+                .sdk
+                .effective_dart_constraint(pubspec.environment_sdk.as_ref());
+            dart = dart.intersect(&dart_constraint.bounds());
+            if let Some(constraint) = &pubspec.environment_flutter {
+                let effective = self.sdk.effective_flutter_constraint(
+                    constraint,
+                    is_root,
+                    pubspec.environment_sdk.as_ref(),
+                );
+                flutter = flutter.intersect(&effective.bounds());
+                any_flutter = true;
+            }
+        }
+        Ok(Resolution {
+            packages,
+            sdks: ResolvedSdks {
+                dart: format_bounds(&dart),
+                flutter: any_flutter.then(|| format_bounds(&flutter)).flatten(),
+            },
+        })
+    }
+}
+
+fn normalize_source(source: &Source, parent_dir: Option<&Path>) -> Result<Source> {
+    match source {
+        Source::Path { path } if Path::new(path).is_relative() => {
+            let parent = parent_dir.with_context(|| {
+                format!(
+                    "`{path}` is a path dependency of a hosted package, which pub does not allow"
+                )
+            })?;
+            Ok(Source::Path {
+                path: parent.join(path).to_string_lossy().into_owned(),
+            })
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+fn constraint_range(constraint: &VersionConstraint) -> Ranges<Version> {
+    if constraint.is_any() {
+        return Ranges::full();
+    }
+    let mut total = Ranges::empty();
+    for alternative in constraint.alternatives() {
+        let mut range = Ranges::full();
+        for comparator in alternative {
+            range = range.intersection(&comparator_range(comparator));
+        }
+        total = total.union(&range);
+    }
+    total
+}
+
+fn comparator_range(comparator: &Comparator) -> Ranges<Version> {
+    match comparator {
+        Comparator::Eq(version) => Ranges::singleton(version.clone()),
+        Comparator::Gt(version) => Ranges::strictly_higher_than(version.clone()),
+        Comparator::Gte(version) => Ranges::higher_than(version.clone()),
+        Comparator::Lt(version) => Ranges::strictly_lower_than(version.clone()),
+        Comparator::Lte(version) => Ranges::lower_than(version.clone()),
+    }
+}
+
+fn same_source(a: &Source, b: &Source) -> bool {
+    match (a, b) {
+        (Source::Hosted { url: a }, Source::Hosted { url: b }) => {
+            normalize_host(a) == normalize_host(b)
+        }
+        _ => a == b,
+    }
+}
+
+fn normalize_host(url: &Option<String>) -> Option<String> {
+    match url.as_deref() {
+        None | Some("https://pub.dev") | Some("https://pub.dev/") => None,
+        Some(other) => Some(other.trim_end_matches('/').to_string()),
+    }
+}
+
+pub fn format_bounds(bounds: &Bounds) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some((v, inclusive)) = &bounds.lower {
+        parts.push(format!("{}{v}", if *inclusive { ">=" } else { ">" }));
+    }
+    if let Some((v, inclusive)) = &bounds.upper {
+        parts.push(format!("{}{v}", if *inclusive { "<=" } else { "<" }));
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sdk::Sdk;
+    use std::collections::HashMap;
+
+    struct FakeProvider {
+        packages: HashMap<String, Vec<Candidate>>,
+    }
+
+    impl FakeProvider {
+        fn new(packages: &[(&str, &[(&str, &str)])]) -> Self {
+            let mut map = HashMap::new();
+            for (name, versions) in packages {
+                let candidates = versions
+                    .iter()
+                    .map(|(version, yaml)| {
+                        let environment = if yaml.contains("environment:") {
+                            ""
+                        } else {
+                            "environment:\n  sdk: '>=2.12.0 <4.0.0'\n"
+                        };
+                        let text = format!("name: {name}\nversion: {version}\n{environment}{yaml}");
+                        Candidate {
+                            version: Version::parse(version).unwrap(),
+                            pubspec: Pubspec::parse(&text).unwrap(),
+                            source: Source::Hosted { url: None },
+                            dir: None,
+                            archive_url: None,
+                            archive_sha256: None,
+                            resolved_ref: None,
+                        }
+                    })
+                    .collect();
+                map.insert(name.to_string(), candidates);
+            }
+            Self { packages: map }
+        }
+    }
+
+    impl Provider for FakeProvider {
+        fn hosted(&mut self, name: &str, _host: Option<&str>) -> Result<Vec<Candidate>> {
+            Ok(self.packages.get(name).cloned().unwrap_or_default())
+        }
+
+        fn path(&mut self, _name: &str, path: &Path) -> Result<Candidate> {
+            bail!("unexpected path dependency: {}", path.display())
+        }
+
+        fn git(
+            &mut self,
+            _name: &str,
+            _url: &str,
+            _ref: Option<&str>,
+            _path: Option<&str>,
+        ) -> Result<Candidate> {
+            bail!("unexpected git dependency")
+        }
+    }
+
+    fn fake_sdk() -> (tempfile::TempDir, Sdk) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("bin/cache/dart-sdk")).unwrap();
+        std::fs::write(root.join("bin/cache/dart-sdk/version"), "3.14.2\n").unwrap();
+        std::fs::write(
+            root.join("bin/cache/flutter.version.json"),
+            r#"{"frameworkVersion":"3.50.2"}"#,
+        )
+        .unwrap();
+        let sdk = Sdk::from_flutter_root(root).unwrap();
+        (dir, sdk)
+    }
+
+    fn resolve(
+        provider: &mut FakeProvider,
+        sdk: &Sdk,
+        root_text: &str,
+        locked: &[(&str, &str)],
+    ) -> Result<Resolution> {
+        let root_text = if root_text.contains("environment:") {
+            root_text.to_string()
+        } else {
+            format!("environment:\n  sdk: ^3.0.0\n{root_text}")
+        };
+        let root = Pubspec::parse(&root_text).unwrap();
+        let locked: BTreeMap<String, Version> = locked
+            .iter()
+            .map(|(n, v)| (n.to_string(), Version::parse(v).unwrap()))
+            .collect();
+        let mut resolver = Resolver::new(provider, sdk, PathBuf::from("."), &root, locked);
+        resolver.resolve(&root)
+    }
+
+    #[test]
+    fn resolves_transitive_dependencies() {
+        let (_guard, sdk) = fake_sdk();
+        let mut provider = FakeProvider::new(&[
+            ("a", &[("1.0.0", "dependencies:\n  b: ^2.0.0\n")]),
+            ("b", &[("1.0.0", ""), ("2.0.0", ""), ("2.1.0", "")]),
+        ]);
+        let res = resolve(
+            &mut provider,
+            &sdk,
+            "name: root\ndependencies:\n  a: ^1.0.0\n",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(res.packages["b"].version.to_string(), "2.1.0");
+        assert_eq!(res.packages["b"].label, "transitive");
+        assert_eq!(res.packages["a"].label, "direct main");
+    }
+
+    #[test]
+    fn backtracks_on_conflicts() {
+        let (_guard, sdk) = fake_sdk();
+        let mut provider = FakeProvider::new(&[
+            (
+                "a",
+                &[
+                    ("1.0.0", "dependencies:\n  c: ^1.0.0\n"),
+                    ("2.0.0", "dependencies:\n  c: ^2.0.0\n"),
+                ],
+            ),
+            ("b", &[("1.0.0", "dependencies:\n  c: ^1.0.0\n")]),
+            ("c", &[("1.1.0", ""), ("2.0.0", "")]),
+        ]);
+        let res = resolve(
+            &mut provider,
+            &sdk,
+            "name: root\ndependencies:\n  a: ^1.0.0\n  b: ^1.0.0\n",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(res.packages["a"].version.to_string(), "1.0.0");
+        assert_eq!(res.packages["b"].version.to_string(), "1.0.0");
+        assert_eq!(res.packages["c"].version.to_string(), "1.1.0");
+    }
+
+    #[test]
+    fn keeps_locked_versions_unless_upgrading() {
+        let (_guard, sdk) = fake_sdk();
+        let mut provider =
+            FakeProvider::new(&[("a", &[("1.0.0", ""), ("1.1.0", ""), ("2.0.0", "")])]);
+        let root = "name: root\ndependencies:\n  a: ^1.0.0\n";
+        let res = resolve(&mut provider, &sdk, root, &[("a", "1.0.0")]).unwrap();
+        assert_eq!(res.packages["a"].version.to_string(), "1.0.0");
+        let res = resolve(&mut provider, &sdk, root, &[]).unwrap();
+        assert_eq!(res.packages["a"].version.to_string(), "1.1.0");
+    }
+
+    #[test]
+    fn applies_overrides() {
+        let (_guard, sdk) = fake_sdk();
+        let mut provider = FakeProvider::new(&[
+            ("a", &[("1.0.0", "dependencies:\n  c: ^1.0.0\n")]),
+            ("c", &[("1.0.0", ""), ("2.0.0", "")]),
+        ]);
+        let res = resolve(
+            &mut provider,
+            &sdk,
+            "name: root\ndependencies:\n  a: ^1.0.0\ndependency_overrides:\n  c: ^2.0.0\n",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(res.packages["c"].version.to_string(), "2.0.0");
+        assert_eq!(res.packages["c"].label, "direct overridden");
+    }
+
+    #[test]
+    fn filters_by_sdk_version() {
+        let (_guard, sdk) = fake_sdk();
+        let mut provider = FakeProvider::new(&[(
+            "a",
+            &[
+                ("1.0.0", "environment:\n  sdk: ^3.0.0\n"),
+                ("2.0.0", "environment:\n  sdk: ^4.0.0\n"),
+            ],
+        )]);
+        let res = resolve(
+            &mut provider,
+            &sdk,
+            "name: root\ndependencies:\n  a: any\n",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(res.packages["a"].version.to_string(), "1.0.0");
+    }
+
+    #[test]
+    fn prefers_stable_versions() {
+        let (_guard, sdk) = fake_sdk();
+        let mut provider = FakeProvider::new(&[("a", &[("1.0.0", ""), ("2.0.0-beta.1", "")])]);
+        let res = resolve(
+            &mut provider,
+            &sdk,
+            "name: root\ndependencies:\n  a: any\n",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(res.packages["a"].version.to_string(), "1.0.0");
+
+        let mut provider = FakeProvider::new(&[("a", &[("2.0.0-beta.1", "")])]);
+        let res = resolve(
+            &mut provider,
+            &sdk,
+            "name: root\ndependencies:\n  a: any\n",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(res.packages["a"].version.to_string(), "2.0.0-beta.1");
+    }
+
+    #[test]
+    fn reports_unsatisfiable_constraints() {
+        let (_guard, sdk) = fake_sdk();
+        let mut provider = FakeProvider::new(&[("a", &[("1.0.0", "")])]);
+        let err = resolve(
+            &mut provider,
+            &sdk,
+            "name: root\ndependencies:\n  a: ^2.0.0\n",
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("failed to resolve dependencies"), "{err}");
+        assert!(err.contains('a'), "{err}");
+    }
+
+    #[test]
+    fn computes_sdk_constraints() {
+        let (_guard, sdk) = fake_sdk();
+        let mut provider = FakeProvider::new(&[(
+            "a",
+            &[(
+                "1.0.0",
+                "environment:\n  sdk: '>=3.4.0 <4.0.0'\n  flutter: '>=3.47.0'\n",
+            )],
+        )]);
+        let res = resolve(
+            &mut provider,
+            &sdk,
+            "name: root\nenvironment:\n  sdk: ^3.14.2\ndependencies:\n  a: ^1.0.0\n",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(res.sdks.dart.as_deref(), Some(">=3.14.2 <4.0.0"));
+        assert_eq!(res.sdks.flutter.as_deref(), Some(">=3.47.0"));
+    }
+}
