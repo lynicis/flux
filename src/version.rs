@@ -378,15 +378,6 @@ impl VersionConstraint {
             .any(|alt| alt.iter().all(|c| c.matches(version)))
     }
 
-    /// True when the constraint names a pre-release version, which makes
-    /// pre-releases acceptable even when a stable candidate exists.
-    pub fn mentions_prerelease(&self) -> bool {
-        self.alternatives
-            .iter()
-            .flatten()
-            .any(|c| c.bound().is_prerelease())
-    }
-
     /// Lower/upper bounds, used to compose lockfile `sdks`.
     pub fn bounds(&self) -> Bounds {
         let mut result: Option<Bounds> = None;
@@ -635,7 +626,6 @@ mod tests {
         assert!(c.allows(&v("1.3.0-beta")));
         assert!(!c.allows(&v("2.0.0-alpha.1")));
         assert!(!c.allows(&v("2.0.0-0")));
-        assert!(!c.mentions_prerelease());
 
         let zero_major = VersionConstraint::parse("^0.2.3").unwrap();
         assert!(!zero_major.allows(&v("0.3.0-alpha.1")));
@@ -648,7 +638,6 @@ mod tests {
         assert!(c.allows(&v("1.0.0-beta")));
         assert!(c.allows(&v("1.5.0-beta")));
         assert!(!c.allows(&v("2.0.0-alpha.1")));
-        assert!(c.mentions_prerelease());
 
         let c = VersionConstraint::parse("^1.2.3-beta.1").unwrap();
         assert!(c.allows(&v("1.2.3-beta.2")));

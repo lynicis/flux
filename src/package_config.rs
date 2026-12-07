@@ -3,7 +3,7 @@
 use crate::cache::Cache;
 use crate::pubspec::{Pubspec, Source};
 use crate::resolver::Resolution;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::Serialize;
 use std::path::Path;
 use url::Url;
@@ -95,30 +95,30 @@ fn file_uri(path: &Path) -> Result<String> {
     Ok(url.to_string())
 }
 
-/// Parse a package_config for callers that need to verify or inspect it.
-pub fn read(path: &Path) -> Result<serde_json::Value> {
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
-}
-
-pub fn package_names(config: &serde_json::Value) -> Result<Vec<String>> {
-    let Some(packages) = config.get("packages").and_then(|v| v.as_array()) else {
-        bail!("package_config.json has no packages array");
-    };
-    Ok(packages
-        .iter()
-        .filter_map(|entry| entry.get("name").and_then(|v| v.as_str()))
-        .map(str::to_string)
-        .collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::resolver::{ResolvedPackage, ResolvedSdks};
     use crate::version::Version;
+    use anyhow::bail;
     use std::collections::BTreeMap;
+
+    fn read(path: &Path) -> Result<serde_json::Value> {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    fn package_names(config: &serde_json::Value) -> Result<Vec<String>> {
+        let Some(packages) = config.get("packages").and_then(|v| v.as_array()) else {
+            bail!("package_config.json has no packages array");
+        };
+        Ok(packages
+            .iter()
+            .filter_map(|entry| entry.get("name").and_then(|v| v.as_str()))
+            .map(str::to_string)
+            .collect())
+    }
 
     #[test]
     fn writes_package_config() {

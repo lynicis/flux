@@ -4,20 +4,18 @@ use crate::cache::Cache;
 use crate::pubdev::Client;
 use crate::pubspec::{Pubspec, Source};
 use crate::resolver::{Candidate, Provider};
-use crate::sdk::Sdk;
 use crate::version::Version;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
 pub struct NetworkProvider<'a> {
     pub client: &'a Client,
-    pub sdk: &'a Sdk,
     pub cache: &'a Cache,
 }
 
 impl<'a> NetworkProvider<'a> {
-    pub fn new(client: &'a Client, sdk: &'a Sdk, cache: &'a Cache) -> Self {
-        Self { client, sdk, cache }
+    pub fn new(client: &'a Client, cache: &'a Cache) -> Self {
+        Self { client, cache }
     }
 }
 
@@ -124,12 +122,6 @@ mod tests {
     use super::*;
     use std::process::Command;
 
-    fn fake_sdk(root: &Path) -> Sdk {
-        std::fs::create_dir_all(root.join("bin/cache/dart-sdk")).unwrap();
-        std::fs::write(root.join("bin/cache/dart-sdk/version"), "3.14.2\n").unwrap();
-        Sdk::from_flutter_root(root).unwrap()
-    }
-
     fn init_git_repo(dir: &Path) -> String {
         let run = |args: &[&str]| {
             let status = Command::new("git")
@@ -181,10 +173,9 @@ mod tests {
         )
         .unwrap();
 
-        let sdk = fake_sdk(&dir.path().join("sdk"));
         let cache = Cache::with_root(dir.path().join("cache"), true).unwrap();
         let client = Client::new(true).unwrap();
-        let mut provider = NetworkProvider::new(&client, &sdk, &cache);
+        let mut provider = NetworkProvider::new(&client, &cache);
 
         let candidate = provider.path("local_pkg", &pkg).unwrap();
         assert_eq!(candidate.version, Version::new(2, 3, 4));
@@ -212,10 +203,9 @@ mod tests {
         .unwrap();
         let sha = init_git_repo(&repo);
 
-        let sdk = fake_sdk(&dir.path().join("sdk"));
         let cache = Cache::with_root(dir.path().join("cache"), false).unwrap();
         let client = Client::new(false).unwrap();
-        let mut provider = NetworkProvider::new(&client, &sdk, &cache);
+        let mut provider = NetworkProvider::new(&client, &cache);
 
         let url = repo.to_string_lossy().into_owned();
         let candidate = provider

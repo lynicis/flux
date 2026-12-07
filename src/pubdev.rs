@@ -9,6 +9,14 @@ use std::time::Duration;
 
 pub const DEFAULT_HOST: &str = "https://pub.dev";
 
+/// Normalize a hosted URL so the default pub.dev host maps to `None`.
+pub fn normalize_host(url: Option<&str>) -> Option<String> {
+    match url.map(|u| u.trim_end_matches('/')) {
+        None | Some("") | Some(DEFAULT_HOST) => None,
+        Some(other) => Some(other.to_string()),
+    }
+}
+
 /// Lazily-initialized, shareable HTTP client so offline commands never initialize TLS.
 #[derive(Clone, Default)]
 pub struct SharedHttp(Arc<Mutex<Option<reqwest::blocking::Client>>>);
@@ -59,12 +67,13 @@ pub struct PackageInfo {
 }
 
 impl PackageInfo {
+    /// Newest usable version: prefers non-retracted stable, then non-retracted, then any.
     pub fn latest(&self) -> Option<&VersionInfo> {
-        self.versions.first()
-    }
-
-    pub fn version(&self, version: &Version) -> Option<&VersionInfo> {
-        self.versions.iter().find(|v| &v.version == version)
+        self.versions
+            .iter()
+            .find(|v| !v.retracted && !v.version.is_prerelease())
+            .or_else(|| self.versions.iter().find(|v| !v.retracted))
+            .or_else(|| self.versions.first())
     }
 }
 
@@ -130,7 +139,7 @@ impl Client {
         if self.offline {
             bail!("cannot search while offline");
         }
-        let url = format!("{DEFAULT_HOST}/api/search?q={}", urlencode(query));
+        let url = search_url(query)?;
         let body = self.get_json(&url, query, DEFAULT_HOST)?;
         let packages = body
             .get("packages")
@@ -274,18 +283,10 @@ fn serde_json_to_yaml(value: &serde_json::Value) -> serde_norway::Value {
     }
 }
 
-fn urlencode(text: &str) -> String {
-    let mut out = String::new();
-    for byte in text.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char)
-            }
-            b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
+fn search_url(query: &str) -> Result<String> {
+    let url = url::Url::parse_with_params(&format!("{DEFAULT_HOST}/api/search"), &[("q", query)])
+        .context("building search URL")?;
+    Ok(url.into())
 }
 
 #[cfg(test)]
@@ -319,7 +320,24 @@ mod tests {
 
     #[test]
     fn encodes_queries() {
-        assert_eq!(urlencode("http client"), "http+client");
-        assert_eq!(urlencode("a/b"), "a%2Fb");
+        assert_eq!(
+            search_url("http client").unwrap(),
+            "https://pub.dev/api/search?q=http+client"
+        );
+        assert_eq!(
+            search_url("a/b").unwrap(),
+            "https://pub.dev/api/search?q=a%2Fb"
+        );
+    }
+
+    #[test]
+    fn normalizes_hosts() {
+        assert_eq!(normalize_host(None), None);
+        assert_eq!(normalize_host(Some("https://pub.dev")), None);
+        assert_eq!(normalize_host(Some("https://pub.dev/")), None);
+        assert_eq!(
+            normalize_host(Some("https://my.pub/")).as_deref(),
+            Some("https://my.pub")
+        );
     }
 }

@@ -96,15 +96,6 @@ impl Sdk {
 
     /// Whether a dependency's `environment` constraints accept this SDK.
     pub fn supports(&self, pubspec: &Pubspec) -> bool {
-        self.supports_with(pubspec, false)
-    }
-
-    /// Whether the root package's `environment` constraints accept this SDK.
-    pub fn supports_root(&self, pubspec: &Pubspec) -> bool {
-        self.supports_with(pubspec, true)
-    }
-
-    fn supports_with(&self, pubspec: &Pubspec, is_root: bool) -> bool {
         let dart = self.effective_dart_constraint(pubspec.environment_sdk.as_ref());
         if !dart.allows(&self.dart_version) {
             return false;
@@ -112,11 +103,8 @@ impl Sdk {
         let Some(constraint) = &pubspec.environment_flutter else {
             return true;
         };
-        let flutter = self.effective_flutter_constraint(
-            constraint,
-            is_root,
-            pubspec.environment_sdk.as_ref(),
-        );
+        let flutter =
+            self.effective_flutter_constraint(constraint, false, pubspec.environment_sdk.as_ref());
         match &self.flutter_version {
             Some(version) => flutter.allows(version),
             None => false,

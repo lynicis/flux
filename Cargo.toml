@@ -25,7 +25,6 @@ sha2 = "0.10"
 flate2 = "1"
 tar = "0.4"
 url = "2"
-dirs = "7"
 time = { version = "0.3", features = ["formatting"] }
 
 [dev-dependencies]

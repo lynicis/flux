@@ -1,5 +1,6 @@
 //! Dependency resolution, built on the PubGrub algorithm.
 
+use crate::pubdev::normalize_host;
 use crate::pubspec::{DepKind, Dependency, Pubspec, Source};
 use crate::sdk::Sdk;
 use crate::version::{Bounds, Comparator, Version, VersionConstraint};
@@ -394,7 +395,6 @@ pub struct Resolver<'a, P: Provider> {
     provider: &'a mut P,
     sdk: &'a Sdk,
     root_dir: PathBuf,
-    overrides: BTreeMap<String, Dependency>,
     locked: LockedPackages,
 }
 
@@ -403,14 +403,12 @@ impl<'a, P: Provider> Resolver<'a, P> {
         provider: &'a mut P,
         sdk: &'a Sdk,
         root_dir: PathBuf,
-        root: &Pubspec,
         locked: LockedPackages,
     ) -> Self {
         Self {
             provider,
             sdk,
             root_dir,
-            overrides: root.dependency_overrides.clone(),
             locked,
         }
     }
@@ -423,7 +421,7 @@ impl<'a, P: Provider> Resolver<'a, P> {
             sdk: self.sdk,
             root: root.clone(),
             root_dir: self.root_dir.clone(),
-            overrides: self.overrides.clone(),
+            overrides: root.dependency_overrides.clone(),
             sources: RefCell::new(BTreeMap::new()),
             root_sources: RefCell::new(BTreeMap::new()),
             candidates: RefCell::new(BTreeMap::new()),
@@ -433,84 +431,101 @@ impl<'a, P: Provider> Resolver<'a, P> {
         };
         graph.prepare_root()?;
 
-        let selected = match resolve(&graph, ROOT.to_string(), Version::new(0, 0, 0)) {
-            Ok(selected) => selected,
-            Err(PubGrubError::NoSolution(mut tree)) => {
-                tree.collapse_no_versions();
-                let report = DefaultStringReporter::report(&tree);
-                bail!("failed to resolve dependencies:\n{report}");
-            }
-            Err(PubGrubError::ErrorChoosingVersion { package, source }) => {
-                bail!("failed to choose a version for `{package}`: {source}")
-            }
-            Err(PubGrubError::ErrorRetrievingDependencies {
-                package,
-                version,
-                source,
-            }) => bail!("failed to read the dependencies of `{package} {version}`: {source}"),
-            Err(error) => bail!("failed to resolve dependencies: {error}"),
+        let selected = run_pubgrub(&graph)?;
+        let packages = collect_resolved_packages(&graph, root, selected)?;
+        validate_sources(root, &packages, &self.root_dir, &root.dependency_overrides)?;
+        let sdks = compute_sdk_bounds(self.sdk, root, &packages);
+
+        Ok(Resolution { packages, sdks })
+    }
+}
+
+fn run_pubgrub<P: Provider>(
+    graph: &PubGrubProvider<'_, P>,
+) -> Result<pubgrub::SelectedDependencies<String, Version>> {
+    match resolve(graph, ROOT.to_string(), Version::new(0, 0, 0)) {
+        Ok(selected) => Ok(selected),
+        Err(PubGrubError::NoSolution(mut tree)) => {
+            tree.collapse_no_versions();
+            let report = DefaultStringReporter::report(&tree);
+            bail!("failed to resolve dependencies:\n{report}");
+        }
+        Err(PubGrubError::ErrorChoosingVersion { package, source }) => {
+            bail!("failed to choose a version for `{package}`: {source}")
+        }
+        Err(PubGrubError::ErrorRetrievingDependencies {
+            package,
+            version,
+            source,
+        }) => bail!("failed to read the dependencies of `{package} {version}`: {source}"),
+        Err(error) => bail!("failed to resolve dependencies: {error}"),
+    }
+}
+
+fn collect_resolved_packages<P: Provider>(
+    graph: &PubGrubProvider<'_, P>,
+    root: &Pubspec,
+    selected: pubgrub::SelectedDependencies<String, Version>,
+) -> Result<BTreeMap<String, ResolvedPackage>> {
+    let mut packages = BTreeMap::new();
+    for (name, version) in selected {
+        if name == ROOT {
+            continue;
+        }
+        let candidate = graph.candidate_for(&name, &version)?;
+        let label = if graph.overrides.contains_key(&name) {
+            DepKind::Override.lock_label()
+        } else if root.dependencies.contains_key(&name) {
+            DepKind::Main.lock_label()
+        } else if root.dev_dependencies.contains_key(&name) {
+            DepKind::Dev.lock_label()
+        } else {
+            "transitive"
         };
-
-        let mut packages = BTreeMap::new();
-        for (name, version) in selected {
-            if name == ROOT {
-                continue;
-            }
-            let candidate = graph.candidate_for(&name, &version)?;
-            let label = if graph.overrides.contains_key(&name) {
-                "direct overridden"
-            } else if root.dependencies.contains_key(&name) {
-                DepKind::Main.lock_label()
-            } else if root.dev_dependencies.contains_key(&name) {
-                DepKind::Dev.lock_label()
-            } else {
-                "transitive"
-            };
-            packages.insert(
-                name.clone(),
-                ResolvedPackage {
-                    name: name.clone(),
-                    version,
-                    source: candidate.source,
-                    pubspec: candidate.pubspec,
-                    label,
-                    dir: candidate.dir,
-                    archive_url: candidate.archive_url,
-                    archive_sha256: candidate.archive_sha256,
-                    resolved_ref: candidate.resolved_ref,
-                },
-            );
-        }
-
-        validate_sources(root, &packages, &self.root_dir, &self.overrides)?;
-
-        let mut dart = Bounds::default();
-        let mut flutter = Bounds::default();
-        let mut any_flutter = false;
-        for (pubspec, is_root) in
-            std::iter::once((root, true)).chain(packages.values().map(|p| (&p.pubspec, false)))
-        {
-            let dart_constraint = self
-                .sdk
-                .effective_dart_constraint(pubspec.environment_sdk.as_ref());
-            dart = dart.intersect(&dart_constraint.bounds());
-            if let Some(constraint) = &pubspec.environment_flutter {
-                let effective = self.sdk.effective_flutter_constraint(
-                    constraint,
-                    is_root,
-                    pubspec.environment_sdk.as_ref(),
-                );
-                flutter = flutter.intersect(&effective.bounds());
-                any_flutter = true;
-            }
-        }
-        Ok(Resolution {
-            packages,
-            sdks: ResolvedSdks {
-                dart: format_bounds(&dart),
-                flutter: any_flutter.then(|| format_bounds(&flutter)).flatten(),
+        packages.insert(
+            name.clone(),
+            ResolvedPackage {
+                name: name.clone(),
+                version,
+                source: candidate.source,
+                pubspec: candidate.pubspec,
+                label,
+                dir: candidate.dir,
+                archive_url: candidate.archive_url,
+                archive_sha256: candidate.archive_sha256,
+                resolved_ref: candidate.resolved_ref,
             },
-        })
+        );
+    }
+    Ok(packages)
+}
+
+fn compute_sdk_bounds(
+    sdk: &Sdk,
+    root: &Pubspec,
+    packages: &BTreeMap<String, ResolvedPackage>,
+) -> ResolvedSdks {
+    let mut dart = Bounds::default();
+    let mut flutter = Bounds::default();
+    let mut any_flutter = false;
+    for (pubspec, is_root) in
+        std::iter::once((root, true)).chain(packages.values().map(|p| (&p.pubspec, false)))
+    {
+        let dart_constraint = sdk.effective_dart_constraint(pubspec.environment_sdk.as_ref());
+        dart = dart.intersect(&dart_constraint.bounds());
+        if let Some(constraint) = &pubspec.environment_flutter {
+            let effective = sdk.effective_flutter_constraint(
+                constraint,
+                is_root,
+                pubspec.environment_sdk.as_ref(),
+            );
+            flutter = flutter.intersect(&effective.bounds());
+            any_flutter = true;
+        }
+    }
+    ResolvedSdks {
+        dart: format_bounds(&dart),
+        flutter: any_flutter.then(|| format_bounds(&flutter)).flatten(),
     }
 }
 
@@ -546,7 +561,7 @@ pub fn check_root_environment(sdk: &Sdk, root: &Pubspec) -> Result<()> {
 pub(crate) fn normalize_source(source: &Source, parent_dir: Option<&Path>) -> Result<Source> {
     match source {
         Source::Hosted { url } => Ok(Source::Hosted {
-            url: normalize_host(url),
+            url: normalize_host(url.as_deref()),
         }),
         Source::Path { path } => {
             let path = Path::new(path);
@@ -613,16 +628,9 @@ fn comparator_range(comparator: &Comparator) -> Ranges<Version> {
 pub(crate) fn same_source(a: &Source, b: &Source) -> bool {
     match (a, b) {
         (Source::Hosted { url: a }, Source::Hosted { url: b }) => {
-            normalize_host(a) == normalize_host(b)
+            normalize_host(a.as_deref()) == normalize_host(b.as_deref())
         }
         _ => a == b,
-    }
-}
-
-pub(crate) fn normalize_host(url: &Option<String>) -> Option<String> {
-    match url.as_deref() {
-        None | Some("https://pub.dev") | Some("https://pub.dev/") => None,
-        Some(other) => Some(other.trim_end_matches('/').to_string()),
     }
 }
 
@@ -768,7 +776,7 @@ mod tests {
             versions,
             git: BTreeMap::new(),
         };
-        let mut resolver = Resolver::new(provider, sdk, PathBuf::from("."), &root, locked);
+        let mut resolver = Resolver::new(provider, sdk, PathBuf::from("."), locked);
         resolver.resolve(&root)
     }
 
@@ -1063,7 +1071,6 @@ mod tests {
             &mut provider,
             &sdk,
             PathBuf::from("."),
-            &root,
             LockedPackages::default(),
         );
         let res = resolver.resolve(&root).unwrap();
@@ -1128,7 +1135,7 @@ mod tests {
             },
         );
         let mut provider = RecordingGitProvider { seen_refs: vec![] };
-        let mut resolver = Resolver::new(&mut provider, &sdk, PathBuf::from("."), &root, locked);
+        let mut resolver = Resolver::new(&mut provider, &sdk, PathBuf::from("."), locked);
         let res = resolver.resolve(&root).unwrap();
         assert_eq!(provider.seen_refs, vec![Some(locked_sha.clone())]);
         assert_eq!(

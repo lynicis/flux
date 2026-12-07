@@ -1,6 +1,7 @@
 //! Reading and writing `pubspec.lock` in pub's format.
 
 use crate::cache::atomic_write;
+use crate::pubdev::DEFAULT_HOST;
 use crate::pubspec::{
     Source, render_yaml_double_quoted, render_yaml_plain_or_double_quoted, validate_package_name,
 };
@@ -167,7 +168,7 @@ impl Lockfile {
             let source = match &package.source {
                 Source::Hosted { url } => LockSource::Hosted {
                     name: name.clone(),
-                    url: url.clone().unwrap_or_else(|| "https://pub.dev".into()),
+                    url: url.clone().unwrap_or_else(|| DEFAULT_HOST.into()),
                     sha256: package.archive_sha256.clone(),
                 },
                 Source::Sdk { sdk } => LockSource::Sdk { name: sdk.clone() },
@@ -345,7 +346,7 @@ fn parse_source(source: &str, description: &Value) -> LockSource {
                 url: map
                     .and_then(|m| m.get("url"))
                     .and_then(Value::as_str)
-                    .unwrap_or("https://pub.dev")
+                    .unwrap_or(DEFAULT_HOST)
                     .to_string(),
                 sha256: map
                     .and_then(|m| m.get("sha256"))

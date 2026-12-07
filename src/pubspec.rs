@@ -149,7 +149,7 @@ impl Pubspec {
                         .as_str()
                         .with_context(|| format!("`{key}` keys must be strings"))?;
                     validate_package_name(dep_name)?;
-                    let dep = parse_dependency(dep_name, dep_value, kind)
+                    let dep = parse_dependency(dep_value, kind)
                         .with_context(|| format!("dependency `{dep_name}`"))?;
                     target.insert(dep_name.to_string(), dep);
                 }
@@ -160,13 +160,6 @@ impl Pubspec {
             }
         }
         Ok(spec)
-    }
-
-    pub fn dependency(&self, name: &str) -> Option<&Dependency> {
-        self.dependencies
-            .get(name)
-            .or_else(|| self.dev_dependencies.get(name))
-            .or_else(|| self.dependency_overrides.get(name))
     }
 
     /// Language version as pub records it in `package_config.json`.
@@ -181,7 +174,7 @@ impl Pubspec {
     }
 }
 
-fn parse_dependency(name: &str, value: &Value, kind: DepKind) -> Result<Dependency> {
+fn parse_dependency(value: &Value, kind: DepKind) -> Result<Dependency> {
     match value {
         Value::String(s) => Ok(Dependency {
             source: Source::Hosted { url: None },
@@ -254,7 +247,6 @@ fn parse_dependency(name: &str, value: &Value, kind: DepKind) -> Result<Dependen
                 }
                 Some(_) => bail!("`hosted` must be a URL or mapping"),
             };
-            let _ = name;
             Ok(Dependency {
                 source: Source::Hosted { url: hosted },
                 constraint,

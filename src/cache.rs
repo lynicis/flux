@@ -23,7 +23,7 @@ impl Cache {
     pub fn new_with_http(offline: bool, http: SharedHttp) -> Result<Self> {
         let root = match std::env::var_os("PUB_CACHE") {
             Some(path) => PathBuf::from(path),
-            None => dirs::home_dir()
+            None => std::env::home_dir()
                 .context("could not determine the home directory; set PUB_CACHE")?
                 .join(".pub-cache"),
         };
