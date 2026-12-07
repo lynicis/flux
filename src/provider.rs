@@ -80,19 +80,7 @@ impl Provider for NetworkProvider<'_> {
         path: Option<&str>,
     ) -> Result<Candidate> {
         let (checkout, resolved_ref) = self.cache.ensure_git(name, url, reference)?;
-        let dir = match path {
-            Some(sub) if sub != "." => {
-                let joined = checkout.join(sub);
-                let dir = std::fs::canonicalize(&joined)
-                    .with_context(|| format!("resolving git path `{sub}` for `{name}`"))?;
-                let root = std::fs::canonicalize(&checkout).unwrap_or_else(|_| checkout.clone());
-                if !dir.starts_with(&root) {
-                    bail!("git dependency path `{sub}` escapes its checkout for `{name}`");
-                }
-                dir
-            }
-            _ => checkout,
-        };
+        let dir = crate::cache::resolve_git_subdir(&checkout, path, name)?;
         let pubspec = read_pubspec(name, &dir)?;
         Ok(Candidate {
             version: pubspec.version.clone().unwrap_or(Version::new(0, 0, 0)),

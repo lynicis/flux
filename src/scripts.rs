@@ -222,6 +222,11 @@ scripts:
         init(dir.path(), Some("demo: tools".into())).unwrap();
         let config = Config::load(&dir.path().join("flux.yaml")).unwrap();
         assert_eq!(config.name.as_deref(), Some("demo: tools"));
+
+        let dir2 = tempfile::tempdir().unwrap();
+        init(dir2.path(), Some("1234".into())).unwrap();
+        let config2 = Config::load(&dir2.path().join("flux.yaml")).unwrap();
+        assert_eq!(config2.name.as_deref(), Some("1234"));
     }
 
     #[test]

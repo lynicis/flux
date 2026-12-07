@@ -129,20 +129,12 @@ impl Cache {
             return Err(error);
         }
 
-        if dest.join("pubspec.yaml").is_file() {
-            let _ = fs::remove_dir_all(&tmp);
-        } else {
-            if dest.exists() {
-                fs::remove_dir_all(&dest)?;
-            }
-            fs::rename(&tmp, &dest)
-                .with_context(|| format!("moving {name} {version} into the cache"))?;
-        }
+        move_into_cache(&tmp, &dest, |d| d.join("pubspec.yaml").is_file())
+            .with_context(|| format!("moving {name} {version} into the cache"))?;
 
         if let Some(sha) = sha {
             let hashes = self.root.join("hosted-hashes").join(host_dir(host));
-            fs::create_dir_all(&hashes)?;
-            fs::write(hashes.join(format!("{name}-{version}.sha256")), sha)?;
+            atomic_write(&hashes.join(format!("{name}-{version}.sha256")), sha)?;
         }
         Ok(dest)
     }
@@ -218,13 +210,77 @@ impl Cache {
         let sha = String::from_utf8_lossy(&head.stdout).trim().to_string();
 
         let dest = git_root.join(format!("{name}-{sha}"));
-        if dest.exists() {
-            let _ = fs::remove_dir_all(&tmp);
-        } else {
-            fs::rename(&tmp, &dest)
-                .with_context(|| format!("moving git checkout for {name} into the cache"))?;
-        }
+        move_into_cache(&tmp, &dest, |d| d.is_dir())
+            .with_context(|| format!("moving git checkout for {name} into the cache"))?;
         Ok((dest, sha))
+    }
+}
+
+/// Resolve an optional subdirectory inside a git checkout, rejecting escapes.
+pub fn resolve_git_subdir(checkout: &Path, sub: Option<&str>, name: &str) -> Result<PathBuf> {
+    match sub {
+        Some(sub) if sub != "." => {
+            let joined = checkout.join(sub);
+            let dir = fs::canonicalize(&joined)
+                .with_context(|| format!("resolving git path `{sub}` for `{name}`"))?;
+            let root = fs::canonicalize(checkout).unwrap_or_else(|_| checkout.to_path_buf());
+            if !dir.starts_with(&root) {
+                bail!("git dependency path `{sub}` escapes its checkout for `{name}`");
+            }
+            Ok(dir)
+        }
+        _ => Ok(checkout.to_path_buf()),
+    }
+}
+
+/// Write `contents` to `path` via a sibling temp file and atomic rename.
+pub fn atomic_write(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| "file".into());
+    let tmp = parent.join(format!(".tmp-{file_name}-{}", unique_suffix()));
+    if let Err(error) = fs::write(&tmp, contents.as_ref()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error).with_context(|| format!("writing {}", path.display()));
+    }
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error).with_context(|| format!("writing {}", path.display()));
+    }
+    Ok(())
+}
+
+/// Atomically move `tmp` into `dest` without clobbering a concurrent writer.
+fn move_into_cache(tmp: &Path, dest: &Path, is_valid: impl Fn(&Path) -> bool) -> Result<()> {
+    if is_valid(dest) {
+        let _ = fs::remove_dir_all(tmp);
+        return Ok(());
+    }
+    match fs::rename(tmp, dest) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            if is_valid(dest) {
+                let _ = fs::remove_dir_all(tmp);
+                return Ok(());
+            }
+            if dest.exists() {
+                let _ = fs::remove_dir_all(dest);
+                if fs::rename(tmp, dest).is_ok() {
+                    return Ok(());
+                }
+                if is_valid(dest) {
+                    let _ = fs::remove_dir_all(tmp);
+                    return Ok(());
+                }
+            }
+            let _ = fs::remove_dir_all(tmp);
+            Err(first_err.into())
+        }
     }
 }
 
@@ -241,13 +297,19 @@ fn host_dir(url: Option<&str>) -> String {
             None => host.to_string(),
         };
     }
-    url.trim_end_matches('/')
+    let sanitized: String = url
+        .trim_end_matches('/')
         .chars()
         .map(|c| match c {
             '/' | ':' | '\\' => '_',
             other => other,
         })
-        .collect()
+        .collect();
+    if sanitized.is_empty() || sanitized == "." || sanitized == ".." || sanitized.contains("..") {
+        format!("host_{}", &sha256_hex(url.as_bytes())[..16])
+    } else {
+        sanitized
+    }
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -260,7 +322,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn is_commit_hash(reference: &str) -> bool {
+pub fn is_commit_hash(reference: &str) -> bool {
     reference.len() == 40 && reference.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -349,5 +411,26 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn host_dir_rejects_traversal_segments() {
+        assert!(!host_dir(Some("..")).contains(".."));
+        assert_ne!(host_dir(Some(".")), ".");
+        assert!(!host_dir(Some("")).is_empty());
+    }
+
+    #[test]
+    fn atomic_write_replaces_and_leaves_no_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("nested/file.txt");
+        atomic_write(&target, "first").unwrap();
+        atomic_write(&target, "second").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "second");
+        let entries: Vec<_> = fs::read_dir(dir.path().join("nested"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(entries.len(), 1);
     }
 }

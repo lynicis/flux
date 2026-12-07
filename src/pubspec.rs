@@ -101,6 +101,7 @@ impl Pubspec {
             .as_mapping()
             .context("pubspec must be a YAML mapping")?;
         let name = get_string(map, "name").context("pubspec is missing `name`")?;
+        validate_package_name(&name)?;
         let version = get_string(map, "version")
             .map(|v| Version::parse(&v))
             .transpose()
@@ -147,6 +148,7 @@ impl Pubspec {
                     let dep_name = dep_name
                         .as_str()
                         .with_context(|| format!("`{key}` keys must be strings"))?;
+                    validate_package_name(dep_name)?;
                     let dep = parse_dependency(dep_name, dep_value, kind)
                         .with_context(|| format!("dependency `{dep_name}`"))?;
                     target.insert(dep_name.to_string(), dep);
@@ -272,8 +274,46 @@ fn get_string(map: &Mapping, key: &str) -> Option<String> {
     }
 }
 
+/// Validate a Dart/pub package name (lowercase ASCII letters, digits, underscores).
+pub fn validate_package_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        bail!("invalid package name `{name}`");
+    }
+    Ok(())
+}
+
+fn is_yaml_reserved_or_number(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "true"
+            | "false"
+            | "null"
+            | "~"
+            | "yes"
+            | "no"
+            | "on"
+            | "off"
+            | ".inf"
+            | "-.inf"
+            | "+.inf"
+            | ".nan"
+    ) {
+        return true;
+    }
+    if lower.starts_with("0x") || lower.starts_with("0o") {
+        return true;
+    }
+    s.parse::<f64>().is_ok()
+}
+
 fn is_plain_scalar(s: &str) -> bool {
     !s.is_empty()
+        && !is_yaml_reserved_or_number(s)
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._+/^-".contains(&b))
         && !s.starts_with([
@@ -282,12 +322,49 @@ fn is_plain_scalar(s: &str) -> bool {
         ])
 }
 
-/// Render a constraint as a YAML scalar safe to place after `name:`.
+/// Render a constraint or scalar as a YAML single-quoted or plain scalar safe after `key:`.
 pub fn render_constraint(s: &str) -> String {
     if is_plain_scalar(s) {
         s.to_string()
     } else {
         format!("'{}'", s.replace('\'', "''"))
+    }
+}
+
+/// Render a string as an escaped double-quoted YAML scalar.
+pub fn render_yaml_double_quoted(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Render a YAML scalar as plain when unambiguous, otherwise double-quoted (pub lockfile style).
+pub fn render_yaml_plain_or_double_quoted(value: &str) -> String {
+    if !value.is_empty()
+        && !is_yaml_reserved_or_number(value)
+        && value
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))
+    {
+        value.to_string()
+    } else {
+        render_yaml_double_quoted(value)
     }
 }
 
@@ -608,7 +685,10 @@ dependency_overrides:
         let text = "name: x\ndependencies:\n    http: ^1.0.0\n    local:\n        path: ../p\n";
         let out = set_dependency(text, "dependencies", "dio", "^5.0.0");
         let p = Pubspec::parse(&out).unwrap();
-        assert_eq!(p.dependencies["dio"].constraint_text.as_deref(), Some("^5.0.0"));
+        assert_eq!(
+            p.dependencies["dio"].constraint_text.as_deref(),
+            Some("^5.0.0")
+        );
         assert!(out.contains("    dio: ^5.0.0"), "{out}");
 
         let out = remove_dependency(&out, "dependencies", "http");
@@ -637,7 +717,10 @@ dependency_overrides:
         let text = "name: x\ndependencies:\n  demo:\n    path: ../demo\n\n    version: ^2.0.0\n";
         let out = set_dependency(text, "dependencies", "demo", "^9.0.0");
         let p = Pubspec::parse(&out).unwrap();
-        assert_eq!(p.dependencies["demo"].constraint_text.as_deref(), Some("^9.0.0"));
+        assert_eq!(
+            p.dependencies["demo"].constraint_text.as_deref(),
+            Some("^9.0.0")
+        );
         assert!(!out.contains("version: ^2.0.0"), "{out}");
     }
 
@@ -645,9 +728,18 @@ dependency_overrides:
     fn keeps_version_on_non_hosted_sources() {
         let text = "name: x\ndependencies:\n  a: {path: ../a, version: ^2.0.0}\n  b: {git: {url: u, ref: main}, version: ^3.0.0}\n  c: {sdk: flutter, version: ^4.0.0}\n";
         let p = Pubspec::parse(text).unwrap();
-        assert_eq!(p.dependencies["a"].constraint_text.as_deref(), Some("^2.0.0"));
-        assert_eq!(p.dependencies["b"].constraint_text.as_deref(), Some("^3.0.0"));
-        assert_eq!(p.dependencies["c"].constraint_text.as_deref(), Some("^4.0.0"));
+        assert_eq!(
+            p.dependencies["a"].constraint_text.as_deref(),
+            Some("^2.0.0")
+        );
+        assert_eq!(
+            p.dependencies["b"].constraint_text.as_deref(),
+            Some("^3.0.0")
+        );
+        assert_eq!(
+            p.dependencies["c"].constraint_text.as_deref(),
+            Some("^4.0.0")
+        );
     }
 
     #[test]
@@ -660,5 +752,15 @@ dependency_overrides:
     fn quotes_ambiguous_constraints() {
         assert_eq!(render_constraint(">=1.0.0 <2.0.0"), "'>=1.0.0 <2.0.0'");
         assert_eq!(render_constraint("^1.2.3"), "^1.2.3");
+        assert_eq!(render_constraint("123"), "'123'");
+        assert_eq!(render_constraint("true"), "'true'");
+        assert_eq!(render_constraint("null"), "'null'");
+    }
+
+    #[test]
+    fn rejects_invalid_package_names() {
+        assert!(Pubspec::parse("name: ../evil\n").is_err());
+        assert!(Pubspec::parse("name: app\ndependencies:\n  ../evil: ^1.0.0\n").is_err());
+        assert!(Pubspec::parse("name: app\ndependencies:\n  a/b: ^1.0.0\n").is_err());
     }
 }

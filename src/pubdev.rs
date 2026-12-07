@@ -71,6 +71,7 @@ impl Client {
     }
 
     pub fn package_info(&self, name: &str, host: Option<&str>) -> Result<PackageInfo> {
+        crate::pubspec::validate_package_name(name)?;
         let base = host
             .unwrap_or(DEFAULT_HOST)
             .trim_end_matches('/')

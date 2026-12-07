@@ -82,11 +82,8 @@ pub fn write(
     };
 
     let path = project_dir.join(".dart_tool/package_config.json");
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let text = serde_json::to_string_pretty(&config)? + "\n";
-    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+    crate::cache::atomic_write(&path, text)?;
     Ok(())
 }
 

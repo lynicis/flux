@@ -1,6 +1,9 @@
 //! Reading and writing `pubspec.lock` in pub's format.
 
-use crate::pubspec::Source;
+use crate::cache::atomic_write;
+use crate::pubspec::{
+    Source, render_yaml_double_quoted, render_yaml_plain_or_double_quoted, validate_package_name,
+};
 use crate::resolver::Resolution;
 use crate::version::Version;
 use anyhow::{Context, Result, bail};
@@ -80,6 +83,7 @@ impl Lockfile {
         if let Some(Value::Mapping(packages)) = value.get("packages") {
             for (key, entry) in packages {
                 let Some(name) = key.as_str() else { continue };
+                validate_package_name(name)?;
                 let Some(version) = entry.get("version").and_then(|v| v.as_str()) else {
                     bail!("lockfile entry `{name}` has no version");
                 };
@@ -95,6 +99,13 @@ impl Lockfile {
                     .map(str::to_string);
                 let description = entry.get("description").cloned().unwrap_or(Value::Null);
                 let source = parse_source(&source_name, &description);
+                if let LockSource::Hosted {
+                    name: hosted_name, ..
+                } = &source
+                    && !hosted_name.is_empty()
+                {
+                    validate_package_name(hosted_name)?;
+                }
                 lock.packages.insert(
                     name.to_string(),
                     LockedPackage {
@@ -183,32 +194,42 @@ impl Lockfile {
         } else {
             out.push_str("packages:\n");
             for package in self.packages.values() {
-                out.push_str(&format!("  {}:\n", plain_or_quoted(&package.name)));
+                out.push_str(&format!(
+                    "  {}:\n",
+                    render_yaml_plain_or_double_quoted(&package.name)
+                ));
                 if let Some(dependency) = &package.dependency {
                     out.push_str(&format!(
                         "    dependency: {}\n",
-                        plain_or_quoted(dependency)
+                        render_yaml_plain_or_double_quoted(dependency)
                     ));
                 }
                 render_description(&mut out, &package.source);
-                out.push_str(&format!("    source: {}\n", package.source.source_name()));
-                out.push_str(&format!("    version: \"{}\"\n", package.version));
+                out.push_str(&format!(
+                    "    source: {}\n",
+                    render_yaml_plain_or_double_quoted(package.source.source_name())
+                ));
+                out.push_str(&format!(
+                    "    version: {}\n",
+                    render_yaml_double_quoted(&package.version.to_string())
+                ));
             }
         }
         if !self.sdks.is_empty() {
             out.push_str("sdks:\n");
             for (key, value) in &self.sdks {
-                out.push_str(&format!("  {key}: \"{value}\"\n"));
+                out.push_str(&format!(
+                    "  {}: {}\n",
+                    render_yaml_plain_or_double_quoted(key),
+                    render_yaml_double_quoted(value)
+                ));
             }
         }
         out
     }
 
     pub fn write(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, self.render()).with_context(|| format!("writing {}", path.display()))
+        atomic_write(path, self.render())
     }
 }
 
@@ -216,14 +237,23 @@ fn render_description(out: &mut String, source: &LockSource) {
     match source {
         LockSource::Hosted { name, url, sha256 } => {
             out.push_str("    description:\n");
-            out.push_str(&format!("      name: {}\n", plain_or_quoted(name)));
+            out.push_str(&format!(
+                "      name: {}\n",
+                render_yaml_plain_or_double_quoted(name)
+            ));
             if let Some(sha) = sha256 {
-                out.push_str(&format!("      sha256: \"{sha}\"\n"));
+                out.push_str(&format!(
+                    "      sha256: {}\n",
+                    render_yaml_double_quoted(sha)
+                ));
             }
-            out.push_str(&format!("      url: \"{url}\"\n"));
+            out.push_str(&format!("      url: {}\n", render_yaml_double_quoted(url)));
         }
         LockSource::Sdk { name } => {
-            out.push_str(&format!("    description: {}\n", plain_or_quoted(name)));
+            out.push_str(&format!(
+                "    description: {}\n",
+                render_yaml_plain_or_double_quoted(name)
+            ));
         }
         LockSource::Git {
             url,
@@ -234,19 +264,28 @@ fn render_description(out: &mut String, source: &LockSource) {
             out.push_str("    description:\n");
             out.push_str(&format!(
                 "      path: {}\n",
-                plain_or_quoted(path.as_deref().unwrap_or("."))
+                render_yaml_plain_or_double_quoted(path.as_deref().unwrap_or("."))
             ));
             if let Some(reference) = reference {
-                out.push_str(&format!("      ref: {}\n", plain_or_quoted(reference)));
+                out.push_str(&format!(
+                    "      ref: {}\n",
+                    render_yaml_plain_or_double_quoted(reference)
+                ));
             }
             if let Some(resolved_ref) = resolved_ref {
-                out.push_str(&format!("      resolved-ref: {resolved_ref}\n"));
+                out.push_str(&format!(
+                    "      resolved-ref: {}\n",
+                    render_yaml_double_quoted(resolved_ref)
+                ));
             }
-            out.push_str(&format!("      url: \"{url}\"\n"));
+            out.push_str(&format!("      url: {}\n", render_yaml_double_quoted(url)));
         }
         LockSource::Path { path, relative } => {
             out.push_str("    description:\n");
-            out.push_str(&format!("      path: {}\n", plain_or_quoted(path)));
+            out.push_str(&format!(
+                "      path: {}\n",
+                render_yaml_plain_or_double_quoted(path)
+            ));
             out.push_str(&format!(
                 "      relative: {}\n",
                 if *relative { "true" } else { "false" }
@@ -256,7 +295,7 @@ fn render_description(out: &mut String, source: &LockSource) {
             out.push_str("    description:\n");
             match serde_norway::to_string(description) {
                 Ok(text) => {
-                    for line in text.lines() {
+                    for line in text.lines().filter(|l| *l != "---") {
                         out.push_str(&format!("      {line}\n"));
                     }
                 }
@@ -298,18 +337,11 @@ fn parse_source(source: &str, description: &Value) -> LockSource {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string(),
-                reference: map
-                    .and_then(|m| m.get("ref"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
+                reference: map.and_then(|m| m.get("ref")).and_then(value_as_string),
                 resolved_ref: map
                     .and_then(|m| m.get("resolved-ref"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                path: map
-                    .and_then(|m| m.get("path"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
+                    .and_then(value_as_string),
+                path: map.and_then(|m| m.get("path")).and_then(value_as_string),
             }
         }
         "path" => {
@@ -317,9 +349,8 @@ fn parse_source(source: &str, description: &Value) -> LockSource {
             LockSource::Path {
                 path: map
                     .and_then(|m| m.get("path"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(".")
-                    .to_string(),
+                    .and_then(value_as_string)
+                    .unwrap_or_else(|| ".".into()),
                 relative: map
                     .and_then(|m| m.get("relative"))
                     .and_then(Value::as_bool)
@@ -333,33 +364,12 @@ fn parse_source(source: &str, description: &Value) -> LockSource {
     }
 }
 
-fn plain_or_quoted(value: &str) -> String {
-    if is_plain_safe(value) {
-        value.to_string()
-    } else {
-        format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+fn value_as_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
     }
-}
-
-fn is_plain_safe(value: &str) -> bool {
-    if value.is_empty() {
-        return false;
-    }
-    let lower = value.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "true" | "false" | "null" | "~" | "yes" | "no" | "on" | "off"
-    ) {
-        return false;
-    }
-    let mut chars = value.chars();
-    let first = chars.next().unwrap();
-    if !(first.is_ascii_alphanumeric() || first == '_') {
-        return false;
-    }
-    value
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))
 }
 
 /// Render `target` relative to `base`, when they share a prefix.
@@ -483,8 +493,7 @@ sdks:
             },
         );
         let rendered = lock.render();
-        let reparsed =
-            Lockfile::from_value(&serde_norway::from_str(&rendered).unwrap()).unwrap();
+        let reparsed = Lockfile::from_value(&serde_norway::from_str(&rendered).unwrap()).unwrap();
         assert_eq!(lock, reparsed);
     }
 
@@ -513,5 +522,33 @@ sdks:
         lock.write(&path).unwrap();
         let loaded = Lockfile::load(&path).unwrap().unwrap();
         assert_eq!(loaded.packages.len(), 3);
+    }
+
+    #[test]
+    fn round_trips_numeric_git_refs_and_rejects_bad_names() {
+        let mut lock = Lockfile::default();
+        lock.packages.insert(
+            "demo".into(),
+            LockedPackage {
+                name: "demo".into(),
+                version: Version::new(1, 0, 0),
+                dependency: Some("direct main".into()),
+                source: LockSource::Git {
+                    url: "https://example.com/demo.git".into(),
+                    reference: Some("1234".into()),
+                    resolved_ref: Some("1234567890123456789012345678901234567890".into()),
+                    path: Some("123".into()),
+                },
+            },
+        );
+        let rendered = lock.render();
+        let reparsed = Lockfile::from_value(&serde_norway::from_str(&rendered).unwrap()).unwrap();
+        assert_eq!(lock, reparsed);
+
+        let bad: Value = serde_norway::from_str(
+            "packages:\n  ../evil:\n    source: hosted\n    version: \"1.0.0\"\n",
+        )
+        .unwrap();
+        assert!(Lockfile::from_value(&bad).is_err());
     }
 }

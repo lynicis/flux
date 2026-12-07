@@ -132,7 +132,8 @@ fn apply(
     materialize(&project.cache, &plan.resolution)?;
 
     if let Some(text) = new_text {
-        std::fs::write(project.dir.join("pubspec.yaml"), text).context("writing pubspec.yaml")?;
+        crate::cache::atomic_write(&project.dir.join("pubspec.yaml"), text)
+            .context("writing pubspec.yaml")?;
     }
     plan.lock.write(&project.dir.join("pubspec.lock"))?;
     package_config::write(&project.dir, root_pubspec, &plan.resolution, &project.cache)?;
@@ -295,15 +296,15 @@ fn resolution_from_lock(project: &Project, lock: &Lockfile) -> Result<Resolution
                 let resolved = resolved_ref
                     .as_deref()
                     .context("git lock entry has no resolved-ref")?;
+                if !crate::cache::is_commit_hash(resolved) {
+                    bail!("invalid git resolved-ref `{resolved}` for `{name}`");
+                }
                 let root = project
                     .cache
                     .root()
                     .join("git")
                     .join(format!("{name}-{resolved}"));
-                let dir = match path.as_deref() {
-                    Some(sub) if sub != "." => root.join(sub),
-                    _ => root,
-                };
+                let dir = crate::cache::resolve_git_subdir(&root, path.as_deref(), name)?;
                 let (pubspec, _) = Pubspec::load(&dir.join("pubspec.yaml"))?;
                 (
                     Source::Git {
@@ -472,13 +473,7 @@ fn parse_package_spec(spec: &str) -> Result<(String, Option<String>)> {
         Some(index) => (&spec[..index], Some(spec[index + 1..].to_string())),
         None => (spec, None),
     };
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-    {
-        bail!("invalid package name `{name}`");
-    }
+    pubspec::validate_package_name(name)?;
     if let Some(constraint) = &constraint
         && constraint.trim().is_empty()
     {
@@ -641,17 +636,17 @@ fn lock_children(project: &Project, lock: &Lockfile) -> BTreeMap<String, Vec<Str
             }
             LockSource::Git {
                 resolved_ref, path, ..
-            } => resolved_ref.as_ref().map(|sha| {
-                let root = project
-                    .cache
-                    .root()
-                    .join("git")
-                    .join(format!("{name}-{sha}"));
-                match path.as_deref() {
-                    Some(sub) if sub != "." => root.join(sub),
-                    _ => root,
-                }
-            }),
+            } => resolved_ref
+                .as_deref()
+                .filter(|sha| crate::cache::is_commit_hash(sha))
+                .and_then(|sha| {
+                    let root = project
+                        .cache
+                        .root()
+                        .join("git")
+                        .join(format!("{name}-{sha}"));
+                    crate::cache::resolve_git_subdir(&root, path.as_deref(), name).ok()
+                }),
             LockSource::Other { .. } => None,
         };
         let deps = dir
@@ -1071,5 +1066,44 @@ mod tests {
         assert_eq!(children["http"], vec!["meta".to_string()]);
         let json = tree_json(&["http".into()], &lock, &children);
         assert_eq!(json["http"]["version"], "1.2.0");
+    }
+
+    #[test]
+    fn offline_lock_rejects_git_path_escape_and_bad_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = fake_project(dir.path(), "name: app\n", None);
+        let mut lock = Lockfile::default();
+        lock.packages.insert(
+            "evil".into(),
+            LockedPackage {
+                name: "evil".into(),
+                version: Version::new(1, 0, 0),
+                dependency: Some("direct main".into()),
+                source: LockSource::Git {
+                    url: "https://example.com/evil.git".into(),
+                    reference: Some("main".into()),
+                    resolved_ref: Some("../../escape".into()),
+                    path: Some(".".into()),
+                },
+            },
+        );
+        assert!(resolution_from_lock(&project, &lock).is_err());
+
+        let sha = "a".repeat(40);
+        let checkout = dir.path().join(format!(".pub_cache/git/evil-{sha}"));
+        std::fs::create_dir_all(&checkout).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("pubspec.yaml"), "name: evil\n").unwrap();
+        lock.packages.get_mut("evil").unwrap().source = LockSource::Git {
+            url: "https://example.com/evil.git".into(),
+            reference: Some("main".into()),
+            resolved_ref: Some(sha),
+            path: Some("../../../outside".into()),
+        };
+        let err = resolution_from_lock(&project, &lock)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("escapes its checkout"), "{err}");
     }
 }
