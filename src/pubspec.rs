@@ -6,7 +6,7 @@ use serde_norway::{Mapping, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Source {
     /// Hosted on pub.dev (or a custom hosted URL).
     Hosted {

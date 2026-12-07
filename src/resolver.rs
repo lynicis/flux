@@ -54,6 +54,20 @@ pub struct ResolvedPackage {
     pub resolved_ref: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LockedGit {
+    pub url: String,
+    pub reference: Option<String>,
+    pub path: Option<String>,
+    pub resolved_ref: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LockedPackages {
+    pub versions: BTreeMap<String, Version>,
+    pub git: BTreeMap<String, LockedGit>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Resolution {
     pub packages: BTreeMap<String, ResolvedPackage>,
@@ -91,19 +105,23 @@ struct PubGrubProvider<'a, P: Provider> {
     overrides: BTreeMap<String, Dependency>,
     sources: RefCell<BTreeMap<String, Source>>,
     root_sources: RefCell<BTreeMap<String, Source>>,
-    candidates: RefCell<BTreeMap<String, Vec<Candidate>>>,
+    candidates: RefCell<BTreeMap<(String, Source), Vec<Candidate>>>,
     chosen: RefCell<BTreeMap<(String, Version), Candidate>>,
     root_deps: RefCell<DependencyConstraints<String, Ranges<Version>>>,
-    locked: BTreeMap<String, Version>,
+    locked: LockedPackages,
 }
 
 impl<'a, P: Provider> PubGrubProvider<'a, P> {
     fn prepare_root(&self) -> Result<()> {
         let mut deps = Vec::new();
-        for map in [&self.root.dependencies, &self.root.dev_dependencies] {
-            for (name, dep) in map {
-                deps.push(self.register(name, dep, Some(&self.root_dir), true)?);
+        for (name, dep) in &self.root.dependencies {
+            deps.push(self.register(name, dep, Some(&self.root_dir), true)?);
+        }
+        for (name, dep) in &self.root.dev_dependencies {
+            if self.root.dependencies.contains_key(name) {
+                bail!("`{name}` cannot appear in both `dependencies` and `dev_dependencies`");
             }
+            deps.push(self.register(name, dep, Some(&self.root_dir), true)?);
         }
         *self.root_deps.borrow_mut() = DependencyConstraints::from_iter(deps);
         Ok(())
@@ -150,17 +168,18 @@ impl<'a, P: Provider> PubGrubProvider<'a, P> {
         Ok((name.to_string(), constraint_range(&dep.constraint)))
     }
 
-    fn candidates_for(&self, name: &str) -> Result<Vec<Candidate>> {
-        if let Some(cached) = self.candidates.borrow().get(name) {
-            return Ok(cached.clone());
-        }
+    fn ensure_candidates(&self, name: &str) -> Result<(String, Source)> {
         let source = self
             .sources
             .borrow()
             .get(name)
             .cloned()
             .with_context(|| format!("internal error: no source registered for `{name}`"))?;
-        let candidates = match &source {
+        let key = (name.to_string(), source.clone());
+        if self.candidates.borrow().contains_key(&key) {
+            return Ok(key);
+        }
+        let mut candidates = match &source {
             Source::Hosted { url } => self.provider.borrow_mut().hosted(name, url.as_deref())?,
             Source::Path { path } => {
                 vec![self.provider.borrow_mut().path(name, Path::new(path))?]
@@ -170,12 +189,25 @@ impl<'a, P: Provider> PubGrubProvider<'a, P> {
                 reference,
                 path,
             } => {
-                vec![self.provider.borrow_mut().git(
-                    name,
-                    url,
-                    reference.as_deref(),
-                    path.as_deref(),
-                )?]
+                let effective_ref = self
+                    .locked
+                    .git
+                    .get(name)
+                    .filter(|locked| {
+                        locked.url == *url
+                            && locked.reference == *reference
+                            && normalized_git_path(locked.path.as_deref())
+                                == normalized_git_path(path.as_deref())
+                    })
+                    .map(|locked| locked.resolved_ref.as_str())
+                    .or(reference.as_deref());
+                let mut candidate =
+                    self.provider
+                        .borrow_mut()
+                        .git(name, url, effective_ref, path.as_deref())?;
+                // Preserve the declared ref/path so lockfile and source checks see the manifest's source.
+                candidate.source = source.clone();
+                vec![candidate]
             }
             Source::Sdk { .. } => {
                 let package = self
@@ -198,10 +230,15 @@ impl<'a, P: Provider> PubGrubProvider<'a, P> {
                 }]
             }
         };
-        self.candidates
-            .borrow_mut()
-            .insert(name.to_string(), candidates.clone());
-        Ok(candidates)
+        // Stable versions first (highest to lowest), then pre-releases (highest to lowest).
+        candidates.sort_by(|a, b| {
+            a.version
+                .is_prerelease()
+                .cmp(&b.version.is_prerelease())
+                .then_with(|| b.version.cmp(&a.version))
+        });
+        self.candidates.borrow_mut().insert(key.clone(), candidates);
+        Ok(key)
     }
 
     fn candidate_for(&self, name: &str, version: &Version) -> Result<Candidate> {
@@ -213,9 +250,11 @@ impl<'a, P: Provider> PubGrubProvider<'a, P> {
         {
             return Ok(candidate);
         }
-        self.candidates_for(name)?
-            .into_iter()
-            .find(|candidate| &candidate.version == version)
+        let key = self.ensure_candidates(name)?;
+        self.candidates
+            .borrow()
+            .get(&key)
+            .and_then(|list| list.iter().find(|c| &c.version == version).cloned())
             .with_context(|| format!("no metadata for `{name} {version}`"))
     }
 
@@ -223,50 +262,40 @@ impl<'a, P: Provider> PubGrubProvider<'a, P> {
         if name == ROOT {
             return Ok(Some(Version::new(0, 0, 0)));
         }
-        let mut candidates = self.candidates_for(name)?;
-        candidates.sort_by(|a, b| b.version.cmp(&a.version));
-        let mut ordered: Vec<Candidate> = candidates
-            .iter()
-            .filter(|candidate| !candidate.version.is_prerelease())
-            .cloned()
-            .collect();
-        ordered.extend(
-            candidates
-                .iter()
-                .filter(|candidate| candidate.version.is_prerelease())
-                .cloned(),
-        );
-
-        let compatible = |candidate: &Candidate| {
-            if !range.contains(&candidate.version) || !self.sdk.supports(&candidate.pubspec) {
-                return false;
-            }
-            // Retracted releases only stay selectable when locked or pinned.
-            !candidate.retracted || range == &Ranges::singleton(candidate.version.clone())
+        let key = self.ensure_candidates(name)?;
+        let candidates_map = self.candidates.borrow();
+        let Some(ordered) = candidates_map.get(&key) else {
+            return Ok(None);
         };
 
         let locked_compatible = |candidate: &Candidate| {
             range.contains(&candidate.version) && self.sdk.supports(&candidate.pubspec)
         };
 
-        if let Some(locked) = self.locked.get(name)
+        if let Some(locked) = self.locked.versions.get(name)
             && let Some(candidate) = ordered
                 .iter()
                 .find(|candidate| &candidate.version == locked && locked_compatible(candidate))
         {
-            self.chosen.borrow_mut().insert(
-                (name.to_string(), candidate.version.clone()),
-                candidate.clone(),
-            );
-            return Ok(Some(candidate.version.clone()));
+            let version = candidate.version.clone();
+            let chosen = candidate.clone();
+            drop(candidates_map);
+            self.chosen
+                .borrow_mut()
+                .insert((name.to_string(), version.clone()), chosen);
+            return Ok(Some(version));
         }
 
-        if let Some(candidate) = ordered.iter().find(|candidate| compatible(candidate)) {
-            self.chosen.borrow_mut().insert(
-                (name.to_string(), candidate.version.clone()),
-                candidate.clone(),
-            );
+        if let Some(candidate) = ordered.iter().find(|candidate| {
+            locked_compatible(candidate)
+                && (!candidate.retracted || range == &Ranges::singleton(candidate.version.clone()))
+        }) {
             let version = candidate.version.clone();
+            let chosen = candidate.clone();
+            drop(candidates_map);
+            self.chosen
+                .borrow_mut()
+                .insert((name.to_string(), version.clone()), chosen);
             return Ok(Some(version));
         }
         Ok(None)
@@ -299,13 +328,25 @@ impl<'a, P: Provider> PubGrubProvider<'a, P> {
         if name == ROOT {
             return (0, Reverse(0));
         }
-        let count = match self.candidates_for(name) {
-            Ok(candidates) => candidates
-                .iter()
-                .filter(|candidate| {
-                    range.contains(&candidate.version) && self.sdk.supports(&candidate.pubspec)
+        let count = match self.ensure_candidates(name) {
+            Ok(key) => self
+                .candidates
+                .borrow()
+                .get(&key)
+                .map(|candidates| {
+                    let locked = self.locked.versions.get(name);
+                    candidates
+                        .iter()
+                        .filter(|candidate| {
+                            range.contains(&candidate.version)
+                                && self.sdk.supports(&candidate.pubspec)
+                                && (!candidate.retracted
+                                    || locked == Some(&candidate.version)
+                                    || range == &Ranges::singleton(candidate.version.clone()))
+                        })
+                        .count()
                 })
-                .count(),
+                .unwrap_or(0),
             Err(_) => 0,
         };
         if count == 0 {
@@ -354,7 +395,7 @@ pub struct Resolver<'a, P: Provider> {
     sdk: &'a Sdk,
     root_dir: PathBuf,
     overrides: BTreeMap<String, Dependency>,
-    locked: BTreeMap<String, Version>,
+    locked: LockedPackages,
 }
 
 impl<'a, P: Provider> Resolver<'a, P> {
@@ -363,7 +404,7 @@ impl<'a, P: Provider> Resolver<'a, P> {
         sdk: &'a Sdk,
         root_dir: PathBuf,
         root: &Pubspec,
-        locked: BTreeMap<String, Version>,
+        locked: LockedPackages,
     ) -> Self {
         Self {
             provider,
@@ -503,6 +544,9 @@ impl<'a, P: Provider> Resolver<'a, P> {
 
 fn normalize_source(source: &Source, parent_dir: Option<&Path>) -> Result<Source> {
     match source {
+        Source::Hosted { url } => Ok(Source::Hosted {
+            url: normalize_host(url),
+        }),
         Source::Path { path } => {
             let path = Path::new(path);
             let joined = if path.is_relative() {
@@ -526,6 +570,13 @@ fn normalize_source(source: &Source, parent_dir: Option<&Path>) -> Result<Source
     }
 }
 
+fn normalized_git_path(path: Option<&str>) -> &str {
+    match path {
+        None | Some("") | Some(".") => ".",
+        Some(other) => other,
+    }
+}
+
 fn constraint_range(constraint: &VersionConstraint) -> Ranges<Version> {
     if constraint.is_any() {
         return Ranges::full();
@@ -546,7 +597,14 @@ fn comparator_range(comparator: &Comparator) -> Ranges<Version> {
         Comparator::Eq(version) => Ranges::singleton(version.clone()),
         Comparator::Gt(version) => Ranges::strictly_higher_than(version.clone()),
         Comparator::Gte(version) => Ranges::higher_than(version.clone()),
-        Comparator::Lt(version) => Ranges::strictly_lower_than(version.clone()),
+        Comparator::Lt(version) => {
+            let bound = if version.is_prerelease() {
+                version.clone()
+            } else {
+                version.zero_pre()
+            };
+            Ranges::strictly_lower_than(bound)
+        }
         Comparator::Lte(version) => Ranges::lower_than(version.clone()),
     }
 }
@@ -701,10 +759,14 @@ mod tests {
             format!("environment:\n  sdk: ^3.0.0\n{root_text}")
         };
         let root = Pubspec::parse(&root_text).unwrap();
-        let locked: BTreeMap<String, Version> = locked
+        let versions: BTreeMap<String, Version> = locked
             .iter()
             .map(|(n, v)| (n.to_string(), Version::parse(v).unwrap()))
             .collect();
+        let locked = LockedPackages {
+            versions,
+            git: BTreeMap::new(),
+        };
         let mut resolver = Resolver::new(provider, sdk, PathBuf::from("."), &root, locked);
         resolver.resolve(&root)
     }
@@ -896,11 +958,7 @@ mod tests {
         .unwrap();
         let absolute = normalize_source(
             &Source::Path {
-                path: dir
-                    .path()
-                    .join("shared")
-                    .to_string_lossy()
-                    .into_owned(),
+                path: dir.path().join("shared").to_string_lossy().into_owned(),
             },
             None,
         )
@@ -943,5 +1001,171 @@ mod tests {
         .unwrap();
         assert_eq!(res.sdks.dart.as_deref(), Some(">=3.14.2 <4.0.0"));
         assert_eq!(res.sdks.flutter.as_deref(), Some(">=3.47.0"));
+    }
+
+    #[test]
+    fn backtracks_cleanly_across_transitive_hosted_sources() {
+        struct MultiHostProvider;
+        impl Provider for MultiHostProvider {
+            fn hosted(&mut self, name: &str, host: Option<&str>) -> Result<Vec<Candidate>> {
+                let make = |version: &str, yaml: &str, host: Option<&str>| Candidate {
+                    version: Version::parse(version).unwrap(),
+                    pubspec: Pubspec::parse(&format!(
+                        "name: {name}\nversion: {version}\nenvironment:\n  sdk: ^3.0.0\n{yaml}"
+                    ))
+                    .unwrap(),
+                    source: Source::Hosted {
+                        url: host.map(str::to_string),
+                    },
+                    dir: None,
+                    archive_url: None,
+                    archive_sha256: None,
+                    retracted: false,
+                    resolved_ref: None,
+                };
+                Ok(match (name, host) {
+                    ("a", None) => vec![
+                        make("1.0.0", "dependencies:\n  x: ^1.0.0\n", None),
+                        make(
+                            "2.0.0",
+                            "dependencies:\n  x: {hosted: https://custom.pub, version: ^2.0.0}\n",
+                            None,
+                        ),
+                    ],
+                    ("x", Some("https://custom.pub")) => {
+                        vec![make("1.0.0", "", Some("https://custom.pub"))]
+                    }
+                    ("x", None) => vec![make("1.0.0", "", None)],
+                    _ => vec![],
+                })
+            }
+            fn path(&mut self, _name: &str, _path: &Path) -> Result<Candidate> {
+                bail!("unexpected path")
+            }
+            fn git(
+                &mut self,
+                _name: &str,
+                _url: &str,
+                _ref: Option<&str>,
+                _path: Option<&str>,
+            ) -> Result<Candidate> {
+                bail!("unexpected git")
+            }
+        }
+
+        let (_guard, sdk) = fake_sdk();
+        let root =
+            Pubspec::parse("name: root\nenvironment:\n  sdk: ^3.0.0\ndependencies:\n  a: any\n")
+                .unwrap();
+        let mut provider = MultiHostProvider;
+        let mut resolver = Resolver::new(
+            &mut provider,
+            &sdk,
+            PathBuf::from("."),
+            &root,
+            LockedPackages::default(),
+        );
+        let res = resolver.resolve(&root).unwrap();
+        assert_eq!(res.packages["a"].version, Version::new(1, 0, 0));
+        assert_eq!(res.packages["x"].source, Source::Hosted { url: None });
+    }
+
+    #[test]
+    fn reuses_locked_git_resolved_ref() {
+        struct RecordingGitProvider {
+            seen_refs: Vec<Option<String>>,
+        }
+        impl Provider for RecordingGitProvider {
+            fn hosted(&mut self, _name: &str, _host: Option<&str>) -> Result<Vec<Candidate>> {
+                Ok(vec![])
+            }
+            fn path(&mut self, _name: &str, _path: &Path) -> Result<Candidate> {
+                bail!("unexpected path")
+            }
+            fn git(
+                &mut self,
+                name: &str,
+                url: &str,
+                reference: Option<&str>,
+                path: Option<&str>,
+            ) -> Result<Candidate> {
+                self.seen_refs.push(reference.map(str::to_string));
+                Ok(Candidate {
+                    version: Version::new(1, 0, 0),
+                    pubspec: Pubspec::parse(&format!(
+                        "name: {name}\nversion: 1.0.0\nenvironment:\n  sdk: ^3.0.0\n"
+                    ))
+                    .unwrap(),
+                    source: Source::Git {
+                        url: url.into(),
+                        reference: reference.map(str::to_string),
+                        path: path.map(str::to_string),
+                    },
+                    dir: None,
+                    archive_url: None,
+                    archive_sha256: None,
+                    retracted: false,
+                    resolved_ref: reference.map(str::to_string),
+                })
+            }
+        }
+
+        let (_guard, sdk) = fake_sdk();
+        let root = Pubspec::parse(
+            "name: root\nenvironment:\n  sdk: ^3.0.0\ndependencies:\n  g:\n    git:\n      url: https://example.com/g.git\n      ref: main\n",
+        )
+        .unwrap();
+        let locked_sha = "1".repeat(40);
+        let mut locked = LockedPackages::default();
+        locked.git.insert(
+            "g".into(),
+            LockedGit {
+                url: "https://example.com/g.git".into(),
+                reference: Some("main".into()),
+                path: Some(".".into()),
+                resolved_ref: locked_sha.clone(),
+            },
+        );
+        let mut provider = RecordingGitProvider { seen_refs: vec![] };
+        let mut resolver = Resolver::new(&mut provider, &sdk, PathBuf::from("."), &root, locked);
+        let res = resolver.resolve(&root).unwrap();
+        assert_eq!(provider.seen_refs, vec![Some(locked_sha.clone())]);
+        assert_eq!(
+            res.packages["g"].resolved_ref.as_deref(),
+            Some(locked_sha.as_str())
+        );
+        assert_eq!(
+            res.packages["g"].source,
+            Source::Git {
+                url: "https://example.com/g.git".into(),
+                reference: Some("main".into()),
+                path: None,
+            }
+        );
+    }
+
+    #[test]
+    fn caret_does_not_resolve_breaking_major_prerelease() {
+        let (_guard, sdk) = fake_sdk();
+        let mut provider = FakeProvider::new(&[("a", &[("1.0.0", ""), ("2.0.0-alpha.1", "")])]);
+        let res = resolve(
+            &mut provider,
+            &sdk,
+            "name: root\ndependencies:\n  a: ^1.0.0\n",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(res.packages["a"].version, Version::new(1, 0, 0));
+
+        let mut only_breaking_pre = FakeProvider::new(&[("a", &[("2.0.0-alpha.1", "")])]);
+        assert!(
+            resolve(
+                &mut only_breaking_pre,
+                &sdk,
+                "name: root\ndependencies:\n  a: ^1.0.0\n",
+                &[],
+            )
+            .is_err()
+        );
     }
 }

@@ -244,7 +244,13 @@ impl Comparator {
             Comparator::Eq(b) => v == b,
             Comparator::Gt(b) => v > b,
             Comparator::Gte(b) => v >= b,
-            Comparator::Lt(b) => v < b,
+            Comparator::Lt(b) => {
+                if b.is_prerelease() {
+                    v < b
+                } else {
+                    v < &b.zero_pre()
+                }
+            }
             Comparator::Lte(b) => v <= b,
         }
     }
@@ -470,32 +476,27 @@ impl Bounds {
     }
 
     fn union(&self, other: &Bounds) -> Bounds {
-        let mut out = self.clone();
-        if let Some((v, inc)) = &other.lower {
-            match &out.lower {
-                None => out.lower = Some((v.clone(), *inc)),
-                Some((cur, cur_inc)) => {
-                    if *v < *cur {
-                        out.lower = Some((v.clone(), *inc));
-                    } else if *v == *cur {
-                        out.lower = Some((v.clone(), *cur_inc || *inc));
-                    }
-                }
-            }
-        }
-        if let Some((v, inc)) = &other.upper {
-            match &out.upper {
-                None => out.upper = Some((v.clone(), *inc)),
-                Some((cur, cur_inc)) => {
-                    if *v > *cur {
-                        out.upper = Some((v.clone(), *inc));
-                    } else if *v == *cur {
-                        out.upper = Some((v.clone(), *cur_inc || *inc));
-                    }
-                }
-            }
-        }
-        out
+        let lower = match (&self.lower, &other.lower) {
+            (Some((a, a_inc)), Some((b, b_inc))) => Some(if a < b {
+                (a.clone(), *a_inc)
+            } else if b < a {
+                (b.clone(), *b_inc)
+            } else {
+                (a.clone(), *a_inc || *b_inc)
+            }),
+            _ => None,
+        };
+        let upper = match (&self.upper, &other.upper) {
+            (Some((a, a_inc)), Some((b, b_inc))) => Some(if a > b {
+                (a.clone(), *a_inc)
+            } else if b > a {
+                (b.clone(), *b_inc)
+            } else {
+                (a.clone(), *a_inc || *b_inc)
+            }),
+            _ => None,
+        };
+        Bounds { lower, upper }
     }
 }
 
@@ -632,11 +633,21 @@ mod tests {
     fn prereleases_are_in_range() {
         let c = VersionConstraint::parse("^1.2.3").unwrap();
         assert!(c.allows(&v("1.3.0-beta")));
+        assert!(!c.allows(&v("2.0.0-alpha.1")));
+        assert!(!c.allows(&v("2.0.0-0")));
         assert!(!c.mentions_prerelease());
+
+        let zero_major = VersionConstraint::parse("^0.2.3").unwrap();
+        assert!(!zero_major.allows(&v("0.3.0-alpha.1")));
+
+        let explicit = VersionConstraint::parse("<2.0.0-beta.2").unwrap();
+        assert!(explicit.allows(&v("2.0.0-alpha.1")));
+        assert!(!explicit.allows(&v("2.0.0-beta.2")));
 
         let c = VersionConstraint::parse(">=1.0.0-0 <2.0.0").unwrap();
         assert!(c.allows(&v("1.0.0-beta")));
         assert!(c.allows(&v("1.5.0-beta")));
+        assert!(!c.allows(&v("2.0.0-alpha.1")));
         assert!(c.mentions_prerelease());
 
         let c = VersionConstraint::parse("^1.2.3-beta.1").unwrap();
@@ -655,5 +666,11 @@ mod tests {
         let b = c.bounds();
         assert_eq!(b.lower.unwrap(), (v("3.47.0"), true));
         assert!(b.upper.is_none());
+
+        let open_union = VersionConstraint::parse("<2.0.0 || >=3.0.0")
+            .unwrap()
+            .bounds();
+        assert!(open_union.lower.is_none());
+        assert!(open_union.upper.is_none());
     }
 }

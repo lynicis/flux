@@ -145,6 +145,7 @@ impl Cache {
         name: &str,
         url: &str,
         reference: Option<&str>,
+        subpath: Option<&str>,
     ) -> Result<(PathBuf, String)> {
         let git_root = self.root.join("git");
         fs::create_dir_all(&git_root)?;
@@ -153,7 +154,10 @@ impl Cache {
             && is_commit_hash(reference)
         {
             let dir = git_root.join(format!("{name}-{reference}"));
-            if dir.join("pubspec.yaml").is_file() {
+            if dir.is_dir()
+                && let Ok(pkg_dir) = resolve_git_subdir(&dir, subpath, name)
+                && pkg_dir.join("pubspec.yaml").is_file()
+            {
                 return Ok((dir, reference.to_string()));
             }
         }
@@ -432,5 +436,29 @@ mod tests {
             .flatten()
             .collect();
         assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn offline_git_hits_cache_for_subdir_monorepo() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = "a".repeat(40);
+        let checkout = dir.path().join(format!("git/sub_pkg-{sha}"));
+        fs::create_dir_all(checkout.join("packages/sub")).unwrap();
+        fs::write(
+            checkout.join("packages/sub/pubspec.yaml"),
+            "name: sub_pkg\nversion: 1.0.0\n",
+        )
+        .unwrap();
+        let cache = Cache::with_root(dir.path().to_path_buf(), true).unwrap();
+        let (found, got_sha) = cache
+            .ensure_git(
+                "sub_pkg",
+                "https://example.com/repo.git",
+                Some(&sha),
+                Some("packages/sub"),
+            )
+            .unwrap();
+        assert_eq!(found, checkout);
+        assert_eq!(got_sha, sha);
     }
 }

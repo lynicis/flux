@@ -79,7 +79,7 @@ impl Provider for NetworkProvider<'_> {
         reference: Option<&str>,
         path: Option<&str>,
     ) -> Result<Candidate> {
-        let (checkout, resolved_ref) = self.cache.ensure_git(name, url, reference)?;
+        let (checkout, resolved_ref) = self.cache.ensure_git(name, url, reference, path)?;
         let dir = crate::cache::resolve_git_subdir(&checkout, path, name)?;
         let pubspec = read_pubspec(name, &dir)?;
         Ok(Candidate {

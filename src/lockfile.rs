@@ -4,7 +4,7 @@ use crate::cache::atomic_write;
 use crate::pubspec::{
     Source, render_yaml_double_quoted, render_yaml_plain_or_double_quoted, validate_package_name,
 };
-use crate::resolver::Resolution;
+use crate::resolver::{LockedGit, LockedPackages, Resolution};
 use crate::version::Version;
 use anyhow::{Context, Result, bail};
 use serde_norway::Value;
@@ -132,6 +132,33 @@ impl Lockfile {
             .iter()
             .map(|(name, package)| (name.clone(), package.version.clone()))
             .collect()
+    }
+
+    pub fn locked(&self) -> LockedPackages {
+        let mut git = BTreeMap::new();
+        for (name, package) in &self.packages {
+            if let LockSource::Git {
+                url,
+                reference,
+                resolved_ref: Some(resolved_ref),
+                path,
+            } = &package.source
+            {
+                git.insert(
+                    name.clone(),
+                    LockedGit {
+                        url: url.clone(),
+                        reference: reference.clone(),
+                        path: path.clone(),
+                        resolved_ref: resolved_ref.clone(),
+                    },
+                );
+            }
+        }
+        LockedPackages {
+            versions: self.versions(),
+            git,
+        }
     }
 
     pub fn from_resolution(project_root: &Path, resolution: &Resolution) -> Self {

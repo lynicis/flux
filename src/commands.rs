@@ -6,7 +6,7 @@ use crate::package_config;
 use crate::provider::NetworkProvider;
 use crate::pubdev::{Client, PackageInfo};
 use crate::pubspec::{self, Pubspec, Source};
-use crate::resolver::{Resolution, ResolvedPackage, ResolvedSdks, Resolver};
+use crate::resolver::{LockedPackages, Resolution, ResolvedPackage, ResolvedSdks, Resolver};
 use crate::scripts;
 use crate::sdk::Sdk;
 use crate::version::{Version, VersionConstraint};
@@ -65,18 +65,15 @@ impl Project {
         })
     }
 
-    fn resolve(&self, pubspec: &Pubspec, locked: BTreeMap<String, Version>) -> Result<Resolution> {
+    fn resolve(&self, pubspec: &Pubspec, locked: LockedPackages) -> Result<Resolution> {
         let mut provider = NetworkProvider::new(&self.client, &self.sdk, &self.cache);
         let mut resolver =
             Resolver::new(&mut provider, &self.sdk, self.dir.clone(), pubspec, locked);
         resolver.resolve(pubspec)
     }
 
-    fn locked_versions(&self) -> BTreeMap<String, Version> {
-        self.lock
-            .as_ref()
-            .map(Lockfile::versions)
-            .unwrap_or_default()
+    fn locked_packages(&self) -> LockedPackages {
+        self.lock.as_ref().map(Lockfile::locked).unwrap_or_default()
     }
 }
 
@@ -105,7 +102,7 @@ struct Plan {
     lock: Lockfile,
 }
 
-fn plan(project: &Project, pubspec: &Pubspec, locked: BTreeMap<String, Version>) -> Result<Plan> {
+fn plan(project: &Project, pubspec: &Pubspec, locked: LockedPackages) -> Result<Plan> {
     let resolution = project.resolve(pubspec, locked)?;
     let lock = Lockfile::from_resolution(&project.dir, &resolution);
     Ok(Plan { resolution, lock })
@@ -220,7 +217,7 @@ pub fn get(dir: Option<&Path>, offline: bool, dry_run: bool, verbose: bool) -> R
         return Ok(());
     }
     println!("Resolving dependencies...");
-    let locked = project.locked_versions();
+    let locked = project.locked_packages();
     let plan = plan(&project, &project.pubspec, locked)?;
     apply(&project, &plan, None, &project.pubspec, dry_run)
 }
@@ -424,7 +421,7 @@ pub fn add(
 
     let new_pubspec = Pubspec::parse(&text).context("editing pubspec.yaml")?;
     println!("Resolving dependencies...");
-    let plan = plan(&project, &new_pubspec, project.locked_versions())?;
+    let plan = plan(&project, &new_pubspec, project.locked_packages())?;
     apply(&project, &plan, Some(&text), &new_pubspec, dry_run)
 }
 
@@ -445,21 +442,23 @@ pub fn remove(dir: Option<&Path>, names: &[String], dry_run: bool, verbose: bool
     }
     let new_pubspec = Pubspec::parse(&text).context("editing pubspec.yaml")?;
     println!("Resolving dependencies...");
-    let plan = plan(&project, &new_pubspec, project.locked_versions())?;
+    let plan = plan(&project, &new_pubspec, project.locked_packages())?;
     apply(&project, &plan, Some(&text), &new_pubspec, dry_run)
 }
 
 pub fn upgrade(dir: Option<&Path>, names: &[String], dry_run: bool, verbose: bool) -> Result<()> {
     let project = Project::load(dir, false, verbose)?;
-    let mut locked = project.locked_versions();
+    let mut locked = project.locked_packages();
     if names.is_empty() {
-        locked.clear();
+        locked.versions.clear();
+        locked.git.clear();
     } else {
         for name in names {
-            if !locked.contains_key(name) {
+            if !locked.versions.contains_key(name) {
                 bail!("`{name}` is not in pubspec.lock");
             }
-            locked.remove(name);
+            locked.versions.remove(name);
+            locked.git.remove(name);
         }
     }
     println!("Resolving dependencies...");
