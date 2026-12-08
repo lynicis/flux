@@ -2,7 +2,7 @@
 
 use super::{Project, lock_entry_dir, parallel_map};
 use crate::lockfile::Lockfile;
-use crate::pubdev::{Client, PackageInfo};
+use crate::pubdev::{Client, PackageInfo, SharedHttp, default_metadata_cache};
 use crate::pubspec::{Dependency, Pubspec, Source};
 use crate::sdk::Sdk;
 use crate::version::{Version, VersionConstraint};
@@ -10,7 +10,10 @@ use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-// --- outdated / deps --------------------------------------------------------
+/// A client that reuses flux's on-disk metadata cache.
+fn cached_client() -> Client {
+    Client::with_http_and_root(false, SharedHttp::default(), default_metadata_cache())
+}
 
 struct OutdatedRow {
     name: String,
@@ -232,13 +235,11 @@ fn tree_json(
     serde_json::Value::Object(map)
 }
 
-// --- search / info ----------------------------------------------------------
-
 pub fn search(query: &str, limit: usize, json: bool) -> Result<()> {
     if query.trim().is_empty() {
         bail!("provide a search query");
     }
-    let client = Client::new(false)?;
+    let client = cached_client();
     let names: Vec<String> = client.search(query)?.into_iter().take(limit).collect();
     let results = parallel_map(&names, |name| {
         Ok(match client.package_info(name, None) {
@@ -278,7 +279,7 @@ pub fn search(query: &str, limit: usize, json: bool) -> Result<()> {
 }
 
 pub fn info(package: &str, json: bool) -> Result<()> {
-    let client = Client::new(false)?;
+    let client = cached_client();
     let info = client.package_info(package, None)?;
     let latest = info
         .latest()

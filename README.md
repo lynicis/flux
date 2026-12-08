@@ -8,12 +8,49 @@ flux talks to pub.dev directly (no `flutter pub` subprocess), writes a
 pub-compatible `pubspec.lock` and `.dart_tool/package_config.json`, and runs
 named scripts from `flux.yaml`.
 
-> **Status: early.** Version 0.1.2, pre-1.0, expect breaking changes between
+> **Status: early.** Version 0.1.3, pre-1.0, expect breaking changes between
 > releases. The dependency path is exercised against real Flutter apps; the
 > corners listed under [Limitations](#limitations) are not implemented yet.
 
 **Use `flutter pub` instead if** you need workspaces (`workspace:` pubspecs) or
 `publish`. flux supports neither yet.
+
+## Benchmark
+
+`flutter pub get` vs `flux get` on the same app: 77 dependencies, Flutter
+3.50.2 / Dart 3.14.2 on Apple Silicon, warm pub cache, median of 5 runs.
+
+| Command | Median | vs `flutter pub get` |
+| --- | ---: | ---: |
+| `flutter pub get` | 793 ms | baseline |
+| `flux get` | 4.0 ms | 198x faster |
+| `flutter pub get` (no `.dart_tool`) | 794 ms | baseline |
+| `flux get` (no `.dart_tool`) | 4.8 ms | 164x faster |
+| `flux get --offline` | 2.7 ms | 293x faster |
+
+![flutter pub get vs flux get](assets/benchmark.gif)
+
+Recorded with asciinema ([`assets/benchmark.cast`](assets/benchmark.cast)).
+Reproduce it with the [Rust benchmark test](tests/benchmark.rs):
+
+```sh
+cargo test --release --test benchmark -- --ignored --nocapture
+```
+
+Set `FLUX_BENCHMARK_RUNS=20` for more samples. Numbers vary with hardware, SDK,
+and cache state.
+
+The gap comes from doing less work, not from a cache trick:
+
+- `flux` is one native binary, so there is no Dart VM start-up.
+- An up-to-date `pubspec.lock` is hydrated from the local cache without
+  resolving or contacting pub.dev.
+- A warm-resolution cache keyed by the exact `pubspec.yaml` + `pubspec.lock`
+  bytes skips re-parsing every cached package pubspec on repeat runs.
+- `.dart_tool/package_config.json` is only rewritten when its package list
+  changes, so file watchers stay quiet.
+- SDK package discovery is lazy, and pub.dev metadata is served from disk while
+  the server's `cache-control: max-age` is still valid.
 
 ## Install
 

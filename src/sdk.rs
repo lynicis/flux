@@ -5,7 +5,15 @@ use crate::version::{Comparator, Version, VersionConstraint};
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+fn read_locked<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_locked<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|e| e.into_inner())
+}
 
 #[derive(Clone, Debug)]
 pub struct SdkPackage {
@@ -19,13 +27,20 @@ pub struct Sdk {
     pub flutter_root: Option<PathBuf>,
     pub dart_version: Version,
     pub flutter_version: Option<Version>,
-    /// SDK package directories in discovery order (`packages/` before
-    /// `bin/cache/pkg`), discovered without parsing pubspecs.
+    /// Package discovery runs on first use: most commands only need the
+    /// version numbers, and scanning the SDK costs a directory walk.
+    discovery: RwLock<Option<Discovery>>,
+    /// Pubspecs parsed so far, keyed by package directory.
+    parsed: RwLock<BTreeMap<PathBuf, Arc<SdkPackage>>>,
+}
+
+/// SDK package directories in discovery order (`packages/` before
+/// `bin/cache/pkg`), discovered without parsing pubspecs.
+#[derive(Debug, Default)]
+struct Discovery {
     package_roots: Vec<PathBuf>,
     /// Directory basename → indices into `package_roots`.
     by_dir_name: BTreeMap<String, Vec<usize>>,
-    /// Pubspecs parsed so far, keyed by package directory.
-    parsed: RwLock<BTreeMap<PathBuf, Arc<SdkPackage>>>,
 }
 
 impl Sdk {
@@ -49,34 +64,11 @@ impl Sdk {
             )
         })?;
         let flutter_version = read_flutter_version(root);
-        // Just list the package directories; pubspecs are parsed on demand.
-        // Keep every root: two directories can share a basename.
-        let mut package_roots = Vec::new();
-        let mut by_dir_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for dir in [root.join("packages"), root.join("bin/cache/pkg")] {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let pkg_root = entry.path();
-                if !pkg_root.join("pubspec.yaml").is_file() {
-                    continue;
-                }
-                if let Some(name) = pkg_root.file_name().and_then(|name| name.to_str()) {
-                    by_dir_name
-                        .entry(name.to_string())
-                        .or_default()
-                        .push(package_roots.len());
-                    package_roots.push(pkg_root);
-                }
-            }
-        }
         Ok(Self {
             flutter_root: Some(root.to_path_buf()),
             dart_version,
             flutter_version,
-            package_roots,
-            by_dir_name,
+            discovery: RwLock::new(None),
             parsed: RwLock::new(BTreeMap::new()),
         })
     }
@@ -95,38 +87,72 @@ impl Sdk {
             flutter_root: None,
             dart_version,
             flutter_version: None,
-            package_roots: Vec::new(),
-            by_dir_name: BTreeMap::new(),
+            discovery: RwLock::new(Some(Discovery::default())),
             parsed: RwLock::new(BTreeMap::new()),
         })
+    }
+
+    /// Scan the Flutter root's package directories once, without parsing any
+    /// pubspec. Keep every root: two directories can share a basename.
+    fn ensure_discovery(&self) {
+        if read_locked(&self.discovery).is_some() {
+            return;
+        }
+        let mut guard = write_locked(&self.discovery);
+        if guard.is_some() {
+            return;
+        }
+        let mut discovery = Discovery::default();
+        if let Some(root) = &self.flutter_root {
+            for dir in [root.join("packages"), root.join("bin/cache/pkg")] {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let pkg_root = entry.path();
+                    if !pkg_root.join("pubspec.yaml").is_file() {
+                        continue;
+                    }
+                    if let Some(name) = pkg_root.file_name().and_then(|name| name.to_str()) {
+                        discovery
+                            .by_dir_name
+                            .entry(name.to_string())
+                            .or_default()
+                            .push(discovery.package_roots.len());
+                        discovery.package_roots.push(pkg_root);
+                    }
+                }
+            }
+        }
+        *guard = Some(discovery);
     }
 
     /// Whether at least one discovered package has a parseable pubspec. This
     /// parses on demand, so it is only used when the Flutter version is unknown.
     pub fn has_loadable_packages(&self) -> bool {
-        if !self
-            .parsed
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
-        {
+        if !read_locked(&self.parsed).is_empty() {
             return true;
         }
-        self.package_roots
-            .iter()
-            .any(|root| self.load(root).is_some())
+        self.ensure_discovery();
+        let discovery = read_locked(&self.discovery);
+        discovery
+            .as_ref()
+            .is_some_and(|d| d.package_roots.iter().any(|root| self.load(root).is_some()))
     }
 
     pub fn package(&self, name: &str) -> Option<Arc<SdkPackage>> {
+        self.ensure_discovery();
+        let discovery = read_locked(&self.discovery);
+        let discovery = discovery.as_ref()?;
         // Candidate order follows discovery (directory-name matches first),
         // never lookup history, so the same root always wins.
-        let ordered = self
+        let ordered = discovery
             .by_dir_name
             .get(name)
             .into_iter()
             .flatten()
-            .map(|&index| &self.package_roots[index])
-            .chain(self.package_roots.iter());
+            .map(|&index| &discovery.package_roots[index])
+            .chain(discovery.package_roots.iter());
         for root in ordered {
             if let Some(package) = self.load(root)
                 && package.name == name
@@ -138,12 +164,7 @@ impl Sdk {
     }
 
     fn load(&self, root: &Path) -> Option<Arc<SdkPackage>> {
-        if let Some(package) = self
-            .parsed
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(root)
-        {
+        if let Some(package) = read_locked(&self.parsed).get(root) {
             return Some(package.clone());
         }
         let (pubspec, _) = Pubspec::load(&root.join("pubspec.yaml")).ok()?;
@@ -152,10 +173,7 @@ impl Sdk {
             root: root.to_path_buf(),
             pubspec,
         });
-        self.parsed
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(root.to_path_buf(), package.clone());
+        write_locked(&self.parsed).insert(root.to_path_buf(), package.clone());
         Some(package)
     }
 
@@ -397,5 +415,18 @@ mod tests {
         let spec =
             Pubspec::parse("name: flutter_too_new\nenvironment:\n  flutter: '>=4.0.0'\n").unwrap();
         assert!(!sdk.supports(&spec));
+    }
+
+    #[test]
+    fn discovery_is_memoized_after_first_use() {
+        let dir = fake_flutter_root();
+        let sdk = Sdk::from_flutter_root(dir.path()).unwrap();
+        assert!(sdk.package("flutter").is_some());
+
+        // Discovery already ran, so a package added afterwards is not seen.
+        let late = dir.path().join("packages/late");
+        std::fs::create_dir_all(&late).unwrap();
+        std::fs::write(late.join("pubspec.yaml"), "name: late\n").unwrap();
+        assert!(sdk.package("late").is_none());
     }
 }

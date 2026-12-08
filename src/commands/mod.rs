@@ -33,12 +33,18 @@ pub struct Project {
 impl Project {
     pub fn load(dir: Option<&Path>, offline: bool, verbose: bool) -> Result<Self> {
         let dir = find_project_dir(dir)?;
-        let (pubspec, text) = Pubspec::load(&dir.join("pubspec.yaml"))?;
         let sdk = Sdk::detect()?;
+        Self::load_at(dir, sdk, offline, verbose)
+    }
+
+    /// Load a project whose directory and SDK are already resolved.
+    pub fn load_at(dir: PathBuf, sdk: Sdk, offline: bool, verbose: bool) -> Result<Self> {
+        let (pubspec, text) = Pubspec::load(&dir.join("pubspec.yaml"))?;
         let http = SharedHttp::default();
         let cache = Cache::new_with_http(offline, http.clone())?;
         let client =
-            Client::with_http_and_root(offline, http, crate::pubdev::default_metadata_cache());
+            Client::with_http_and_root(offline, http, crate::pubdev::default_metadata_cache())
+                .always_revalidate();
         let lock = Lockfile::load(&dir.join("pubspec.lock"))?;
         if verbose {
             eprintln!("flux {}", env!("CARGO_PKG_VERSION"));
@@ -191,7 +197,7 @@ where
     Ok(out)
 }
 
-fn find_project_dir(dir: Option<&Path>) -> Result<PathBuf> {
+pub(crate) fn find_project_dir(dir: Option<&Path>) -> Result<PathBuf> {
     let start = match dir {
         Some(dir) => absolute(dir)?,
         None => std::env::current_dir().context("reading the current directory")?,
@@ -210,8 +216,6 @@ fn find_project_dir(dir: Option<&Path>) -> Result<PathBuf> {
 fn absolute(path: &Path) -> Result<PathBuf> {
     std::path::absolute(path).with_context(|| format!("resolving {}", path.display()))
 }
-
-// --- init / run -------------------------------------------------------------
 
 pub fn init(dir: Option<&Path>, name: Option<String>) -> Result<()> {
     let dir = match dir {

@@ -12,3 +12,4 @@ pub mod resolver;
 pub mod scripts;
 pub mod sdk;
 pub mod version;
+pub mod warm;

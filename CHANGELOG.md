@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-08
+
+### Added
+
+- A reproducible Rust benchmark test (`tests/benchmark.rs`) comparing
+  `flutter pub get` with `flux get`, and an asciinema recording in the README.
+
+### Performance
+
+- `flux get` records a warm-resolution cache keyed by the exact `pubspec.yaml`
+  and `pubspec.lock` bytes, the SDK versions, and the pub-cache root. Repeat runs
+  skip parsing every cached package pubspec.
+- `.dart_tool/package_config.json` is left alone when flux already wrote an
+  identical package list, so watchers no longer reload on every `get`.
+- Flutter SDK package scanning is deferred until a package is actually needed.
+- `info` serves package metadata from the on-disk cache and skips the request
+  while pub.dev's `cache-control: max-age` is still valid. Commands that
+  resolve dependencies always revalidate.
+
+### Fixed
+
+- Warm-cache recording snapshots root inputs before loading them, skips
+  recording if they change, and verifies mutable package pubspecs still match
+  the resolved dependency graph.
+- Metadata caching honors `cache-control: no-cache` even with `max-age`; a 304
+  response clears an obsolete freshness window, and `no-store` invalidates the
+  previous cached response.
+- The benchmark compares the clean flux row against the matching clean Flutter
+  baseline.
+
 ## [0.1.2] - 2026-12-08
 
 ### Fixed

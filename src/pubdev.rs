@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_HOST: &str = "https://pub.dev";
 
@@ -152,6 +152,8 @@ pub struct Client {
     offline: bool,
     /// Flux's metadata cache root; files live under `<root>/<host>/<name>.json`.
     cache_root: Option<PathBuf>,
+    /// Serve a stored response without a request while its `max-age` window holds.
+    serve_fresh: bool,
     packages: Mutex<HashMap<String, CacheEntry>>,
     package_ready: Condvar,
     searches: Mutex<HashMap<String, Vec<String>>>,
@@ -169,14 +171,26 @@ struct FetchedBody {
     etag: Option<String>,
     /// False when the server forbids storing the response (`no-store`).
     storable: bool,
+    /// Unix second after which the stored copy must be revalidated.
+    expires_at: Option<u64>,
+    /// Remove an earlier stored response when the server forbids caching.
+    invalidate: bool,
 }
 
-/// On-disk metadata record: the raw response plus its ETag for conditional GETs.
+/// On-disk metadata record: the raw response plus its ETag and freshness.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct DiskRecord {
     #[serde(default)]
     etag: Option<String>,
+    #[serde(default)]
+    expires_at: Option<u64>,
     body: serde_json::Value,
+}
+
+impl DiskRecord {
+    fn is_fresh(&self, now: u64) -> bool {
+        self.expires_at.is_some_and(|expires| now < expires)
+    }
 }
 
 impl Client {
@@ -198,10 +212,18 @@ impl Client {
             http,
             offline,
             cache_root,
+            serve_fresh: true,
             packages: Mutex::new(HashMap::new()),
             package_ready: Condvar::new(),
             searches: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Never serve a stored response without asking the server first. Resolving
+    /// dependencies needs the current candidate list, not a day-old one.
+    pub fn always_revalidate(mut self) -> Self {
+        self.serve_fresh = false;
+        self
     }
 
     pub fn package_info(&self, name: &str, host: Option<&str>) -> Result<PackageInfo> {
@@ -314,14 +336,17 @@ impl Client {
         // Validate before this response can replace a good cached record.
         let info = parse_package(fetched.body.clone())
             .with_context(|| format!("parsing metadata for `{name}`"))?;
-        if fetched.storable
-            && let Some(path) = disk.as_deref()
-        {
-            let record = DiskRecord {
-                etag: fetched.etag,
-                body: fetched.body,
-            };
-            write_disk_record(path, &record);
+        if let Some(path) = disk.as_deref() {
+            if fetched.storable {
+                let record = DiskRecord {
+                    etag: fetched.etag,
+                    expires_at: fetched.expires_at,
+                    body: fetched.body,
+                };
+                write_disk_record(path, &record);
+            } else if fetched.invalidate {
+                let _ = std::fs::remove_file(path);
+            }
         }
         Ok(info)
     }
@@ -341,7 +366,20 @@ impl Client {
         host: &str,
         disk: Option<&Path>,
     ) -> Result<FetchedBody> {
-        let record = disk.and_then(read_disk_record);
+        let now = unix_now();
+        let mut record = disk.and_then(read_disk_record);
+        // A response the server declared fresh needs no request at all.
+        if self.serve_fresh
+            && let Some(existing) = record.take_if(|record| record.is_fresh(now))
+        {
+            return Ok(FetchedBody {
+                body: existing.body,
+                etag: existing.etag,
+                storable: false,
+                expires_at: existing.expires_at,
+                invalidate: false,
+            });
+        }
         let mut request = self
             .http
             .get()?
@@ -359,10 +397,15 @@ impl Client {
             let record = record.with_context(|| {
                 format!("{host} returned 304 for {url} but no cached copy exists")
             })?;
+            // Refresh the stored policy even when the response no longer has a
+            // freshness window; otherwise an old expiration would survive.
+            let (storable, expires_at) = cache_policy(response.headers());
             return Ok(FetchedBody {
                 body: record.body,
                 etag: record.etag,
-                storable: false,
+                storable,
+                expires_at,
+                invalidate: !storable,
             });
         }
         if status == reqwest::StatusCode::NOT_FOUND {
@@ -373,19 +416,12 @@ impl Client {
             let snippet: String = text.chars().take(200).collect();
             bail!("{host} returned {status} for {url}: {snippet}");
         }
+        let (storable, expires_at) = cache_policy(response.headers());
         let etag = response
             .headers()
             .get(reqwest::header::ETAG)
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
-        // RFC 9111: `no-store` forbids persisting this response. Check every
-        // Cache-Control field, since a later one can add the directive.
-        let storable = !response
-            .headers()
-            .get_all(reqwest::header::CACHE_CONTROL)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .any(|value| value.to_ascii_lowercase().contains("no-store"));
         let body: serde_json::Value = response
             .json()
             .with_context(|| format!("decoding response from {url}"))?;
@@ -393,8 +429,64 @@ impl Client {
             body,
             etag,
             storable,
+            expires_at,
+            invalidate: !storable,
         })
     }
+}
+
+/// Whether a response may be stored and when it stops being fresh. `no-store`
+/// forbids persisting it; `max-age` (minus any `Age`) sets the fresh window,
+/// capped at a day so a bad header cannot pin metadata forever.
+fn cache_policy(headers: &reqwest::header::HeaderMap) -> (bool, Option<u64>) {
+    cache_policy_at(headers, unix_now())
+}
+
+fn cache_policy_at(headers: &reqwest::header::HeaderMap, now: u64) -> (bool, Option<u64>) {
+    let mut storable = true;
+    let mut no_cache = false;
+    let mut max_age = None;
+    for value in headers.get_all(reqwest::header::CACHE_CONTROL).iter() {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        // Match anywhere in the field: a quoted or non-comma-delimited
+        // `no-store` must still forbid persisting the response.
+        if text.to_ascii_lowercase().contains("no-store") {
+            storable = false;
+        }
+        for directive in text.split(',') {
+            let directive = directive.trim();
+            let (name, value) = match directive.split_once('=') {
+                Some((name, value)) => (name.trim(), Some(value.trim().trim_matches('"'))),
+                None => (directive, None),
+            };
+            if name.eq_ignore_ascii_case("no-cache") && value.is_none() {
+                no_cache = true;
+            }
+            if name.eq_ignore_ascii_case("max-age")
+                && let Some(seconds) = value.and_then(|value| value.parse::<u64>().ok())
+            {
+                max_age = Some(seconds.min(86_400));
+            }
+        }
+    }
+    let age = headers
+        .get(reqwest::header::AGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let expires_at = max_age
+        .filter(|_| storable && !no_cache)
+        .map(|seconds| now + seconds.saturating_sub(age));
+    (storable, expires_at)
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
 }
 
 fn read_disk_record(path: &Path) -> Option<DiskRecord> {
@@ -628,6 +720,294 @@ mod tests {
             .join(crate::cache::host_dir(Some(&base)))
             .join("demo-versions.json");
         assert!(host_dir.is_file(), "metadata cache missing at {host_dir:?}");
+    }
+
+    #[test]
+    fn serves_fresh_max_age_without_a_request() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let body = serde_json::to_string(&serde_json::json!({
+            "name": "demo",
+            "versions": [{
+                "version": "1.0.0",
+                "pubspec": {"name": "demo", "version": "1.0.0", "environment": {"sdk": "^3.0.0"}},
+                "archive_url": "https://example.com/demo-1.0.0.tar.gz"
+            }]
+        }))
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        // Serve exactly one response: a second request would find no listener.
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line.trim_end().is_empty() {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=120\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = Client::with_http_and_root(
+            false,
+            SharedHttp::default(),
+            Some(dir.path().to_path_buf()),
+        );
+        assert_eq!(
+            client
+                .package_info("demo", Some(&base))
+                .unwrap()
+                .versions
+                .len(),
+            1
+        );
+        server.join().unwrap();
+
+        // The stored copy is still fresh, so this must not touch the network.
+        let client = Client::with_http_and_root(
+            false,
+            SharedHttp::default(),
+            Some(dir.path().to_path_buf()),
+        );
+        assert_eq!(
+            client
+                .package_info("demo", Some(&base))
+                .unwrap()
+                .versions
+                .len(),
+            1
+        );
+    }
+
+    fn headers(cache_control: &[&str], age: Option<&str>) -> reqwest::header::HeaderMap {
+        let mut headers = reqwest::header::HeaderMap::new();
+        for value in cache_control {
+            headers.append(
+                reqwest::header::CACHE_CONTROL,
+                reqwest::header::HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        if let Some(age) = age {
+            headers.insert(
+                reqwest::header::AGE,
+                reqwest::header::HeaderValue::from_str(age).unwrap(),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn cache_policy_forbids_storing_no_store_responses() {
+        for value in [
+            "no-store",
+            "No-Store",
+            "private=\"no-store\"",
+            "private; no-store",
+            "no-store, max-age=60",
+        ] {
+            let (storable, expires_at) = cache_policy(&headers(&[value], None));
+            assert!(!storable, "`{value}` must forbid storing the response");
+            assert_eq!(expires_at, None, "`{value}` must not open a fresh window");
+        }
+
+        let (storable, expires_at) = cache_policy(&headers(&["public, max-age=60"], None));
+        assert!(storable);
+        assert!(expires_at.is_some());
+    }
+
+    #[test]
+    fn cache_policy_reads_max_age_age_and_caps_it() {
+        let now = 1_000_000;
+
+        let (_, expires_at) = cache_policy_at(&headers(&["public, max-age=120"], None), now);
+        assert_eq!(expires_at, Some(now + 120));
+
+        let (_, expires_at) = cache_policy_at(&headers(&["max-age=999999"], None), now);
+        assert_eq!(expires_at, Some(now + 86_400));
+
+        let (_, expires_at) = cache_policy_at(&headers(&["max-age=120"], Some("30")), now);
+        assert_eq!(expires_at, Some(now + 90));
+
+        assert_eq!(
+            cache_policy_at(&headers(&["public"], None), now),
+            (true, None)
+        );
+    }
+
+    #[test]
+    fn no_cache_requires_revalidation_even_with_max_age() {
+        let now = 1_000_000;
+        let (storable, expires_at) =
+            cache_policy_at(&headers(&["no-cache, max-age=120"], None), now);
+        assert!(storable);
+        assert_eq!(expires_at, None);
+
+        let (_, expires_at) = cache_policy_at(&headers(&["max-age=120", "no-cache"], None), now);
+        assert_eq!(expires_at, None);
+
+        let (_, expires_at) = cache_policy_at(
+            &headers(&["no-cache=\"set-cookie\", max-age=120"], None),
+            now,
+        );
+        assert_eq!(expires_at, Some(now + 120));
+
+        let (_, expires_at) = cache_policy_at(&headers(&["max-age=120"], None), now);
+        assert_eq!(expires_at, Some(now + 120));
+    }
+
+    #[test]
+    fn always_revalidate_sends_a_conditional_request_while_fresh() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let body = serde_json::to_string(&serde_json::json!({
+            "name": "demo",
+            "versions": [{
+                "version": "1.0.0",
+                "pubspec": {"name": "demo", "version": "1.0.0", "environment": {"sdk": "^3.0.0"}},
+                "archive_url": "https://example.com/demo-1.0.0.tar.gz"
+            }]
+        }))
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let (tx, rx) = mpsc::channel::<Option<String>>();
+        let server = std::thread::spawn(move || {
+            for request_index in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut if_none_match = None;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line.trim_end().is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line
+                        .trim_end()
+                        .to_ascii_lowercase()
+                        .strip_prefix("if-none-match:")
+                        .map(str::to_string)
+                    {
+                        if_none_match = Some(value.trim().to_string());
+                    }
+                }
+                tx.send(if_none_match.clone()).unwrap();
+                if if_none_match.is_some() {
+                    let cache_control = match request_index {
+                        1 => "public, max-age=120",
+                        2 => "no-cache, max-age=120",
+                        _ => "no-store",
+                    };
+                    write!(
+                        stream,
+                        "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nCache-Control: {cache_control}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                } else {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nCache-Control: public, max-age=120\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .unwrap();
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = Client::with_http_and_root(
+            false,
+            SharedHttp::default(),
+            Some(dir.path().to_path_buf()),
+        );
+        assert_eq!(
+            client
+                .package_info("demo", Some(&base))
+                .unwrap()
+                .versions
+                .len(),
+            1
+        );
+
+        // The stored copy is still fresh, but a resolving command must ask anyway.
+        let client = Client::with_http_and_root(
+            false,
+            SharedHttp::default(),
+            Some(dir.path().to_path_buf()),
+        )
+        .always_revalidate();
+        assert_eq!(
+            client
+                .package_info("demo", Some(&base))
+                .unwrap()
+                .versions
+                .len(),
+            1
+        );
+
+        let path = dir
+            .path()
+            .join(crate::cache::host_dir(Some(&base)))
+            .join("demo-versions.json");
+        assert!(read_disk_record(&path).unwrap().expires_at.is_some());
+
+        // A 304 that adds no-cache must clear the previously stored expiration.
+        let client = Client::with_http_and_root(
+            false,
+            SharedHttp::default(),
+            Some(dir.path().to_path_buf()),
+        )
+        .always_revalidate();
+        assert_eq!(
+            client
+                .package_info("demo", Some(&base))
+                .unwrap()
+                .versions
+                .len(),
+            1
+        );
+        assert_eq!(read_disk_record(&path).unwrap().expires_at, None);
+
+        // A 304 that adds no-store must invalidate the earlier stored response.
+        let client = Client::with_http_and_root(
+            false,
+            SharedHttp::default(),
+            Some(dir.path().to_path_buf()),
+        )
+        .always_revalidate();
+        assert_eq!(
+            client
+                .package_info("demo", Some(&base))
+                .unwrap()
+                .versions
+                .len(),
+            1
+        );
+        assert!(!path.exists());
+
+        assert_eq!(rx.recv().unwrap(), None, "first request is unconditional");
+        assert_eq!(rx.recv().unwrap().as_deref(), Some("\"v1\""));
+        assert_eq!(rx.recv().unwrap().as_deref(), Some("\"v1\""));
+        assert_eq!(rx.recv().unwrap().as_deref(), Some("\"v1\""));
+        server.join().unwrap();
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Dependency installation and manifest-editing commands (`get`, `add`, `remove`, `upgrade`).
 
-use super::{Project, lock_entry_dir, parallel_map};
+use super::{Project, find_project_dir, lock_entry_dir, parallel_map};
 use crate::cache::{self, Cache};
 use crate::lockfile::{LockSource, LockedPackage, Lockfile};
 use crate::package_config;
@@ -10,10 +10,12 @@ use crate::resolver::{
     LockedPackages, Resolution, ResolvedPackage, ResolvedSdks, check_root_environment,
     normalize_source, normalized_git_path, same_source,
 };
+use crate::sdk::Sdk;
 use crate::version::VersionConstraint;
+use crate::warm;
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 struct Plan {
     resolution: Resolution,
@@ -32,6 +34,7 @@ fn apply(
     new_text: Option<&str>,
     root_pubspec: &Pubspec,
     dry_run: bool,
+    warm_dir: Option<&Path>,
 ) -> Result<()> {
     print_changes(project.lock.as_ref(), &plan.lock);
 
@@ -40,6 +43,10 @@ fn apply(
         return Ok(());
     }
 
+    let warm_inputs = warm::InputSnapshot::new(
+        new_text.unwrap_or(&project.text).as_bytes().to_vec(),
+        plan.lock.render().into_bytes(),
+    );
     let missing = missing_hosted(&project.cache, &plan.resolution);
     if !missing.is_empty() {
         println!("Downloading packages...");
@@ -51,8 +58,37 @@ fn apply(
             .context("writing pubspec.yaml")?;
     }
     plan.lock.write(&project.dir.join("pubspec.lock"))?;
-    package_config::write(&project.dir, root_pubspec, &plan.resolution, &project.cache)?;
+    write_outputs(
+        project,
+        root_pubspec,
+        &plan.resolution,
+        warm_dir,
+        Some(&warm_inputs),
+    )?;
     println!("Got dependencies!");
+    Ok(())
+}
+
+/// Write everything a successful resolution produces: the package config, and
+/// the warm-cache entry that lets the next `get` skip the work. The package
+/// list is built once and shared by both.
+fn write_outputs(
+    project: &Project,
+    root: &Pubspec,
+    resolution: &Resolution,
+    warm_dir: Option<&Path>,
+    warm_inputs: Option<&warm::InputSnapshot>,
+) -> Result<()> {
+    let packages = package_config::entries(root, resolution, &project.cache)?;
+    package_config::write_entries(&project.dir, &packages)?;
+    warm::record(
+        warm_dir,
+        &project.dir,
+        &project.sdk,
+        warm_inputs,
+        resolution,
+        packages,
+    );
     Ok(())
 }
 
@@ -118,10 +154,42 @@ fn print_changes(old: Option<&Lockfile>, new: &Lockfile) {
     }
 }
 
-// --- get -------------------------------------------------------------------
-
 pub fn get(dir: Option<&Path>, offline: bool, dry_run: bool, verbose: bool) -> Result<()> {
-    let project = Project::load(dir, offline, verbose)?;
+    let project_dir = find_project_dir(dir)?;
+    let sdk = Sdk::detect()?;
+    run_get(
+        warm::warm_dir(),
+        project_dir,
+        sdk,
+        offline,
+        dry_run,
+        verbose,
+    )
+}
+
+fn run_get(
+    warm_dir: Option<PathBuf>,
+    project_dir: PathBuf,
+    sdk: Sdk,
+    offline: bool,
+    dry_run: bool,
+    verbose: bool,
+) -> Result<()> {
+    // Warm repeat runs only need the finished package list; checking that cache
+    // first avoids parsing the manifest, the lockfile, and every package.
+    // `--dry-run` and `-v` take the normal path so their output never depends on
+    // cache state.
+    if !verbose
+        && !dry_run
+        && let Some(dir) = warm_dir.as_deref()
+        && let Ok(Some(packages)) = warm::lookup_in(dir, &project_dir, &sdk)
+    {
+        package_config::write_entries(&project_dir, &packages)?;
+        println!("Got dependencies!");
+        return Ok(());
+    }
+    let warm_inputs = warm::InputSnapshot::read(&project_dir).ok();
+    let project = Project::load_at(project_dir, sdk, offline, verbose)?;
     if offline {
         let Some(lock) = project.lock.as_ref() else {
             bail!("no pubspec.lock; run `flux get` without --offline first");
@@ -136,7 +204,13 @@ pub fn get(dir: Option<&Path>, offline: bool, dry_run: bool, verbose: bool) -> R
             println!("Dry run: no files were changed.");
             return Ok(());
         }
-        package_config::write(&project.dir, &project.pubspec, &resolution, &project.cache)?;
+        write_outputs(
+            &project,
+            &project.pubspec,
+            &resolution,
+            warm_dir.as_deref(),
+            warm_inputs.as_ref(),
+        )?;
         println!("Got dependencies!");
         return Ok(());
     }
@@ -147,14 +221,27 @@ pub fn get(dir: Option<&Path>, offline: bool, dry_run: bool, verbose: bool) -> R
             println!("Dry run: no files were changed.");
             return Ok(());
         }
-        package_config::write(&project.dir, &project.pubspec, &resolution, &project.cache)?;
+        write_outputs(
+            &project,
+            &project.pubspec,
+            &resolution,
+            warm_dir.as_deref(),
+            warm_inputs.as_ref(),
+        )?;
         println!("Got dependencies!");
         return Ok(());
     }
     println!("Resolving dependencies...");
     let locked = project.locked_packages();
     let plan = plan(&project, &project.pubspec, locked)?;
-    apply(&project, &plan, None, &project.pubspec, dry_run)
+    apply(
+        &project,
+        &plan,
+        None,
+        &project.pubspec,
+        dry_run,
+        warm_dir.as_deref(),
+    )
 }
 
 /// Satisfy the manifest from `pubspec.lock` without resolving anything, when
@@ -478,8 +565,6 @@ fn static_label(label: Option<&str>) -> &'static str {
     }
 }
 
-// --- add / remove / upgrade -------------------------------------------------
-
 pub fn add(
     dir: Option<&Path>,
     specs: &[String],
@@ -527,7 +612,15 @@ pub fn add(
     let new_pubspec = Pubspec::parse(&text).context("editing pubspec.yaml")?;
     println!("Resolving dependencies...");
     let plan = plan(&project, &new_pubspec, project.locked_packages())?;
-    apply(&project, &plan, Some(&text), &new_pubspec, dry_run)
+    let warm = warm::warm_dir();
+    apply(
+        &project,
+        &plan,
+        Some(&text),
+        &new_pubspec,
+        dry_run,
+        warm.as_deref(),
+    )
 }
 
 pub fn remove(dir: Option<&Path>, names: &[String], dry_run: bool, verbose: bool) -> Result<()> {
@@ -548,7 +641,15 @@ pub fn remove(dir: Option<&Path>, names: &[String], dry_run: bool, verbose: bool
     let new_pubspec = Pubspec::parse(&text).context("editing pubspec.yaml")?;
     println!("Resolving dependencies...");
     let plan = plan(&project, &new_pubspec, project.locked_packages())?;
-    apply(&project, &plan, Some(&text), &new_pubspec, dry_run)
+    let warm = warm::warm_dir();
+    apply(
+        &project,
+        &plan,
+        Some(&text),
+        &new_pubspec,
+        dry_run,
+        warm.as_deref(),
+    )
 }
 
 pub fn upgrade(dir: Option<&Path>, names: &[String], dry_run: bool, verbose: bool) -> Result<()> {
@@ -568,7 +669,15 @@ pub fn upgrade(dir: Option<&Path>, names: &[String], dry_run: bool, verbose: boo
     }
     println!("Resolving dependencies...");
     let plan = plan(&project, &project.pubspec, locked)?;
-    apply(&project, &plan, None, &project.pubspec, dry_run)
+    let warm = warm::warm_dir();
+    apply(
+        &project,
+        &plan,
+        None,
+        &project.pubspec,
+        dry_run,
+        warm.as_deref(),
+    )
 }
 
 fn parse_package_spec(spec: &str) -> Result<(String, Option<String>)> {
@@ -591,6 +700,7 @@ mod tests {
     use super::*;
     use crate::commands::test_helpers::fake_project;
     use crate::lockfile::LockedPackage;
+    use crate::package_config::{Entry, ROOT_URI};
     use crate::version::Version;
 
     fn hosted_lock_entry(name: &str, version: &str) -> LockedPackage {
@@ -894,5 +1004,113 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("escapes its checkout"), "{err}");
+    }
+
+    /// A project whose `pubspec.yaml` cannot be parsed. Only the warm path can
+    /// succeed, so a successful `get` proves the cached package list was used.
+    fn warm_fixture(root: &Path) -> (PathBuf, Vec<Entry>) {
+        let project = root.join("app");
+        let pkg = root.join("pkg");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            project.join("pubspec.yaml"),
+            "name: app\ndependencies: [oops\n",
+        )
+        .unwrap();
+        std::fs::write(project.join("pubspec.lock"), "packages: {}\n").unwrap();
+        std::fs::write(pkg.join("pubspec.yaml"), "name: pkg\n").unwrap();
+        let sdk_dir = root.join("flutter");
+        std::fs::create_dir_all(sdk_dir.join("bin/cache/dart-sdk")).unwrap();
+        std::fs::write(sdk_dir.join("bin/cache/dart-sdk/version"), "3.14.2\n").unwrap();
+        std::fs::write(
+            sdk_dir.join("bin/cache/flutter.version.json"),
+            r#"{"frameworkVersion":"3.50.2"}"#,
+        )
+        .unwrap();
+        let packages = vec![
+            Entry {
+                name: "pkg".into(),
+                root_uri: package_config::file_uri(&pkg).unwrap(),
+                package_uri: "lib/".into(),
+                language_version: "3.0".into(),
+            },
+            Entry {
+                name: "app".into(),
+                root_uri: ROOT_URI.into(),
+                package_uri: "lib/".into(),
+                language_version: "3.14".into(),
+            },
+        ];
+        (project, packages)
+    }
+
+    #[test]
+    fn warm_fast_path_writes_the_cached_package_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (project, packages) = warm_fixture(root);
+        let warm = root.join("warm");
+        let resolution = Resolution {
+            packages: BTreeMap::new(),
+            sdks: ResolvedSdks::default(),
+        };
+        let sdk = Sdk::from_flutter_root(&root.join("flutter")).unwrap();
+        let inputs = warm::InputSnapshot::read(&project).unwrap();
+        warm::record_in(&warm, &project, &sdk, &inputs, &resolution, packages).unwrap();
+
+        run_get(
+            Some(warm),
+            project.clone(),
+            Sdk::from_flutter_root(&root.join("flutter")).unwrap(),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+
+        let config: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(project.join(".dart_tool/package_config.json")).unwrap(),
+        )
+        .unwrap();
+        let names: Vec<&str> = config["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["pkg", "app"]);
+    }
+
+    #[test]
+    fn warm_fast_path_is_skipped_for_verbose_and_dry_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (project, packages) = warm_fixture(root);
+        let warm = root.join("warm");
+        let resolution = Resolution {
+            packages: BTreeMap::new(),
+            sdks: ResolvedSdks::default(),
+        };
+        let sdk = Sdk::from_flutter_root(&root.join("flutter")).unwrap();
+        let inputs = warm::InputSnapshot::read(&project).unwrap();
+        warm::record_in(&warm, &project, &sdk, &inputs, &resolution, packages).unwrap();
+
+        for (dry_run, verbose) in [(true, false), (false, true)] {
+            let error = run_get(
+                Some(warm.clone()),
+                project.clone(),
+                Sdk::from_flutter_root(&root.join("flutter")).unwrap(),
+                false,
+                dry_run,
+                verbose,
+            )
+            .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("parsing"),
+                "the cold path must run instead: {error:#}"
+            );
+            assert!(!project.join(".dart_tool/package_config.json").exists());
+        }
     }
 }

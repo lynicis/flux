@@ -62,7 +62,7 @@ impl DepKind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dependency {
     pub source: Source,
     pub constraint: VersionConstraint,
@@ -71,7 +71,7 @@ pub struct Dependency {
     pub kind: DepKind,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pubspec {
     pub name: String,
     pub version: Option<Version>,
