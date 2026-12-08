@@ -2,24 +2,37 @@
   <img src="assets/logo.png" width="240" alt="flux logo: an orange crab in a mechanic apron running a package conveyor belt">
 </p>
 
-# flux
+A Flutter/Dart package manager and script runner in a single Rust binary.
 
-A native Flutter/Dart package manager and script runner, written in Rust. flux
-talks to pub.dev directly (no `flutter pub` subprocess), writes a pub-compatible
-`pubspec.lock` and `.dart_tool/package_config.json`, and runs named scripts from
-`flux.yaml`.
+flux talks to pub.dev directly (no `flutter pub` subprocess), writes a
+pub-compatible `pubspec.lock` and `.dart_tool/package_config.json`, and runs
+named scripts from `flux.yaml`.
 
 > **Status: early.** Version 0.1.1, pre-1.0, expect breaking changes between
 > releases. The dependency path is exercised against real Flutter apps; the
 > corners listed under [Limitations](#limitations) are not implemented yet.
 
+**Use `flutter pub` instead if** you need workspaces (`workspace:` pubspecs) or
+`publish`. flux supports neither yet.
+
 ## Install
 
+| Platform | Command |
+| --- | --- |
+| Homebrew | `brew install lynicis/tap/flux-cli` |
+| Scoop | `scoop bucket add lynicis https://github.com/lynicis/scoop-bucket && scoop install flux` |
+| Chocolatey | `choco install flux-cli` |
+| Ubuntu (PPA) | `sudo add-apt-repository ppa:lynicis/flux && sudo apt install flux` |
+| Cargo (Rust 1.92+) | `cargo install flux-pm` |
+
+Check it works, from a Flutter project directory:
+
 ```sh
-cargo install --path .
+flux --version
+flux get --dry-run
 ```
 
-`flux` finds the Flutter SDK via `FLUTTER_ROOT` or `flutter` on `PATH`, and uses
+flux finds the Flutter SDK via `FLUTTER_ROOT` or `flutter` on `PATH`, and uses
 `$PUB_CACHE` (default `~/.pub-cache`), so caches are shared with the Dart SDK
 tooling.
 
