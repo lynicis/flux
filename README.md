@@ -9,7 +9,7 @@ talks to pub.dev directly (no `flutter pub` subprocess), writes a pub-compatible
 `pubspec.lock` and `.dart_tool/package_config.json`, and runs named scripts from
 `flux.yaml`.
 
-> **Status: early.** Version 0.1.0, pre-1.0, expect breaking changes between
+> **Status: early.** Version 0.1.1, pre-1.0, expect breaking changes between
 > releases. The dependency path is exercised against real Flutter apps; the
 > corners listed under [Limitations](#limitations) are not implemented yet.
 

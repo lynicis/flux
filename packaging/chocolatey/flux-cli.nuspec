@@ -6,7 +6,7 @@
     <title>flux</title>
     <authors>lynicis</authors>
     <projectUrl>https://github.com/lynicis/flux</projectUrl>
-    <license type="expression">MIT</license>
+    <licenseUrl>https://github.com/lynicis/flux/blob/master/LICENSE</licenseUrl>
     <requireLicenseAcceptance>false</requireLicenseAcceptance>
     <description>A native Flutter package manager and script runner.</description>
     <tags>flutter dart package-manager cli</tags>

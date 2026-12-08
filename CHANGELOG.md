@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-08
+
+### Fixed
+
+- Chocolatey package: replace the unsupported `<license>` nuspec element with
+  `<licenseUrl>` so `choco pack` succeeds.
+
 ### Performance
 
 - `flux get` takes a lockfile fast path: a complete `pubspec.lock` that
@@ -29,7 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cached lockfile pubspecs are read in parallel, and unchanged `pubspec.lock`
   files are no longer rewritten.
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-07
 
 Initial pre-release. Expect breaking changes before 1.0.
 
