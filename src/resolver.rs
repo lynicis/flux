@@ -390,7 +390,8 @@ impl<'a, P: Provider> PubGrubProvider<'a, P> {
         let mut deps = Vec::new();
         let mut unsatisfiable = false;
         for (dep_name, dep) in &pubspec.dependencies {
-            let (dep_name, range) = self.register(dep_name, dep, candidate.dir.as_deref(), false)?;
+            let (dep_name, range) =
+                self.register(dep_name, dep, candidate.dir.as_deref(), false)?;
             unsatisfiable |= range.is_empty();
             deps.push((dep_name, range));
         }

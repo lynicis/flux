@@ -112,7 +112,9 @@ impl Sdk {
         {
             return true;
         }
-        self.package_roots.iter().any(|root| self.load(root).is_some())
+        self.package_roots
+            .iter()
+            .any(|root| self.load(root).is_some())
     }
 
     pub fn package(&self, name: &str) -> Option<Arc<SdkPackage>> {

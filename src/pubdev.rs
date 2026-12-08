@@ -314,7 +314,9 @@ impl Client {
         // Validate before this response can replace a good cached record.
         let info = parse_package(fetched.body.clone())
             .with_context(|| format!("parsing metadata for `{name}`"))?;
-        if fetched.storable && let Some(path) = disk.as_deref() {
+        if fetched.storable
+            && let Some(path) = disk.as_deref()
+        {
             let record = DiskRecord {
                 etag: fetched.etag,
                 body: fetched.body,
