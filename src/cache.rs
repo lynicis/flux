@@ -27,6 +27,154 @@ impl<R: Read> Read for HashingReader<R> {
     }
 }
 
+/// pub.dev archives carry the POSIX ustar magic (`ustar\0`) but write the
+/// version field as `"0 "` instead of the spec's `"00"`. The `tar` crate only
+/// recognizes a header when both magic and version match exactly, so it treats
+/// these as old-format headers: the ustar `prefix` and GNU long-name (`L`)
+/// extensions are ignored and every path is truncated to the 100-byte `name`
+/// field. Distinct entries then collapse onto the same truncated path (for
+/// example the `.h` files under `.../include/<pkg>/`), and unpacking fails with
+/// `EEXIST`. This adapter rewrites only the two version bytes of each header to
+/// `"00"` and refreshes its checksum, leaving the compressed stream (which the
+/// hash covers) untouched.
+struct UstarHeaderNormalizer<R> {
+    inner: R,
+    block: [u8; 512],
+    block_len: usize,
+    block_pos: usize,
+    /// Padded data bytes still belonging to the current entry.
+    data_left: u64,
+    /// After the end-of-archive marker, pass the rest straight through.
+    passthrough: bool,
+    eof: bool,
+}
+
+impl<R: Read> UstarHeaderNormalizer<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            block: [0; 512],
+            block_len: 0,
+            block_pos: 0,
+            data_left: 0,
+            passthrough: false,
+            eof: false,
+        }
+    }
+
+    fn into_inner(self) -> R {
+        self.inner
+    }
+
+    fn fill_block(&mut self) -> std::io::Result<()> {
+        if self.eof || self.passthrough {
+            let read = {
+                let inner = &mut self.inner;
+                inner.read(&mut self.block)?
+            };
+            self.block_len = read;
+            self.block_pos = 0;
+            self.eof = read == 0;
+            return Ok(());
+        }
+        let read = {
+            let inner = &mut self.inner;
+            read_full(inner, &mut self.block)?
+        };
+        if read == 0 {
+            self.eof = true;
+            self.block_len = 0;
+            self.block_pos = 0;
+            return Ok(());
+        }
+        if read < 512 {
+            // A short tail; hand it over as-is and stop.
+            self.block_len = read;
+            self.block_pos = 0;
+            self.eof = true;
+            return Ok(());
+        }
+        if self.data_left > 0 {
+            self.data_left -= 512;
+        } else if self.block.iter().all(|&byte| byte == 0) {
+            // End-of-archive marker: everything after it is not tar structure.
+            self.passthrough = true;
+        } else {
+            normalize_ustar_header(&mut self.block);
+            let size = parse_octal(&self.block[124..136]);
+            self.data_left = size.div_ceil(512) * 512;
+        }
+        self.block_len = 512;
+        self.block_pos = 0;
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for UstarHeaderNormalizer<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.block_pos >= self.block_len {
+            self.fill_block()?;
+            if self.block_len == 0 {
+                return Ok(0);
+            }
+        }
+        let count = (self.block_len - self.block_pos).min(buf.len());
+        buf[..count].copy_from_slice(&self.block[self.block_pos..self.block_pos + count]);
+        self.block_pos += count;
+        Ok(count)
+    }
+}
+
+/// Read until `buf` is full or the inner reader is exhausted.
+fn read_full<R: Read>(inner: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match inner.read(&mut buf[filled..])? {
+            0 => break,
+            read => filled += read,
+        }
+    }
+    Ok(filled)
+}
+
+/// Rewrite a pub.dev header's version to `"00"` and refresh its checksum so the
+/// `tar` crate recognizes the ustar/GNU extensions.
+fn normalize_ustar_header(header: &mut [u8; 512]) {
+    if &header[257..263] != b"ustar\0" || &header[263..265] == b"00" {
+        return;
+    }
+    header[263] = b'0';
+    header[264] = b'0';
+    // The checksum covers the whole header with its own field read as spaces.
+    let sum: u32 = header
+        .iter()
+        .enumerate()
+        .map(|(index, &byte)| {
+            if (148..156).contains(&index) {
+                u32::from(b' ')
+            } else {
+                u32::from(byte)
+            }
+        })
+        .sum();
+    let checksum = format!("{sum:06o}");
+    header[148..154].copy_from_slice(&checksum.as_bytes()[..6]);
+    header[154] = 0;
+    header[155] = b' ';
+}
+
+fn parse_octal(field: &[u8]) -> u64 {
+    let end = field
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(field.len());
+    let text = std::str::from_utf8(&field[..end]).unwrap_or_default();
+    u64::from_str_radix(text.trim(), 8).unwrap_or(0)
+}
+
 pub struct Cache {
     root: PathBuf,
     offline: bool,
@@ -145,13 +293,14 @@ impl Cache {
             hasher: hasher.clone(),
         };
         let result = (|| -> Result<()> {
-            let mut archive = tar::Archive::new(GzDecoder::new(hashing));
+            let mut archive =
+                tar::Archive::new(UstarHeaderNormalizer::new(GzDecoder::new(hashing)));
             archive
                 .unpack(&tmp)
                 .with_context(|| format!("extracting archive for {name} {version}"))?;
             // Drain anything past the tar end marker so the hash covers the
             // whole response body.
-            let mut remaining = archive.into_inner().into_inner();
+            let mut remaining = archive.into_inner().into_inner().into_inner();
             std::io::copy(&mut remaining, &mut std::io::sink())
                 .with_context(|| format!("reading archive for {name} {version}"))?;
             if !tmp.join("pubspec.yaml").is_file() {
@@ -558,6 +707,85 @@ mod tests {
             .extract_hosted("demo", "1.0.0", None, &bytes, Some(&sha))
             .unwrap();
         assert_eq!(again, path);
+    }
+
+    /// Rewrite every header's version to pub.dev's non-standard `"0 "` (keeping
+    /// the POSIX `ustar\0` magic) and refresh the checksum. This mirrors the
+    /// archives pub.dev serves and reproduces the path-truncation bug.
+    fn downgrade_headers_to_pub_version(mut tar: Vec<u8>) -> Vec<u8> {
+        let mut offset = 0;
+        while offset + 512 <= tar.len() {
+            if tar[offset..offset + 512].iter().all(|&byte| byte == 0) {
+                break;
+            }
+            let size = {
+                let field = &tar[offset + 124..offset + 136];
+                let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+                u64::from_str_radix(std::str::from_utf8(&field[..end]).unwrap().trim(), 8).unwrap()
+            };
+            let header = &mut tar[offset..offset + 512];
+            if &header[257..263] == b"ustar\0" {
+                header[263] = b'0';
+                header[264] = b' ';
+                let sum: u32 = header
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &b)| {
+                        if (148..156).contains(&i) {
+                            u32::from(b' ')
+                        } else {
+                            u32::from(b)
+                        }
+                    })
+                    .sum();
+                let checksum = format!("{sum:06o}");
+                header[148..154].copy_from_slice(&checksum.as_bytes()[..6]);
+                header[154] = 0;
+                header[155] = b' ';
+            }
+            offset += 512 + (size.div_ceil(512) as usize) * 512;
+        }
+        tar
+    }
+
+    #[test]
+    fn extracts_archives_with_pub_dev_ustar_version() {
+        // A path longer than the 100-byte `name` field forces ustar to split it
+        // into `prefix` + `name`; with the invalid version it would be ignored.
+        let deep_dir = format!("{}/{}", "a".repeat(60), "b".repeat(60));
+        let deep_file = format!("{deep_dir}/deep_file_name.txt");
+        assert!(
+            deep_file.len() > 100,
+            "path must exceed the ustar name field"
+        );
+        let pubspec = "name: demo\nversion: 1.0.0\n";
+
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, contents) in [("pubspec.yaml", pubspec), (deep_file.as_str(), "hi\n")] {
+            let mut header = tar::Header::new_ustar();
+            header.set_size(contents.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, path, contents.as_bytes())
+                .unwrap();
+        }
+        let tar_bytes = downgrade_headers_to_pub_version(builder.into_inner().unwrap());
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&tar_bytes).unwrap();
+        let bytes = encoder.finish().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::with_root(dir.path().to_path_buf(), false).unwrap();
+        let path = cache
+            .extract_hosted("demo", "1.0.0", None, &bytes, None)
+            .unwrap();
+        assert!(path.join("pubspec.yaml").is_file());
+        assert!(
+            path.join(&deep_file).is_file(),
+            "long path was truncated instead of reconstructed"
+        );
     }
 
     #[test]

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-08
+
+### Fixed
+
+- Extract pub.dev archives correctly. Their headers use the POSIX `ustar\0`
+  magic with a non-standard `"0 "` version, which the `tar` crate rejected, so
+  the ustar `prefix` and GNU long-name extensions were ignored and paths longer
+  than 100 bytes were truncated. Packages with long paths (for example
+  `flutter_local_notifications`) failed to unpack with `EEXIST`. Header versions
+  are now normalized before unpacking.
+
 ## [0.1.1] - 2026-12-08
 
 ### Fixed
