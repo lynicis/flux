@@ -5,14 +5,35 @@ use anyhow::{Context, Result, bail};
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Cursor;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Hashes every byte pulled from the wrapped reader on the way through.
+struct HashingReader<R> {
+    inner: R,
+    hasher: Arc<Mutex<Sha256>>,
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.hasher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .update(&buf[..read]);
+        Ok(read)
+    }
+}
 
 pub struct Cache {
     root: PathBuf,
     offline: bool,
     http: SharedHttp,
+    /// Git checkouts resolved during this run, keyed by `url\0ref`; monorepos
+    /// list several packages from one repository.
+    git_checkouts: Mutex<std::collections::HashMap<String, (PathBuf, String)>>,
 }
 
 impl Cache {
@@ -31,6 +52,7 @@ impl Cache {
             root,
             offline,
             http,
+            git_checkouts: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -39,6 +61,7 @@ impl Cache {
             root,
             offline,
             http: SharedHttp::default(),
+            git_checkouts: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -81,24 +104,10 @@ impl Cache {
             .with_context(|| format!("downloading {name} {version}"))?
             .error_for_status()
             .with_context(|| format!("downloading {archive_url}"))?;
-        let bytes = response
-            .bytes()
-            .with_context(|| format!("reading archive for {name} {version}"))?;
-        let actual = sha256_hex(&bytes);
-        if let Some(expected) = expected_sha
-            && !expected.eq_ignore_ascii_case(&actual)
-        {
-            bail!("checksum mismatch for {name} {version}: expected {expected}, got {actual}");
-        }
-        self.extract_hosted(
-            name,
-            version,
-            host,
-            &bytes,
-            expected_sha.is_some().then_some(actual.as_str()),
-        )
+        self.extract_hosted_reader(name, version, host, response, expected_sha)
     }
 
+    #[cfg(test)]
     fn extract_hosted(
         &self,
         name: &str,
@@ -106,6 +115,19 @@ impl Cache {
         host: Option<&str>,
         bytes: &[u8],
         sha: Option<&str>,
+    ) -> Result<PathBuf> {
+        self.extract_hosted_reader(name, version, host, bytes, sha)
+    }
+
+    /// Stream the archive through SHA-256 and gunzip straight into a temp dir,
+    /// verifying the checksum before the result enters the cache.
+    fn extract_hosted_reader<R: Read>(
+        &self,
+        name: &str,
+        version: &str,
+        host: Option<&str>,
+        reader: R,
+        expected_sha: Option<&str>,
     ) -> Result<PathBuf> {
         let hosted = self.root.join("hosted").join(host_dir(host));
         fs::create_dir_all(&hosted)?;
@@ -117,30 +139,51 @@ impl Cache {
         }
         fs::create_dir_all(&tmp)?;
 
+        let hasher = Arc::new(Mutex::new(Sha256::new()));
+        let hashing = HashingReader {
+            inner: reader,
+            hasher: hasher.clone(),
+        };
         let result = (|| -> Result<()> {
-            let decoder = GzDecoder::new(Cursor::new(bytes));
-            let mut archive = tar::Archive::new(decoder);
+            let mut archive = tar::Archive::new(GzDecoder::new(hashing));
             archive
                 .unpack(&tmp)
                 .with_context(|| format!("extracting archive for {name} {version}"))?;
+            // Drain anything past the tar end marker so the hash covers the
+            // whole response body.
+            let mut remaining = archive.into_inner().into_inner();
+            std::io::copy(&mut remaining, &mut std::io::sink())
+                .with_context(|| format!("reading archive for {name} {version}"))?;
             if !tmp.join("pubspec.yaml").is_file() {
                 bail!("archive for {name} {version} does not contain a pubspec.yaml");
             }
             Ok(())
         })();
-
         if let Err(error) = result {
             let _ = fs::remove_dir_all(&tmp);
             return Err(error);
         }
 
+        let actual = {
+            let mut hasher = hasher.lock().unwrap_or_else(|e| e.into_inner());
+            let digest = hasher.finalize_reset();
+            digest
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        if let Some(expected) = expected_sha
+            && !expected.eq_ignore_ascii_case(&actual)
+        {
+            let _ = fs::remove_dir_all(&tmp);
+            bail!("checksum mismatch for {name} {version}: expected {expected}, got {actual}");
+        }
+
         move_into_cache(&tmp, &dest, |d| d.join("pubspec.yaml").is_file())
             .with_context(|| format!("moving {name} {version} into the cache"))?;
 
-        if let Some(sha) = sha {
-            let hashes = self.root.join("hosted-hashes").join(host_dir(host));
-            atomic_write(&hashes.join(format!("{name}-{version}.sha256")), sha)?;
-        }
+        let hashes = self.root.join("hosted-hashes").join(host_dir(host));
+        atomic_write(&hashes.join(format!("{name}-{version}.sha256")), actual)?;
         Ok(dest)
     }
 
@@ -155,42 +198,102 @@ impl Cache {
         let git_root = self.root.join("git");
         fs::create_dir_all(&git_root)?;
 
+        let cache_key = format!("{url}\u{0}{}", reference.unwrap_or(""));
+        if let Some((dir, sha)) = self
+            .git_checkouts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+            .cloned()
+        {
+            // Another package already cloned this repo; give the checkout a
+            // name-keyed path so a later offline run can find it.
+            return Ok((alias_checkout(&git_root, name, &dir, &sha), sha));
+        }
+
+        // A checkout already in the cache keyed by commit short-circuits the
+        // network entirely.
+        let cached = |sha: &str| -> Option<(PathBuf, String)> {
+            let dir = git_root.join(format!("{name}-{sha}"));
+            (dir.is_dir()
+                && resolve_git_subdir(&dir, subpath, name)
+                    .is_ok_and(|package| package.join("pubspec.yaml").is_file()))
+            .then(|| (dir, sha.to_string()))
+        };
+
         if let Some(reference) = reference
             && is_commit_hash(reference)
+            && let Some(hit) = cached(reference)
         {
-            let dir = git_root.join(format!("{name}-{reference}"));
-            if dir.is_dir()
-                && let Ok(pkg_dir) = resolve_git_subdir(&dir, subpath, name)
-                && pkg_dir.join("pubspec.yaml").is_file()
-            {
-                return Ok((dir, reference.to_string()));
-            }
+            self.git_checkouts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(cache_key, hit.clone());
+            return Ok(hit);
         }
 
         if self.offline {
             bail!("`{name}` is a git dependency and `--offline` was given");
         }
 
+        if let Some(reference) = reference
+            && reference.starts_with('-')
+        {
+            bail!("invalid git reference `{reference}` for {url}");
+        }
+        let named_ref = reference.is_some_and(|reference| !is_hex_ref(reference));
+        // Resolve an advertised ref to a commit so a cached checkout avoids a
+        // clone. Commit references (full or abbreviated) are not advertised
+        // ref names, and an unresolvable ref falls through to the clone.
+        let target = match reference {
+            Some(_) if !named_ref => None,
+            Some(reference) => ls_remote(url, reference).ok(),
+            None => ls_remote(url, "HEAD").ok(),
+        };
+        if let Some(target) = &target
+            && let Some(hit) = cached(target)
+        {
+            self.git_checkouts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(cache_key, hit.clone());
+            return Ok(hit);
+        }
+
         let unique = unique_suffix();
         let tmp = git_root.join(format!(".tmp-{name}-{unique}"));
+
+        // Shallow-clone a named branch or tag; arbitrary commit refs need the
+        // full history to check out.
+        let mut args: Vec<&str> = vec!["clone", "--quiet"];
+        if named_ref {
+            args.extend(["--depth", "1", "--branch"]);
+            args.push(reference.expect("named refs are some"));
+        }
+        args.extend(["--", url]);
         let cloned = std::process::Command::new("git")
-            .args(["clone", "--quiet", "--", url])
+            .args(&args)
             .arg(&tmp)
             .output()
             .with_context(|| format!("running git clone for {url}"))?;
         if !cloned.status.success() {
             let _ = fs::remove_dir_all(&tmp);
-            bail!(
-                "git clone failed for {url}: {}",
-                String::from_utf8_lossy(&cloned.stderr).trim()
-            );
+            // `--branch` cannot express every ref; retry with a full clone.
+            let retry = std::process::Command::new("git")
+                .args(["clone", "--quiet", "--", url])
+                .arg(&tmp)
+                .output()
+                .with_context(|| format!("running git clone for {url}"))?;
+            if !retry.status.success() {
+                let _ = fs::remove_dir_all(&tmp);
+                bail!(
+                    "git clone failed for {url}: {}",
+                    String::from_utf8_lossy(&retry.stderr).trim()
+                );
+            }
         }
 
         if let Some(reference) = reference {
-            if reference.starts_with('-') {
-                let _ = fs::remove_dir_all(&tmp);
-                bail!("invalid git reference `{reference}` for {url}");
-            }
             let checkout = std::process::Command::new("git")
                 .arg("-C")
                 .arg(&tmp)
@@ -221,7 +324,77 @@ impl Cache {
         let dest = git_root.join(format!("{name}-{sha}"));
         move_into_cache(&tmp, &dest, |d| d.is_dir())
             .with_context(|| format!("moving git checkout for {name} into the cache"))?;
-        Ok((dest, sha))
+        let hit = (dest, sha);
+        self.git_checkouts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cache_key, hit.clone());
+        Ok(hit)
+    }
+}
+
+/// Whether `reference` could be a commit id rather than an advertised ref
+/// name. Git accepts abbreviations, so anything 4-40 hex chars qualifies.
+fn is_hex_ref(reference: &str) -> bool {
+    (4..=40).contains(&reference.len()) && reference.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Resolve a ref (branch, tag, `HEAD`, or `refs/...`) to a commit without
+/// cloning, preferring a branch over a same-named tag. An annotated tag is
+/// reported twice; prefer the peeled `^{}` commit it points at.
+fn ls_remote(url: &str, reference: &str) -> Result<String> {
+    let output = std::process::Command::new("git")
+        .args(["ls-remote", "--", url, reference])
+        .output()
+        .with_context(|| format!("running git ls-remote for {url}"))?;
+    if !output.status.success() {
+        bail!(
+            "git ls-remote failed for {url}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut tag_object = None;
+    let mut first = None;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(sha), Some(name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if !is_commit_hash(sha) {
+            continue;
+        }
+        if name == format!("refs/heads/{reference}") {
+            return Ok(sha.to_string());
+        }
+        if name == format!("refs/tags/{reference}^{{}}") {
+            return Ok(sha.to_string());
+        }
+        if name == format!("refs/tags/{reference}") {
+            tag_object = Some(sha.to_string());
+        } else if !name.ends_with("^{}") {
+            first.get_or_insert_with(|| sha.to_string());
+        }
+    }
+    tag_object
+        .or(first)
+        .with_context(|| format!("could not resolve `{reference}` in {url}"))
+}
+
+/// A name-keyed path for a checkout shared with another package, via a
+/// best-effort directory symlink, so later offline lookups by name find it.
+fn alias_checkout(git_root: &Path, name: &str, checkout: &Path, sha: &str) -> PathBuf {
+    let alias = git_root.join(format!("{name}-{sha}"));
+    if !alias.exists() {
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(checkout, &alias);
+        #[cfg(windows)]
+        let _ = std::os::windows::fs::symlink_dir(checkout, &alias);
+    }
+    if alias.exists() {
+        alias
+    } else {
+        checkout.to_path_buf()
     }
 }
 
@@ -294,7 +467,7 @@ fn move_into_cache(tmp: &Path, dest: &Path, is_valid: impl Fn(&Path) -> bool) ->
 }
 
 /// Cache directory for a hosted source, mirroring pub's `hosted/<host>/` layout.
-fn host_dir(url: Option<&str>) -> String {
+pub(crate) fn host_dir(url: Option<&str>) -> String {
     let Some(url) = url else {
         return "pub.dev".into();
     };

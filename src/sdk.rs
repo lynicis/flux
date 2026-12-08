@@ -5,6 +5,7 @@ use crate::version::{Comparator, Version, VersionConstraint};
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 #[derive(Clone, Debug)]
 pub struct SdkPackage {
@@ -13,12 +14,18 @@ pub struct SdkPackage {
     pub pubspec: Pubspec,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Sdk {
     pub flutter_root: Option<PathBuf>,
     pub dart_version: Version,
     pub flutter_version: Option<Version>,
-    pub packages: BTreeMap<String, SdkPackage>,
+    /// SDK package directories in discovery order (`packages/` before
+    /// `bin/cache/pkg`), discovered without parsing pubspecs.
+    package_roots: Vec<PathBuf>,
+    /// Directory basename → indices into `package_roots`.
+    by_dir_name: BTreeMap<String, Vec<usize>>,
+    /// Pubspecs parsed so far, keyed by package directory.
+    parsed: RwLock<BTreeMap<PathBuf, Arc<SdkPackage>>>,
 }
 
 impl Sdk {
@@ -42,25 +49,25 @@ impl Sdk {
             )
         })?;
         let flutter_version = read_flutter_version(root);
-        let mut packages = BTreeMap::new();
+        // Just list the package directories; pubspecs are parsed on demand.
+        // Keep every root: two directories can share a basename.
+        let mut package_roots = Vec::new();
+        let mut by_dir_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for dir in [root.join("packages"), root.join("bin/cache/pkg")] {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
             };
             for entry in entries.flatten() {
                 let pkg_root = entry.path();
-                let pubspec_path = pkg_root.join("pubspec.yaml");
-                if !pubspec_path.is_file() {
+                if !pkg_root.join("pubspec.yaml").is_file() {
                     continue;
                 }
-                if let Ok((spec, _)) = Pubspec::load(&pubspec_path) {
-                    packages
-                        .entry(spec.name.clone())
-                        .or_insert_with(|| SdkPackage {
-                            name: spec.name.clone(),
-                            root: pkg_root,
-                            pubspec: spec,
-                        });
+                if let Some(name) = pkg_root.file_name().and_then(|name| name.to_str()) {
+                    by_dir_name
+                        .entry(name.to_string())
+                        .or_default()
+                        .push(package_roots.len());
+                    package_roots.push(pkg_root);
                 }
             }
         }
@@ -68,7 +75,9 @@ impl Sdk {
             flutter_root: Some(root.to_path_buf()),
             dart_version,
             flutter_version,
-            packages,
+            package_roots,
+            by_dir_name,
+            parsed: RwLock::new(BTreeMap::new()),
         })
     }
 
@@ -86,25 +95,90 @@ impl Sdk {
             flutter_root: None,
             dart_version,
             flutter_version: None,
-            packages: BTreeMap::new(),
+            package_roots: Vec::new(),
+            by_dir_name: BTreeMap::new(),
+            parsed: RwLock::new(BTreeMap::new()),
         })
     }
 
-    pub fn package(&self, name: &str) -> Option<&SdkPackage> {
-        self.packages.get(name)
+    /// Whether at least one discovered package has a parseable pubspec. This
+    /// parses on demand, so it is only used when the Flutter version is unknown.
+    pub fn has_loadable_packages(&self) -> bool {
+        if !self
+            .parsed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            return true;
+        }
+        self.package_roots.iter().any(|root| self.load(root).is_some())
+    }
+
+    pub fn package(&self, name: &str) -> Option<Arc<SdkPackage>> {
+        // Candidate order follows discovery (directory-name matches first),
+        // never lookup history, so the same root always wins.
+        let ordered = self
+            .by_dir_name
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|&index| &self.package_roots[index])
+            .chain(self.package_roots.iter());
+        for root in ordered {
+            if let Some(package) = self.load(root)
+                && package.name == name
+            {
+                return Some(package);
+            }
+        }
+        None
+    }
+
+    fn load(&self, root: &Path) -> Option<Arc<SdkPackage>> {
+        if let Some(package) = self
+            .parsed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(root)
+        {
+            return Some(package.clone());
+        }
+        let (pubspec, _) = Pubspec::load(&root.join("pubspec.yaml")).ok()?;
+        let package = Arc::new(SdkPackage {
+            name: pubspec.name.clone(),
+            root: root.to_path_buf(),
+            pubspec,
+        });
+        self.parsed
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(root.to_path_buf(), package.clone());
+        Some(package)
     }
 
     /// Whether a dependency's `environment` constraints accept this SDK.
     pub fn supports(&self, pubspec: &Pubspec) -> bool {
-        let dart = self.effective_dart_constraint(pubspec.environment_sdk.as_ref());
+        self.supports_constraints(
+            pubspec.environment_sdk.as_ref(),
+            pubspec.environment_flutter.as_ref(),
+        )
+    }
+
+    /// Whether raw `environment` constraints accept this SDK.
+    pub fn supports_constraints(
+        &self,
+        sdk: Option<&VersionConstraint>,
+        flutter: Option<&VersionConstraint>,
+    ) -> bool {
+        let dart = self.effective_dart_constraint(sdk);
         if !dart.allows(&self.dart_version) {
             return false;
         }
-        let Some(constraint) = &pubspec.environment_flutter else {
+        let Some(constraint) = flutter else {
             return true;
         };
-        let flutter =
-            self.effective_flutter_constraint(constraint, false, pubspec.environment_sdk.as_ref());
+        let flutter = self.effective_flutter_constraint(constraint, false, sdk);
         match &self.flutter_version {
             Some(version) => flutter.allows(version),
             None => false,

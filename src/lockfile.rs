@@ -257,7 +257,12 @@ impl Lockfile {
     }
 
     pub fn write(&self, path: &Path) -> Result<()> {
-        atomic_write(path, self.render())
+        let rendered = self.render();
+        // Skip no-op rewrites so watchers (Flutter, the analyzer) don't reload.
+        if std::fs::read_to_string(path).is_ok_and(|existing| existing == rendered) {
+            return Ok(());
+        }
+        atomic_write(path, rendered)
     }
 }
 

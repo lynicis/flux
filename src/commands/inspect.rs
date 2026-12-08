@@ -98,12 +98,11 @@ fn upgradable_version(
     sdk: &Sdk,
 ) -> Option<Version> {
     let matches = |version: &&crate::pubdev::VersionInfo| {
-        !version.retracted
-            && constraint.allows(&version.version)
-            && version
-                .pubspec()
-                .map(|pubspec| sdk.supports(&pubspec))
-                .unwrap_or(false)
+        if version.retracted || !constraint.allows(&version.version) {
+            return false;
+        }
+        let (sdk_constraint, flutter) = version.environment();
+        sdk.supports_constraints(sdk_constraint, flutter)
     };
     info.versions
         .iter()

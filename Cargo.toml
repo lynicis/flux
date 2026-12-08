@@ -19,10 +19,12 @@ reqwest = { version = "0.12", default-features = false, features = [
   "blocking",
   "json",
   "gzip",
+  "brotli",
+  "http2",
   "rustls-tls",
 ] }
 sha2 = "0.10"
-flate2 = "1"
+flate2 = { version = "1", features = ["zlib-rs"] }
 tar = "0.4"
 url = "2"
 time = { version = "0.3", features = ["formatting"] }
@@ -37,3 +39,7 @@ doctest = false
 [[bin]]
 name = "flux"
 path = "src/main.rs"
+
+
+[profile.release]
+lto = "thin"

@@ -3,7 +3,7 @@
 use crate::cache::Cache;
 use crate::pubdev::Client;
 use crate::pubspec::{Pubspec, Source};
-use crate::resolver::{Candidate, Provider};
+use crate::resolver::{Candidate, CandidatePubspec, Provider};
 use crate::version::Version;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
@@ -20,35 +20,34 @@ impl<'a> NetworkProvider<'a> {
 }
 
 impl Provider for NetworkProvider<'_> {
+    fn prefetch(&mut self, packages: &[(String, Option<String>)]) {
+        self.client.prefetch(packages);
+    }
+
     fn hosted(&mut self, name: &str, host: Option<&str>) -> Result<Vec<Candidate>> {
         let info = self.client.package_info(name, host)?;
         let source = Source::Hosted {
             url: host.map(str::to_string),
         };
-        let mut candidates = Vec::with_capacity(info.versions.len());
-        let mut first_error = None;
-        for version in info.versions {
-            let version_text = version.version.to_string();
-            match version.pubspec() {
-                Ok(pubspec) => candidates.push(Candidate {
-                    version: version.version,
-                    pubspec,
-                    source: source.clone(),
-                    dir: self.cache.hosted_cached(name, &version_text, host),
-                    archive_url: Some(version.archive_url),
-                    archive_sha256: version.archive_sha256,
-                    retracted: version.retracted,
-                    resolved_ref: None,
-                }),
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
-            }
-        }
-        if candidates.is_empty()
-            && let Some(error) = first_error
-        {
-            return Err(error.context(format!("no usable versions of `{name}`")));
+        // Hosted pubspecs stay unparsed until a version is actually selected;
+        // `dir` is resolved from the cache later, so don't stat every version.
+        let candidates = info
+            .versions
+            .into_iter()
+            .map(|version| Candidate {
+                version: version.version,
+                pubspec: CandidatePubspec::Lazy(version.lazy),
+                source: source.clone(),
+                dir: None,
+                archive_url: Some(version.archive_url),
+                archive_sha256: version.archive_sha256,
+                retracted: version.retracted,
+                resolved_ref: None,
+                sdk_compatible: false,
+            })
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            bail!("package `{name}` has no usable versions");
         }
         Ok(candidates)
     }
@@ -58,7 +57,7 @@ impl Provider for NetworkProvider<'_> {
         let pubspec = read_pubspec(name, &dir)?;
         Ok(Candidate {
             version: pubspec.version.clone().unwrap_or(Version::new(0, 0, 0)),
-            pubspec,
+            pubspec: CandidatePubspec::ready(pubspec),
             source: Source::Path {
                 path: dir.to_string_lossy().into_owned(),
             },
@@ -67,6 +66,7 @@ impl Provider for NetworkProvider<'_> {
             archive_sha256: None,
             retracted: false,
             resolved_ref: None,
+            sdk_compatible: false,
         })
     }
 
@@ -82,7 +82,7 @@ impl Provider for NetworkProvider<'_> {
         let pubspec = read_pubspec(name, &dir)?;
         Ok(Candidate {
             version: pubspec.version.clone().unwrap_or(Version::new(0, 0, 0)),
-            pubspec,
+            pubspec: CandidatePubspec::ready(pubspec),
             source: Source::Git {
                 url: url.to_string(),
                 reference: reference.map(str::to_string),
@@ -93,6 +93,7 @@ impl Provider for NetworkProvider<'_> {
             archive_sha256: None,
             retracted: false,
             resolved_ref: Some(resolved_ref),
+            sdk_compatible: false,
         })
     }
 }

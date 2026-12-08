@@ -93,38 +93,43 @@ impl Pubspec {
 
     pub fn parse(text: &str) -> Result<Self> {
         let value: Value = serde_norway::from_str(text)?;
-        Self::from_value(&value)
+        Self::from_dom(Dom::Yaml(&value))
     }
 
     pub fn from_value(value: &Value) -> Result<Self> {
-        let map = value
-            .as_mapping()
-            .context("pubspec must be a YAML mapping")?;
-        let name = get_string(map, "name").context("pubspec is missing `name`")?;
+        Self::from_dom(Dom::Yaml(value))
+    }
+
+    /// Parse a pubspec delivered as JSON, as pub.dev version metadata does,
+    /// without converting it to a YAML DOM first.
+    pub fn from_json(value: &serde_json::Value) -> Result<Self> {
+        Self::from_dom(Dom::Json(value))
+    }
+
+    fn from_dom(value: Dom<'_>) -> Result<Self> {
+        let name = value
+            .get("name")
+            .and_then(|v| v.scalar_string())
+            .context("pubspec is missing `name`")?;
         validate_package_name(&name)?;
-        let version = get_string(map, "version")
+        let version = value
+            .get("version")
+            .and_then(|v| v.scalar_string())
             .map(|v| Version::parse(&v))
             .transpose()
             .context("invalid `version`")?;
 
-        let (environment_sdk, environment_flutter) = match map.get("environment") {
-            Some(Value::Mapping(env)) => (
-                get_string(env, "sdk")
-                    .map(|s| VersionConstraint::parse(&s))
-                    .transpose()
-                    .context("invalid environment.sdk")?,
-                get_string(env, "flutter")
-                    .map(|s| VersionConstraint::parse(&s))
-                    .transpose()
-                    .context("invalid environment.flutter")?,
-            ),
-            Some(Value::String(s)) => (Some(VersionConstraint::parse(s)?), None),
-            Some(Value::Null) | None => (None, None),
-            Some(_) => bail!("`environment` must be a mapping"),
+        let (environment_sdk, environment_flutter) = match value.get("environment") {
+            Some(env) => env.environment_pair()?,
+            None => (None, None),
         };
 
-        let has_workspace = map.contains_key("workspace")
-            || get_string(map, "resolution").as_deref() == Some("workspace");
+        let has_workspace = value.get("workspace").is_some()
+            || value
+                .get("resolution")
+                .and_then(|v| v.scalar_string())
+                .as_deref()
+                == Some("workspace");
 
         let mut spec = Self {
             name,
@@ -143,20 +148,17 @@ impl Pubspec {
                 &mut spec.dependency_overrides,
             ),
         ] {
-            if let Some(Value::Mapping(deps)) = map.get(key) {
-                for (dep_name, dep_value) in deps {
-                    let dep_name = dep_name
-                        .as_str()
-                        .with_context(|| format!("`{key}` keys must be strings"))?;
-                    validate_package_name(dep_name)?;
-                    let dep = parse_dependency(dep_value, kind)
-                        .with_context(|| format!("dependency `{dep_name}`"))?;
-                    target.insert(dep_name.to_string(), dep);
+            match value.get(key) {
+                Some(section) if section.is_mapping() => {
+                    for (dep_name, dep_value) in section.entries()? {
+                        let dep = parse_dependency(dep_value, kind)
+                            .with_context(|| format!("dependency `{dep_name}`"))?;
+                        validate_package_name(&dep_name)?;
+                        target.insert(dep_name, dep);
+                    }
                 }
-            } else if let Some(other) = map.get(key)
-                && !other.is_null()
-            {
-                bail!("`{key}` must be a mapping");
+                Some(other) if !other.is_null() => bail!("`{key}` must be a mapping"),
+                _ => {}
             }
         }
         Ok(spec)
@@ -174,95 +176,202 @@ impl Pubspec {
     }
 }
 
-fn parse_dependency(value: &Value, kind: DepKind) -> Result<Dependency> {
-    match value {
-        Value::String(s) => Ok(Dependency {
+/// The (sdk, flutter) environment constraints of a JSON pubspec, without a
+/// full parse; used to order pub.dev version candidates cheaply.
+pub(crate) fn json_environment(
+    raw: &serde_json::Value,
+) -> Result<(Option<VersionConstraint>, Option<VersionConstraint>)> {
+    match Dom::Json(raw).get("environment") {
+        Some(env) => env.environment_pair(),
+        None => Ok((None, None)),
+    }
+}
+
+fn parse_dependency(value: Dom<'_>, kind: DepKind) -> Result<Dependency> {
+    if let Some(s) = value.as_str() {
+        return Ok(Dependency {
             source: Source::Hosted { url: None },
             constraint: VersionConstraint::parse(s)?,
-            constraint_text: Some(s.clone()),
+            constraint_text: Some(s.to_string()),
             kind,
-        }),
-        Value::Null => Ok(Dependency {
+        });
+    }
+    if value.is_null() {
+        return Ok(Dependency {
             source: Source::Hosted { url: None },
             constraint: VersionConstraint::any(),
             constraint_text: None,
             kind,
-        }),
-        Value::Mapping(map) => {
-            // `version` applies to every source kind, so parse it once.
-            let version = get_string(map, "version");
-            let constraint = match &version {
-                Some(v) => VersionConstraint::parse(v)?,
-                None => VersionConstraint::any(),
-            };
-            if let Some(sdk) = get_string(map, "sdk") {
-                return Ok(Dependency {
-                    source: Source::Sdk { sdk },
-                    constraint,
-                    constraint_text: version,
-                    kind,
-                });
-            }
-            if let Some(path) = get_string(map, "path") {
-                return Ok(Dependency {
-                    source: Source::Path { path },
-                    constraint,
-                    constraint_text: version,
-                    kind,
-                });
-            }
-            if let Some(git) = map.get("git") {
-                let (url, reference, path) = match git {
-                    Value::String(url) => (url.clone(), None, None),
-                    Value::Mapping(g) => {
-                        if g.contains_key("tag_pattern") {
-                            bail!("git `tag_pattern` dependencies are not supported");
-                        }
-                        (
-                            get_string(g, "url").context("git dependency is missing `url`")?,
-                            get_string(g, "ref"),
-                            get_string(g, "path"),
-                        )
-                    }
-                    _ => bail!("`git` must be a URL or mapping"),
-                };
-                return Ok(Dependency {
-                    source: Source::Git {
-                        url,
-                        reference,
-                        path,
-                    },
-                    constraint,
-                    constraint_text: version,
-                    kind,
-                });
-            }
-
-            // Hosted dependency: {version: "^1.0.0", hosted: ...}
-            let hosted = match map.get("hosted") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(url)) => Some(url.clone()),
-                Some(Value::Mapping(h)) => {
-                    Some(get_string(h, "url").context("`hosted` mapping is missing `url`")?)
-                }
-                Some(_) => bail!("`hosted` must be a URL or mapping"),
-            };
-            Ok(Dependency {
-                source: Source::Hosted { url: hosted },
-                constraint,
-                constraint_text: version,
-                kind,
-            })
-        }
-        _ => bail!("dependency must be a string or mapping"),
+        });
     }
+    if !value.is_mapping() {
+        bail!("dependency must be a string or mapping");
+    }
+    // `version` applies to every source kind, so parse it once.
+    let version = value.get("version").and_then(|v| v.scalar_string());
+    let constraint = match &version {
+        Some(v) => VersionConstraint::parse(v)?,
+        None => VersionConstraint::any(),
+    };
+    if let Some(sdk) = value.get("sdk").and_then(|v| v.scalar_string()) {
+        return Ok(Dependency {
+            source: Source::Sdk { sdk },
+            constraint,
+            constraint_text: version,
+            kind,
+        });
+    }
+    if let Some(path) = value.get("path").and_then(|v| v.scalar_string()) {
+        return Ok(Dependency {
+            source: Source::Path { path },
+            constraint,
+            constraint_text: version,
+            kind,
+        });
+    }
+    if let Some(git) = value.get("git") {
+        let (url, reference, path) = if let Some(url) = git.as_str() {
+            (url.to_string(), None, None)
+        } else if git.is_mapping() {
+            if git.get("tag_pattern").is_some() {
+                bail!("git `tag_pattern` dependencies are not supported");
+            }
+            (
+                git.get("url")
+                    .and_then(|v| v.scalar_string())
+                    .context("git dependency is missing `url`")?,
+                git.get("ref").and_then(|v| v.scalar_string()),
+                git.get("path").and_then(|v| v.scalar_string()),
+            )
+        } else {
+            bail!("`git` must be a URL or mapping");
+        };
+        return Ok(Dependency {
+            source: Source::Git {
+                url,
+                reference,
+                path,
+            },
+            constraint,
+            constraint_text: version,
+            kind,
+        });
+    }
+
+    // Hosted dependency: {version: "^1.0.0", hosted: ...}
+    let hosted = match value.get("hosted") {
+        None => None,
+        Some(h) if h.is_null() => None,
+        Some(h) if h.is_mapping() => Some(
+            h.get("url")
+                .and_then(|v| v.scalar_string())
+                .context("`hosted` mapping is missing `url`")?,
+        ),
+        Some(h) if h.as_str().is_some() => h.scalar_string(),
+        Some(_) => bail!("`hosted` must be a URL or mapping"),
+    };
+    Ok(Dependency {
+        source: Source::Hosted { url: hosted },
+        constraint,
+        constraint_text: version,
+        kind,
+    })
 }
 
-fn get_string(map: &Mapping, key: &str) -> Option<String> {
-    match map.get(key) {
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(Value::Number(n)) => Some(n.to_string()),
-        _ => None,
+/// A read-only view over a YAML or JSON value tree, so pubspecs parse
+/// identically from `pubspec.yaml` files and pub.dev JSON metadata.
+#[derive(Clone, Copy)]
+pub(crate) enum Dom<'a> {
+    Yaml(&'a Value),
+    Json(&'a serde_json::Value),
+}
+
+impl<'a> Dom<'a> {
+    fn as_str(&self) -> Option<&'a str> {
+        match self {
+            Dom::Yaml(v) => v.as_str(),
+            Dom::Json(v) => v.as_str(),
+        }
+    }
+
+    /// A scalar rendered as a string; YAML and JSON both keep bare numbers
+    /// out of string position, so stringify them like pub does.
+    fn scalar_string(&self) -> Option<String> {
+        match self {
+            Dom::Yaml(Value::String(s)) => Some(s.clone()),
+            Dom::Yaml(Value::Number(n)) => Some(n.to_string()),
+            Dom::Json(serde_json::Value::String(s)) => Some(s.clone()),
+            Dom::Json(serde_json::Value::Number(n)) => Some(n.to_string()),
+            _ => None,
+        }
+    }
+
+    fn is_null(&self) -> bool {
+        matches!(
+            self,
+            Dom::Yaml(Value::Null) | Dom::Json(serde_json::Value::Null)
+        )
+    }
+
+    fn is_mapping(&self) -> bool {
+        matches!(
+            self,
+            Dom::Yaml(Value::Mapping(_)) | Dom::Json(serde_json::Value::Object(_))
+        )
+    }
+
+    fn get(&self, key: &str) -> Option<Dom<'a>> {
+        match self {
+            Dom::Yaml(v) => v.as_mapping().and_then(|m| m.get(key)).map(Dom::Yaml),
+            Dom::Json(v) => v.as_object().and_then(|m| m.get(key)).map(Dom::Json),
+        }
+    }
+
+    /// Mapping entries as (key, value); keys must be string-like scalars.
+    fn entries(&self) -> Result<Vec<(String, Dom<'a>)>> {
+        let mut out = Vec::new();
+        match self {
+            Dom::Yaml(Value::Mapping(map)) => {
+                for (key, value) in map {
+                    let Value::String(key) = key else {
+                        bail!("mapping keys must be strings");
+                    };
+                    out.push((key.clone(), Dom::Yaml(value)));
+                }
+            }
+            Dom::Json(serde_json::Value::Object(map)) => {
+                for (key, value) in map {
+                    out.push((key.clone(), Dom::Json(value)));
+                }
+            }
+            _ => bail!("expected a mapping"),
+        }
+        Ok(out)
+    }
+
+    /// The `environment` section's (sdk, flutter) constraints.
+    fn environment_pair(&self) -> Result<(Option<VersionConstraint>, Option<VersionConstraint>)> {
+        if self.is_mapping() {
+            let sdk = self
+                .get("sdk")
+                .and_then(|v| v.scalar_string())
+                .map(|s| VersionConstraint::parse(&s))
+                .transpose()
+                .context("invalid environment.sdk")?;
+            let flutter = self
+                .get("flutter")
+                .and_then(|v| v.scalar_string())
+                .map(|s| VersionConstraint::parse(&s))
+                .transpose()
+                .context("invalid environment.flutter")?;
+            Ok((sdk, flutter))
+        } else if let Some(s) = self.as_str() {
+            Ok((Some(VersionConstraint::parse(s)?), None))
+        } else if self.is_null() {
+            Ok((None, None))
+        } else {
+            bail!("`environment` must be a mapping")
+        }
     }
 }
 
@@ -561,6 +670,84 @@ flutter:
 "#;
 
     #[test]
+    fn parses_json_pubspecs_like_yaml() {
+        let yaml = r#"
+name: demo
+version: 1.2.3
+environment:
+  sdk: ">=3.0.0 <4.0.0"
+  flutter: ">=3.10.0"
+dependencies:
+  http: ^1.0.0
+  local:
+    path: ../local
+  flutter:
+    sdk: flutter
+  git_pkg:
+    git:
+      url: https://example.com/x.git
+      ref: main
+      path: sub
+  custom:
+    hosted: https://custom.pub
+dev_dependencies:
+  test: any
+dependency_overrides:
+  http: ^2.0.0
+"#;
+        let json = serde_json::json!({
+            "name": "demo",
+            "version": "1.2.3",
+            "environment": {"sdk": ">=3.0.0 <4.0.0", "flutter": ">=3.10.0"},
+            "dependencies": {
+                "http": "^1.0.0",
+                "local": {"path": "../local"},
+                "flutter": {"sdk": "flutter"},
+                "git_pkg": {"git": {
+                    "url": "https://example.com/x.git",
+                    "ref": "main",
+                    "path": "sub"
+                }},
+                "custom": {"hosted": "https://custom.pub"}
+            },
+            "dev_dependencies": {"test": "any"},
+            "dependency_overrides": {"http": "^2.0.0"}
+        });
+        let yaml = Pubspec::parse(yaml).unwrap();
+        let json = Pubspec::from_json(&json).unwrap();
+        assert_eq!(json.name, yaml.name);
+        assert_eq!(
+            json.version.as_ref().map(|v| v.to_string()),
+            yaml.version.as_ref().map(|v| v.to_string())
+        );
+        assert_eq!(
+            json.environment_sdk.as_ref().map(|c| c.to_string()),
+            yaml.environment_sdk.as_ref().map(|c| c.to_string())
+        );
+        assert_eq!(
+            json.environment_flutter.as_ref().map(|c| c.to_string()),
+            yaml.environment_flutter.as_ref().map(|c| c.to_string())
+        );
+        let summarize = |spec: &Pubspec| {
+            let mut rows: Vec<String> = Vec::new();
+            for (name, dep) in spec
+                .dependencies
+                .iter()
+                .chain(spec.dev_dependencies.iter())
+                .chain(spec.dependency_overrides.iter())
+            {
+                rows.push(format!(
+                    "{name} {} {}",
+                    dep.constraint_text.clone().unwrap_or_default(),
+                    dep.source.label()
+                ));
+            }
+            rows
+        };
+        assert_eq!(summarize(&json), summarize(&yaml));
+    }
+
+    #[test]
     fn parses_pubspec() {
         let p = Pubspec::parse(SAMPLE).unwrap();
         assert_eq!(p.name, "sample");
@@ -758,6 +945,7 @@ dependency_overrides:
         assert!(Pubspec::parse("name: ../evil\n").is_err());
         assert!(Pubspec::parse("name: app\ndependencies:\n  ../evil: ^1.0.0\n").is_err());
         assert!(Pubspec::parse("name: app\ndependencies:\n  a/b: ^1.0.0\n").is_err());
+        assert!(Pubspec::parse("name: app\ndependencies:\n  123: any\n").is_err());
     }
 
     #[test]

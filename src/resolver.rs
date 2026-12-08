@@ -14,13 +14,14 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const ROOT: &str = "<root>";
 
 #[derive(Clone, Debug)]
 pub struct Candidate {
     pub version: Version,
-    pub pubspec: Pubspec,
+    pub pubspec: CandidatePubspec,
     pub source: Source,
     /// Directory of the package contents, when already available locally.
     pub dir: Option<PathBuf>,
@@ -28,9 +29,47 @@ pub struct Candidate {
     pub archive_sha256: Option<String>,
     pub retracted: bool,
     pub resolved_ref: Option<String>,
+    /// Whether the active SDK satisfies this candidate's `environment`.
+    /// Precomputed once per candidate so version selection never re-parses.
+    pub sdk_compatible: bool,
+}
+
+/// A candidate's pubspec: fully parsed for local sources, parsed on first use
+/// for hosted versions whose metadata arrives in bulk.
+#[derive(Clone, Debug)]
+pub enum CandidatePubspec {
+    Ready(Arc<Pubspec>),
+    Lazy(Arc<crate::pubdev::LazyPubspec>),
+}
+
+impl CandidatePubspec {
+    pub fn ready(pubspec: Pubspec) -> Self {
+        Self::Ready(Arc::new(pubspec))
+    }
+
+    pub fn parse(&self) -> Result<Pubspec> {
+        match self {
+            Self::Ready(spec) => Ok((**spec).clone()),
+            Self::Lazy(lazy) => lazy.parse(),
+        }
+    }
+
+    /// The `environment` constraints, available without a full parse.
+    pub fn environment(&self) -> (Option<&VersionConstraint>, Option<&VersionConstraint>) {
+        match self {
+            Self::Ready(spec) => (
+                spec.environment_sdk.as_ref(),
+                spec.environment_flutter.as_ref(),
+            ),
+            Self::Lazy(lazy) => lazy.environment(),
+        }
+    }
 }
 
 pub trait Provider {
+    /// Fetch metadata for hosted packages ahead of `hosted` calls; best-effort.
+    fn prefetch(&mut self, _packages: &[(String, Option<String>)]) {}
+
     fn hosted(&mut self, name: &str, host: Option<&str>) -> Result<Vec<Candidate>>;
     fn path(&mut self, name: &str, path: &Path) -> Result<Candidate>;
     fn git(
@@ -110,6 +149,10 @@ struct PubGrubProvider<'a, P: Provider> {
     chosen: RefCell<BTreeMap<(String, Version), Candidate>>,
     root_deps: RefCell<DependencyConstraints<String, Ranges<Version>>>,
     locked: LockedPackages,
+    /// Hosted (name, source) pairs already queued for or offered to prefetch.
+    prefetched: RefCell<std::collections::BTreeSet<(String, Option<String>)>>,
+    /// Newly registered hosted sources awaiting a batch fetch.
+    pending_prefetch: RefCell<Vec<(String, Option<String>)>>,
 }
 
 impl<'a, P: Provider> PubGrubProvider<'a, P> {
@@ -125,7 +168,18 @@ impl<'a, P: Provider> PubGrubProvider<'a, P> {
             deps.push(self.register(name, dep, Some(&self.root_dir), true)?);
         }
         *self.root_deps.borrow_mut() = DependencyConstraints::from_iter(deps);
+        self.prefetch_hosted();
         Ok(())
+    }
+
+    /// Batch-fetch the metadata of newly discovered hosted packages, so
+    /// `ensure_candidates` does not pay one round-trip per dependency. Only
+    /// the pending batch is sent; the source map is never rescanned.
+    fn prefetch_hosted(&self) {
+        let batch = std::mem::take(&mut *self.pending_prefetch.borrow_mut());
+        if !batch.is_empty() {
+            self.provider.borrow_mut().prefetch(&batch);
+        }
     }
 
     fn register(
@@ -162,6 +216,14 @@ impl<'a, P: Provider> PubGrubProvider<'a, P> {
             // The root's source wins; make this version unavailable so the
             // solver backtracks to one that agrees with the root.
             return Ok((name.to_string(), Ranges::empty()));
+        }
+        // Queue hosted metadata for the next batch, keyed by source so a
+        // backtracked host still gets fetched.
+        if let Source::Hosted { url } = &source {
+            let key = (name.to_string(), url.clone());
+            if self.prefetched.borrow_mut().insert(key.clone()) {
+                self.pending_prefetch.borrow_mut().push(key);
+            }
         }
         // For transitive-only choices the latest registration wins, so a
         // source recorded by a rejected version cannot poison a later one.
@@ -221,16 +283,22 @@ impl<'a, P: Provider> PubGrubProvider<'a, P> {
                         .version
                         .clone()
                         .unwrap_or(Version::new(0, 0, 0)),
-                    pubspec: package.pubspec.clone(),
+                    pubspec: CandidatePubspec::ready(package.pubspec.clone()),
                     source: source.clone(),
                     dir: Some(package.root.clone()),
                     archive_url: None,
                     archive_sha256: None,
                     retracted: false,
                     resolved_ref: None,
+                    sdk_compatible: false,
                 }]
             }
         };
+        // Evaluate SDK compatibility once; selection consults it repeatedly.
+        for candidate in &mut candidates {
+            let (sdk, flutter) = candidate.pubspec.environment();
+            candidate.sdk_compatible = self.sdk.supports_constraints(sdk, flutter);
+        }
         // Stable versions first (highest to lowest), then pre-releases (highest to lowest).
         candidates.sort_by(|a, b| {
             a.version
@@ -269,9 +337,8 @@ impl<'a, P: Provider> PubGrubProvider<'a, P> {
             return Ok(None);
         };
 
-        let locked_compatible = |candidate: &Candidate| {
-            range.contains(&candidate.version) && self.sdk.supports(&candidate.pubspec)
-        };
+        let locked_compatible =
+            |candidate: &Candidate| range.contains(&candidate.version) && candidate.sdk_compatible;
 
         if let Some(locked) = self.locked.versions.get(name)
             && let Some(candidate) = ordered
@@ -311,9 +378,25 @@ impl<'a, P: Provider> PubGrubProvider<'a, P> {
             return Ok(Dependencies::Available(self.root_deps.borrow().clone()));
         }
         let candidate = self.candidate_for(name, version)?;
+        let pubspec = match candidate.pubspec.parse() {
+            Ok(pubspec) => pubspec,
+            Err(error) => {
+                // Let PubGrub backtrack to another version instead of failing.
+                return Ok(Dependencies::Unavailable(format!(
+                    "invalid pubspec for `{name} {version}`: {error:#}"
+                )));
+            }
+        };
         let mut deps = Vec::new();
-        for (dep_name, dep) in &candidate.pubspec.dependencies {
-            deps.push(self.register(dep_name, dep, candidate.dir.as_deref(), false)?);
+        let mut unsatisfiable = false;
+        for (dep_name, dep) in &pubspec.dependencies {
+            let (dep_name, range) = self.register(dep_name, dep, candidate.dir.as_deref(), false)?;
+            unsatisfiable |= range.is_empty();
+            deps.push((dep_name, range));
+        }
+        // Don't wait on metadata for a version PubGrub will reject anyway.
+        if !unsatisfiable {
+            self.prefetch_hosted();
         }
         Ok(Dependencies::Available(DependencyConstraints::from_iter(
             deps,
@@ -340,7 +423,7 @@ impl<'a, P: Provider> PubGrubProvider<'a, P> {
                         .iter()
                         .filter(|candidate| {
                             range.contains(&candidate.version)
-                                && self.sdk.supports(&candidate.pubspec)
+                                && candidate.sdk_compatible
                                 && (!candidate.retracted
                                     || locked == Some(&candidate.version)
                                     || range == &Ranges::singleton(candidate.version.clone()))
@@ -428,6 +511,8 @@ impl<'a, P: Provider> Resolver<'a, P> {
             chosen: RefCell::new(BTreeMap::new()),
             root_deps: RefCell::new(DependencyConstraints::default()),
             locked: self.locked.clone(),
+            prefetched: RefCell::new(std::collections::BTreeSet::new()),
+            pending_prefetch: RefCell::new(Vec::new()),
         };
         graph.prepare_root()?;
 
@@ -488,7 +573,7 @@ fn collect_resolved_packages<P: Provider>(
                 name: name.clone(),
                 version,
                 source: candidate.source,
-                pubspec: candidate.pubspec,
+                pubspec: candidate.pubspec.parse()?,
                 label,
                 dir: candidate.dir,
                 archive_url: candidate.archive_url,
@@ -549,7 +634,7 @@ pub fn check_root_environment(sdk: &Sdk, root: &Pubspec) -> Result<()> {
             Some(version) => {
                 bail!("this package requires Flutter {effective}, but the current SDK is {version}")
             }
-            None if !sdk.packages.is_empty() => {}
+            None if sdk.has_loadable_packages() => {}
             None => {
                 bail!("this package requires Flutter {effective}, but no Flutter SDK was found")
             }
@@ -706,13 +791,14 @@ mod tests {
                         let text = format!("name: {name}\nversion: {version}\n{environment}{yaml}");
                         Candidate {
                             version: Version::parse(version).unwrap(),
-                            pubspec: Pubspec::parse(&text).unwrap(),
+                            pubspec: CandidatePubspec::ready(Pubspec::parse(&text).unwrap()),
                             source: Source::Hosted { url: None },
                             dir: None,
                             archive_url: None,
                             archive_sha256: None,
                             retracted: false,
                             resolved_ref: None,
+                            sdk_compatible: true,
                         }
                     })
                     .collect();
@@ -1019,10 +1105,12 @@ mod tests {
             fn hosted(&mut self, name: &str, host: Option<&str>) -> Result<Vec<Candidate>> {
                 let make = |version: &str, yaml: &str, host: Option<&str>| Candidate {
                     version: Version::parse(version).unwrap(),
-                    pubspec: Pubspec::parse(&format!(
-                        "name: {name}\nversion: {version}\nenvironment:\n  sdk: ^3.0.0\n{yaml}"
-                    ))
-                    .unwrap(),
+                    pubspec: CandidatePubspec::ready(
+                        Pubspec::parse(&format!(
+                            "name: {name}\nversion: {version}\nenvironment:\n  sdk: ^3.0.0\n{yaml}"
+                        ))
+                        .unwrap(),
+                    ),
                     source: Source::Hosted {
                         url: host.map(str::to_string),
                     },
@@ -1031,6 +1119,7 @@ mod tests {
                     archive_sha256: None,
                     retracted: false,
                     resolved_ref: None,
+                    sdk_compatible: true,
                 };
                 Ok(match (name, host) {
                     ("a", None) => vec![
@@ -1100,10 +1189,12 @@ mod tests {
                 self.seen_refs.push(reference.map(str::to_string));
                 Ok(Candidate {
                     version: Version::new(1, 0, 0),
-                    pubspec: Pubspec::parse(&format!(
-                        "name: {name}\nversion: 1.0.0\nenvironment:\n  sdk: ^3.0.0\n"
-                    ))
-                    .unwrap(),
+                    pubspec: CandidatePubspec::ready(
+                        Pubspec::parse(&format!(
+                            "name: {name}\nversion: 1.0.0\nenvironment:\n  sdk: ^3.0.0\n"
+                        ))
+                        .unwrap(),
+                    ),
                     source: Source::Git {
                         url: url.into(),
                         reference: reference.map(str::to_string),
@@ -1114,6 +1205,7 @@ mod tests {
                     archive_sha256: None,
                     retracted: false,
                     resolved_ref: reference.map(str::to_string),
+                    sdk_compatible: true,
                 })
             }
         }

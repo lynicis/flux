@@ -6,6 +6,7 @@ mod install;
 pub use inspect::{deps, info, outdated, search};
 pub use install::{add, get, remove, upgrade};
 
+use crate::MAX_CONCURRENT_REQUESTS;
 use crate::cache::{self, Cache};
 use crate::lockfile::{LockSource, LockedPackage, Lockfile};
 use crate::provider::NetworkProvider;
@@ -18,8 +19,6 @@ use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-const MAX_CONCURRENT_REQUESTS: usize = 8;
 
 pub struct Project {
     pub dir: PathBuf,
@@ -38,7 +37,8 @@ impl Project {
         let sdk = Sdk::detect()?;
         let http = SharedHttp::default();
         let cache = Cache::new_with_http(offline, http.clone())?;
-        let client = Client::with_http(offline, http);
+        let client =
+            Client::with_http_and_root(offline, http, crate::pubdev::default_metadata_cache());
         let lock = Lockfile::load(&dir.join("pubspec.lock"))?;
         if verbose {
             eprintln!("flux {}", env!("CARGO_PKG_VERSION"));
@@ -74,6 +74,21 @@ impl Project {
     }
 
     pub(crate) fn resolve(&self, pubspec: &Pubspec, locked: LockedPackages) -> Result<Resolution> {
+        // The lockfile names most of the graph, so fetch it in one parallel
+        // batch before PubGrub walks dependencies one package at a time.
+        if let Some(lock) = &self.lock {
+            let hosted = lock
+                .packages
+                .iter()
+                .filter_map(|(name, entry)| match &entry.source {
+                    LockSource::Hosted { url, .. } => {
+                        Some((name.clone(), crate::pubdev::normalize_host(Some(url))))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            self.client.prefetch(&hosted);
+        }
         let mut provider = NetworkProvider::new(&self.client, &self.cache);
         let mut resolver = Resolver::new(&mut provider, &self.sdk, self.dir.clone(), locked);
         resolver.resolve(pubspec)
@@ -270,11 +285,14 @@ pub(crate) mod test_helpers {
     pub(crate) fn version_info(ver: &str, retracted: bool) -> VersionInfo {
         VersionInfo {
             version: Version::parse(ver).unwrap(),
-            pubspec: serde_json::json!({
-                "name": "demo",
-                "version": ver,
-                "environment": { "sdk": "^3.0.0" }
-            }),
+            lazy: std::sync::Arc::new(
+                crate::pubdev::LazyPubspec::from_json(serde_json::json!({
+                    "name": "demo",
+                    "version": ver,
+                    "environment": { "sdk": "^3.0.0" }
+                }))
+                .unwrap(),
+            ),
             archive_url: format!("https://pub.dev/api/archives/demo-{ver}.tar.gz"),
             archive_sha256: None,
             retracted,

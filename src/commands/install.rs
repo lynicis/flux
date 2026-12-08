@@ -2,7 +2,7 @@
 
 use super::{Project, lock_entry_dir, parallel_map};
 use crate::cache::{self, Cache};
-use crate::lockfile::{LockSource, Lockfile};
+use crate::lockfile::{LockSource, LockedPackage, Lockfile};
 use crate::package_config;
 use crate::pubdev::normalize_host;
 use crate::pubspec::{self, DepKind, Pubspec, Source};
@@ -12,7 +12,7 @@ use crate::resolver::{
 };
 use crate::version::VersionConstraint;
 use anyhow::{Context, Result, bail};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 struct Plan {
@@ -40,11 +40,11 @@ fn apply(
         return Ok(());
     }
 
-    let missing = count_missing_hosted(&project.cache, &plan.resolution);
-    if missing > 0 {
+    let missing = missing_hosted(&project.cache, &plan.resolution);
+    if !missing.is_empty() {
         println!("Downloading packages...");
+        materialize(&project.cache, &missing)?;
     }
-    materialize(&project.cache, &plan.resolution)?;
 
     if let Some(text) = new_text {
         cache::atomic_write(&project.dir.join("pubspec.yaml"), text)
@@ -56,32 +56,29 @@ fn apply(
     Ok(())
 }
 
-fn count_missing_hosted(cache: &Cache, resolution: &Resolution) -> usize {
+/// Hosted packages in `resolution` whose contents are not in the cache yet.
+fn missing_hosted<'a>(
+    cache: &Cache,
+    resolution: &'a Resolution,
+) -> Vec<(&'a ResolvedPackage, Option<&'a str>)> {
     resolution
         .packages
         .values()
         .filter_map(|package| match &package.source {
-            Source::Hosted { url } => Some((package, url)),
+            Source::Hosted { url } => {
+                let host = url.as_deref();
+                cache
+                    .hosted_cached(&package.name, &package.version.to_string(), host)
+                    .is_none()
+                    .then_some((package, host))
+            }
             _ => None,
         })
-        .filter(|(package, host)| {
-            cache
-                .hosted_cached(&package.name, &package.version.to_string(), host.as_deref())
-                .is_none()
-        })
-        .count()
+        .collect()
 }
 
-fn materialize(cache: &Cache, resolution: &Resolution) -> Result<()> {
-    let hosted: Vec<(&ResolvedPackage, Option<&str>)> = resolution
-        .packages
-        .values()
-        .filter_map(|package| match &package.source {
-            Source::Hosted { url } => Some((package, url.as_deref())),
-            _ => None,
-        })
-        .collect();
-    parallel_map(&hosted, |(package, host)| {
+fn materialize(cache: &Cache, hosted: &[(&ResolvedPackage, Option<&str>)]) -> Result<()> {
+    parallel_map(hosted, |(package, host)| {
         let url = package
             .archive_url
             .as_deref()
@@ -132,6 +129,20 @@ pub fn get(dir: Option<&Path>, offline: bool, dry_run: bool, verbose: bool) -> R
         check_root_environment(&project.sdk, &project.pubspec)?;
         verify_lock_satisfies_pubspec(&project.dir, &project.pubspec, lock)?;
         let resolution = resolution_from_lock(&project, lock)?;
+        if !lock_resolution_valid(&project, &project.pubspec, lock, &resolution) {
+            bail!("pubspec.lock is out of date; run `flux get` online");
+        }
+        if dry_run {
+            println!("Dry run: no files were changed.");
+            return Ok(());
+        }
+        package_config::write(&project.dir, &project.pubspec, &resolution, &project.cache)?;
+        println!("Got dependencies!");
+        return Ok(());
+    }
+    // The common case: `pubspec.lock` already satisfies the manifest. Skip
+    // PubGrub and pub.dev entirely and hydrate from the local cache.
+    if let Some(resolution) = lock_fast_path(&project, dry_run)? {
         if dry_run {
             println!("Dry run: no files were changed.");
             return Ok(());
@@ -144,6 +155,152 @@ pub fn get(dir: Option<&Path>, offline: bool, dry_run: bool, verbose: bool) -> R
     let locked = project.locked_packages();
     let plan = plan(&project, &project.pubspec, locked)?;
     apply(&project, &plan, None, &project.pubspec, dry_run)
+}
+
+/// Satisfy the manifest from `pubspec.lock` without resolving anything, when
+/// the lock is complete and every package is (or can be fetched into) the
+/// cache. Returns `None` when full resolution is required.
+fn lock_fast_path(project: &Project, dry_run: bool) -> Result<Option<Resolution>> {
+    let Some(lock) = project.lock.as_ref() else {
+        return Ok(None);
+    };
+    check_root_environment(&project.sdk, &project.pubspec)?;
+    // Direct dependencies must agree with the lock before any download.
+    if verify_lock_satisfies_pubspec(&project.dir, &project.pubspec, lock).is_err() {
+        return Ok(None);
+    }
+    let missing = missing_archives(project, lock);
+    if !missing.is_empty() && (dry_run || download_archives(project, &missing).is_err()) {
+        // Let full resolution report (and recover from) a stale lock.
+        return Ok(None);
+    }
+    let Ok(resolution) = resolution_from_lock(project, lock) else {
+        return Ok(None);
+    };
+    if !lock_resolution_valid(project, &project.pubspec, lock, &resolution) {
+        return Ok(None);
+    }
+    Ok(Some(resolution))
+}
+
+/// A hosted archive the lock pins but the cache lacks.
+struct MissingArchive {
+    name: String,
+    version: String,
+    host: Option<String>,
+    archive_url: String,
+    sha256: Option<String>,
+}
+
+fn missing_archives(project: &Project, lock: &Lockfile) -> Vec<MissingArchive> {
+    lock.packages
+        .values()
+        .filter_map(|entry| match &entry.source {
+            LockSource::Hosted { url, sha256, .. } => {
+                let host = normalize_host(Some(url));
+                let version = entry.version.to_string();
+                if project
+                    .cache
+                    .hosted_cached(&entry.name, &version, host.as_deref())
+                    .is_some()
+                {
+                    return None;
+                }
+                // pub's canonical archive URL; the lock's sha256 verifies it.
+                let base = host.as_deref().unwrap_or(crate::pubdev::DEFAULT_HOST);
+                Some(MissingArchive {
+                    name: entry.name.clone(),
+                    archive_url: format!("{base}/api/archives/{}-{version}.tar.gz", entry.name),
+                    version,
+                    host,
+                    sha256: sha256.clone(),
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn download_archives(project: &Project, missing: &[MissingArchive]) -> Result<()> {
+    println!("Downloading packages...");
+    parallel_map(missing, |missing| {
+        project
+            .cache
+            .ensure_hosted(
+                &missing.name,
+                &missing.version,
+                missing.host.as_deref(),
+                &missing.archive_url,
+                missing.sha256.as_deref(),
+            )
+            .map(|_| ())
+    })?;
+    Ok(())
+}
+
+/// Re-check the whole lockfile-derived graph: every edge's constraint, source,
+/// SDK support, path pubspec version, and that no lock entries are orphaned.
+fn lock_resolution_valid(
+    project: &Project,
+    root: &Pubspec,
+    lock: &Lockfile,
+    resolution: &Resolution,
+) -> bool {
+    let overrides = &root.dependency_overrides;
+    let mut visited = BTreeSet::new();
+    let mut stack: Vec<String> = Vec::new();
+    for (name, dep) in root.dependencies.iter().chain(root.dev_dependencies.iter()) {
+        if !lock_edge_ok(project, overrides, name, dep, lock) {
+            return false;
+        }
+        stack.push(name.clone());
+    }
+    while let Some(name) = stack.pop() {
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        let Some(package) = resolution.packages.get(&name) else {
+            return false;
+        };
+        if !project.sdk.supports(&package.pubspec) {
+            return false;
+        }
+        // A path or SDK package's pubspec version must still match its lock
+        // entry; otherwise the lock is stale.
+        if matches!(&package.source, Source::Path { .. } | Source::Sdk { .. })
+            && package
+                .pubspec
+                .version
+                .as_ref()
+                .is_some_and(|version| version != &package.version)
+        {
+            return false;
+        }
+        for (dep_name, dep) in &package.pubspec.dependencies {
+            if !lock_edge_ok(project, overrides, dep_name, dep, lock) {
+                return false;
+            }
+            stack.push(dep_name.clone());
+        }
+    }
+    // Removed direct dependencies leave orphans; the lock must describe
+    // exactly the reachable graph.
+    lock.packages.len() == visited.len() && lock.packages.keys().all(|name| visited.contains(name))
+}
+
+fn lock_edge_ok(
+    project: &Project,
+    overrides: &BTreeMap<String, crate::pubspec::Dependency>,
+    name: &str,
+    dep: &crate::pubspec::Dependency,
+    lock: &Lockfile,
+) -> bool {
+    let effective = overrides.get(name).unwrap_or(dep);
+    let Some(entry) = lock.packages.get(name) else {
+        return false;
+    };
+    effective.constraint.allows(&entry.version)
+        && same_lock_source(&project.dir, &effective.source, &entry.source)
 }
 
 fn verify_lock_satisfies_pubspec(
@@ -160,6 +317,16 @@ fn verify_lock_satisfies_pubspec(
             if !effective.constraint.allows(&entry.version)
                 || !same_lock_source(project_dir, &effective.source, &entry.source)
             {
+                bail!("pubspec.lock is out of date for `{name}`; run `flux get` online");
+            }
+            let expected = if pubspec.dependency_overrides.contains_key(name) {
+                DepKind::Override.lock_label()
+            } else if pubspec.dependencies.contains_key(name) {
+                DepKind::Main.lock_label()
+            } else {
+                DepKind::Dev.lock_label()
+            };
+            if entry.dependency.as_deref() != Some(expected) {
                 bail!("pubspec.lock is out of date for `{name}`; run `flux get` online");
             }
         }
@@ -216,8 +383,10 @@ fn same_lock_source(project_dir: &Path, source: &Source, locked: &LockSource) ->
 }
 
 fn resolution_from_lock(project: &Project, lock: &Lockfile) -> Result<Resolution> {
-    let mut packages = BTreeMap::new();
-    for (name, entry) in &lock.packages {
+    // Only `environment.sdk` (for package_config) comes from these pubspecs, so
+    // parse them in parallel; a large lockfile is mostly file reads.
+    let entries: Vec<(&String, &LockedPackage)> = lock.packages.iter().collect();
+    let resolved = parallel_map(&entries, |(name, entry)| {
         let dir = lock_entry_dir(project, name, entry)?;
         let (source, pubspec) = match &entry.source {
             LockSource::Hosted { url, .. } => {
@@ -270,10 +439,10 @@ fn resolution_from_lock(project: &Project, lock: &Lockfile) -> Result<Resolution
                 bail!("unsupported lock source `{source}` for `{name}`")
             }
         };
-        packages.insert(
-            name.clone(),
+        Ok((
+            name.to_string(),
             ResolvedPackage {
-                name: name.clone(),
+                name: name.to_string(),
                 version: entry.version.clone(),
                 source,
                 pubspec,
@@ -289,10 +458,10 @@ fn resolution_from_lock(project: &Project, lock: &Lockfile) -> Result<Resolution
                     _ => None,
                 },
             },
-        );
-    }
+        ))
+    })?;
     Ok(Resolution {
-        packages,
+        packages: resolved.into_iter().collect(),
         sdks: ResolvedSdks {
             dart: lock.sdks.get("dart").cloned(),
             flutter: lock.sdks.get("flutter").cloned(),
@@ -424,6 +593,128 @@ mod tests {
     use crate::lockfile::LockedPackage;
     use crate::version::Version;
 
+    fn hosted_lock_entry(name: &str, version: &str) -> LockedPackage {
+        LockedPackage {
+            name: name.into(),
+            version: Version::parse(version).unwrap(),
+            dependency: Some("direct main".into()),
+            source: LockSource::Hosted {
+                name: name.into(),
+                url: "https://pub.dev".into(),
+                sha256: Some("deadbeef".into()),
+            },
+        }
+    }
+
+    fn cache_hosted(project_root: &Path, name: &str, version: &str, body: &str) {
+        let dir = project_root.join(format!(".pub_cache/hosted/pub.dev/{name}-{version}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pubspec.yaml"), body).unwrap();
+    }
+
+    #[test]
+    fn lock_fast_path_hydrates_a_complete_lock_without_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        cache_hosted(
+            root,
+            "http",
+            "1.2.0",
+            "name: http\nversion: 1.2.0\nenvironment:\n  sdk: '>=3.0.0 <4.0.0'\ndependencies:\n  meta: ^1.0.0\n",
+        );
+        cache_hosted(
+            root,
+            "meta",
+            "1.5.0",
+            "name: meta\nversion: 1.5.0\nenvironment:\n  sdk: '>=3.0.0 <4.0.0'\n",
+        );
+        let local = root.join("local_pkg");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(
+            local.join("pubspec.yaml"),
+            "name: local_pkg\nversion: 0.1.0\nenvironment:\n  sdk: '>=3.0.0 <4.0.0'\n",
+        )
+        .unwrap();
+
+        let mut lock = Lockfile::default();
+        lock.packages
+            .insert("http".into(), hosted_lock_entry("http", "1.2.0"));
+        lock.packages
+            .insert("meta".into(), hosted_lock_entry("meta", "1.5.0"));
+        lock.packages.insert(
+            "local_pkg".into(),
+            LockedPackage {
+                name: "local_pkg".into(),
+                version: Version::new(0, 1, 0),
+                dependency: Some("direct main".into()),
+                source: LockSource::Path {
+                    path: "local_pkg".into(),
+                    relative: true,
+                },
+            },
+        );
+
+        let project = fake_project(
+            root,
+            "name: app\nenvironment:\n  sdk: '>=3.0.0 <4.0.0'\ndependencies:\n  http: ^1.0.0\n  local_pkg:\n    path: local_pkg\n",
+            Some(lock.clone()),
+        );
+        let resolution = lock_fast_path(&project, false).unwrap().unwrap();
+        assert_eq!(resolution.packages.len(), 3);
+
+        // Removing a transitive entry makes the lock incomplete.
+        let mut broken = lock.clone();
+        broken.packages.remove("meta");
+        let project = fake_project(
+            root,
+            "name: app\nenvironment:\n  sdk: '>=3.0.0 <4.0.0'\ndependencies:\n  http: ^1.0.0\n  local_pkg:\n    path: local_pkg\n",
+            Some(broken),
+        );
+        assert!(lock_fast_path(&project, false).unwrap().is_none());
+
+        // An orphaned lock entry (a removed dependency) is stale too.
+        let mut orphan = lock.clone();
+        orphan
+            .packages
+            .insert("stale".into(), hosted_lock_entry("stale", "9.9.9"));
+        let project = fake_project(
+            root,
+            "name: app\nenvironment:\n  sdk: '>=3.0.0 <4.0.0'\ndependencies:\n  http: ^1.0.0\n  local_pkg:\n    path: local_pkg\n",
+            Some(orphan),
+        );
+        assert!(lock_fast_path(&project, false).unwrap().is_none());
+    }
+
+    #[test]
+    fn lock_fast_path_rejects_transitive_constraint_violations() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        cache_hosted(
+            root,
+            "http",
+            "1.2.0",
+            "name: http\nversion: 1.2.0\nenvironment:\n  sdk: '>=3.0.0 <4.0.0'\ndependencies:\n  meta: ^1.6.0\n",
+        );
+        cache_hosted(
+            root,
+            "meta",
+            "1.5.0",
+            "name: meta\nversion: 1.5.0\nenvironment:\n  sdk: '>=3.0.0 <4.0.0'\n",
+        );
+        let mut lock = Lockfile::default();
+        lock.packages
+            .insert("http".into(), hosted_lock_entry("http", "1.2.0"));
+        lock.packages
+            .insert("meta".into(), hosted_lock_entry("meta", "1.5.0"));
+        let project = fake_project(
+            root,
+            "name: app\nenvironment:\n  sdk: '>=3.0.0 <4.0.0'\ndependencies:\n  http: ^1.0.0\n",
+            Some(lock),
+        );
+        // http requires meta ^1.6.0 but the lock pins 1.5.0.
+        assert!(lock_fast_path(&project, false).unwrap().is_none());
+    }
+
     #[test]
     fn parses_package_specs() {
         assert_eq!(parse_package_spec("http").unwrap(), ("http".into(), None));
@@ -478,6 +769,11 @@ mod tests {
             },
         );
         assert!(verify_lock_satisfies_pubspec(dir.path(), &pubspec, &lock).is_ok());
+
+        // A direct dependency moving to dev_dependencies must invalidate the lock.
+        lock.packages.get_mut("local_pkg").unwrap().dependency = Some("direct dev".into());
+        assert!(verify_lock_satisfies_pubspec(dir.path(), &pubspec, &lock).is_err());
+        lock.packages.get_mut("local_pkg").unwrap().dependency = Some("direct main".into());
 
         // Switching hosted URL must be detected as stale.
         lock.packages.get_mut("http").unwrap().source = LockSource::Hosted {

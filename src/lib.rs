@@ -1,3 +1,6 @@
+/// Upper bound on concurrent network requests (metadata and archives).
+pub(crate) const MAX_CONCURRENT_REQUESTS: usize = 16;
+
 pub mod cache;
 pub mod commands;
 pub mod lockfile;

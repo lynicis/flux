@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+
+- `flux get` takes a lockfile fast path: a complete `pubspec.lock` that
+  satisfies `pubspec.yaml` (including transitive constraints, sources, SDK
+  support, and `path:` pubspecs) is hydrated from the cache without resolving
+  or contacting pub.dev, and only missing archives are downloaded.
+- Package metadata is fetched concurrently: the lockfile's packages are
+  prefetched up front and each resolution wave prefetches its newly discovered
+  hosted dependencies.
+- Metadata is cached on disk (`$XDG_CACHE_HOME/flux` or the platform cache dir)
+  and revalidated with `ETag` / `If-None-Match`.
+- Hosted pubspecs are parsed lazily and only for selected versions, SDK
+  compatibility is computed once per candidate, and archives stream through
+  SHA-256 into gunzip instead of buffering in memory.
+- HTTP/2 and Brotli are enabled, decompression uses the `zlib-rs` backend, and
+  up to 16 requests run concurrently.
+- Git dependencies resolve their ref via `git ls-remote` to reuse cached
+  checkouts, shallow-clone branches and tags, and clone a monorepo once.
+- Flutter SDK packages are discovered without parsing every pubspec up front,
+  cached lockfile pubspecs are read in parallel, and unchanged `pubspec.lock`
+  files are no longer rewritten.
+
 ## [0.1.0] - Unreleased
 
 Initial pre-release. Expect breaking changes before 1.0.
