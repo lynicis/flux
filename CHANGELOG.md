@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-09
+
+### Fixed
+
+- Debian/Ubuntu packaging now includes vendored dependencies and `.cargo/config.toml`
+  in the source tarball, fixing Launchpad builds that failed with
+  `failed to open file vendor/anyhow/Cargo.toml.orig`.
+
 ## [0.1.3] - 2026-12-08
 
 ### Added

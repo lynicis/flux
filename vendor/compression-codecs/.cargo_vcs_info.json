@@ -1,0 +1,6 @@
+{
+  "git": {
+    "sha1": "72f6cd09781c5000b3b784eff546c0b1027b40fd"
+  },
+  "path_in_vcs": "crates/compression-codecs"
+}
