@@ -123,6 +123,9 @@ jobs:
           key: package
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: cargo package --locked
+      - name: Remove vendor override for publish
+        if: env.CARGO_REGISTRY_TOKEN != ''
+        run: rm -f .cargo/config.toml
       - name: cargo publish --dry-run
         if: env.CARGO_REGISTRY_TOKEN != ''
         run: cargo publish --dry-run --locked
