@@ -4,6 +4,7 @@ on:
   push:
     branches: [master]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -16,15 +17,257 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
-    name: fmt, clippy, test
+  lint:
+    name: fmt + clippy
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --locked -- -D warnings
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    env:
+      NO_PROXY: 127.0.0.1,localhost
+      no_proxy: 127.0.0.1,localhost
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Loopback preflight
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import socket
+          s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(1)
+          c = socket.create_connection(s.getsockname(), timeout=5); s.accept()
+          c.close(); s.close(); print("loopback ok")
+          PY
       - run: cargo test --all-targets --locked
+
+  msrv:
+    name: msrv (1.92.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.92.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-1.92.0
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - run: cargo check --all-targets --locked
+
+  docs:
+    name: rustdoc
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: rustdoc
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - run: cargo doc --no-deps --locked
+
+  deny:
+    name: deny (${{ matrix.checks }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        checks:
+          - advisories
+          - bans licenses sources
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          command-arguments: ${{ matrix.checks }}
+          rust-version: "1.92.0"
+          log-level: warn
+
+  package:
+    name: package + publish dry-run
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: package
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - run: cargo package --locked
+      - name: cargo publish --dry-run
+        if: env.CARGO_REGISTRY_TOKEN != ''
+        run: cargo publish --dry-run --locked
+      - name: Vendored offline build (Debian / Launchpad path)
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/flux-vendor"
+          mkdir -p "$stage"
+          git archive HEAD | tar -x -C "$stage"
+          cd "$stage"
+          mkdir -p .cargo
+          cargo vendor --locked vendor > .cargo/config.toml
+          cargo build --release --offline --locked
+          cargo test  --release --offline --locked
+
+  benchmark:
+    name: benchmark (advisory, base vs head)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    env:
+      CARGO_TERM_COLOR: never
+      FLUX_BENCHMARK_RUNS: "5"
+      FLUTTER_SUPPRESS_ANALYTICS: "true"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Decide whether the benchmark is relevant
+        id: gate
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BASE:-}" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            BASE="$(git rev-parse HEAD~1 2>/dev/null || true)"
+          fi
+          echo "base=${BASE:-}" >> "$GITHUB_OUTPUT"
+          if [ -z "${BASE:-}" ]; then
+            { echo "run=true"; echo "reason=no base commit resolvable"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git diff --name-only "$BASE" "$HEAD" -- \
+               src tests Cargo.toml Cargo.lock .github/workflows/ci.yml | grep -q .; then
+            { echo "run=true";  echo "reason=relevant paths changed"; } >> "$GITHUB_OUTPUT"
+          else
+            { echo "run=false"; echo "reason=no relevant paths changed"; } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Flutter
+        if: steps.gate.outputs.run == 'true'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.50.2
+          cache: true
+          pub-cache: true
+
+      - name: Prepare base worktree + prove benchmark integrity
+        if: steps.gate.outputs.run == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="${{ steps.gate.outputs.base }}"
+          git worktree add --detach "$RUNNER_TEMP/flux-base" "$BASE"
+          {
+            echo "### Benchmark integrity"
+            echo
+            echo '```'
+            git diff --stat "$BASE" "${{ github.sha }}" -- \
+              tests/benchmark.rs tests/fixtures/benchmark Cargo.toml
+            echo '```'
+            if git diff --quiet "$BASE" "${{ github.sha }}" -- \
+                 tests/benchmark.rs tests/fixtures/benchmark; then
+              echo "- \`tests/benchmark.rs\` + fixtures: **unchanged**"
+            else
+              echo "- \`tests/benchmark.rs\` + fixtures: **CHANGED** — expected only if this PR edits the benchmark on purpose"
+            fi
+            if git diff "$BASE" "${{ github.sha }}" -- Cargo.toml \
+                 | grep -qE '^\+.*(profile|lto|codegen-units|opt-level|panic|debug|instrument|strip)'; then
+              echo "- \`[profile.release]\`: **TOUCHED**"
+            else
+              echo "- \`[profile.release]\`: **untouched**"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build and measure (warmup + ABAB)
+        if: steps.gate.outputs.run == 'true'
+        shell: bash
+        run: |
+          set -uo pipefail
+          HEAD_TREE="$GITHUB_WORKSPACE"
+          BASE_TREE="$RUNNER_TEMP/flux-base"
+          SHARED_XDG="$RUNNER_TEMP/xdg-shared"
+          mkdir -p "$SHARED_XDG"
+
+          measure() {
+            local label="$1" tree="$2" tgt="$3" rc=0
+            if [ ! -f "$tree/tests/benchmark.rs" ]; then
+              echo "SKIP: no tests/benchmark.rs at this commit" > "$RUNNER_TEMP/$label.out"
+              echo 99 > "$RUNNER_TEMP/$label.rc"; return 0
+            fi
+            ( cd "$tree" \
+              && CARGO_TARGET_DIR="$tgt" XDG_CACHE_HOME="$SHARED_XDG" CARGO_INCREMENTAL=0 \
+                 cargo test --release --locked --test benchmark -- --ignored --nocapture
+            ) > "$RUNNER_TEMP/$label.out" 2>&1 || rc=$?
+            echo "$rc" > "$RUNNER_TEMP/$label.rc"
+            echo "== $label (exit $rc) =="; tail -n 15 "$RUNNER_TEMP/$label.out"
+          }
+
+          measure warm  "$HEAD_TREE" "$RUNNER_TEMP/target-head"
+          measure base1 "$BASE_TREE" "$RUNNER_TEMP/target-base"
+          measure head1 "$HEAD_TREE" "$RUNNER_TEMP/target-head"
+          measure base2 "$BASE_TREE" "$RUNNER_TEMP/target-base"
+          measure head2 "$HEAD_TREE" "$RUNNER_TEMP/target-head"
+          exit 0
+
+      - name: Summarise (advisory — never fails)
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+          {
+            echo "## Benchmark: base vs head"
+            echo
+            echo "_Advisory only. This job never blocks a PR and is not a required check._"
+            echo
+            echo "- Flutter: \`$(flutter --version 2>/dev/null | head -1)\`"
+            echo "- Runner: \`$RUNNER_OS/$RUNNER_ARCH\`, \`$(nproc)\` cores — absolute numbers are **not** comparable to the README's Apple Silicon table"
+            echo "- Base: \`${{ steps.gate.outputs.base }}\` · Head: \`${{ github.sha }}\`"
+            echo "- \`FLUX_BENCHMARK_RUNS=$FLUX_BENCHMARK_RUNS\`, median of N, 2 warmups per pass, 1 discarded warmup pass + ABAB"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "${{ steps.gate.outputs.run }}" != "true" ]; then
+            echo "_Skipped: ${{ steps.gate.outputs.reason }}._" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          bash "$GITHUB_WORKSPACE/.github/scripts/bench-compare.sh" \
+            "$RUNNER_TEMP/base1.out" "$RUNNER_TEMP/base2.out" \
+            "$RUNNER_TEMP/head1.out" "$RUNNER_TEMP/head2.out" \
+            >> "$GITHUB_STEP_SUMMARY" || true
+          exit 0

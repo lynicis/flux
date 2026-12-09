@@ -1,0 +1,61 @@
+# cargo-deny configuration for flux-pm.
+# Docs: https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+# flux ships Linux, macOS and Windows binaries, so every platform-specific
+# crate must be licence-checked too.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+all-features = true
+
+[advisories]
+unmaintained = "all"
+unsound = "all"
+ignore = []
+
+[licenses]
+# Derived from Cargo.lock. Reconcile against `cargo deny check licenses` if
+# dependencies change.
+confidence-threshold = 0.93
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",  # rustix
+    "ISC",                             # ring (Apache-2.0 AND ISC), untrusted, rustls-webpki
+    "BSD-3-Clause",                    # subtle, alloc-stdlib, alloc-no-stdlib, brotli (AND MIT)
+    "Unicode-3.0",                     # 18 icu4x crates; unicode-ident is (MIT OR Apache-2.0) AND Unicode-3.0
+    "Zlib",                            # zlib-rs, tinyvec, miniz_oxide
+    "0BSD",                            # adler2
+    "BSL-1.0",                         # ryu (Apache-2.0 OR BSL-1.0)
+    "Unlicense",                       # memchr (Unlicense OR MIT)
+    "CDLA-Permissive-2.0",             # webpki-roots
+    "MPL-2.0",                         # pubgrub (direct dep), version-ranges
+]
+# Deliberately NOT allowed:
+#   LGPL-3.0-or-later — priority-queue 2.7.0 is "LGPL-3.0-or-later OR MPL-2.0";
+#                        satisfied via the MPL-2.0 branch today. If pubgrub ever
+#                        drops that alternative, this becomes a real blocker for
+#                        an MIT-licensed binary. Watch it.
+#   GPL-*, AGPL-*, SSPL-*, BUSL-* — never.
+
+[bans]
+multiple-versions = "warn"   # 197 crates will contain duplicates; "deny" would require skip lists
+wildcards = "deny"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+deny = []
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []               # flux has no git dependencies; any appearance is a red flag
