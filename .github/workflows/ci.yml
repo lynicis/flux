@@ -42,7 +42,6 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     env:
       NO_PROXY: 127.0.0.1,localhost
-      no_proxy: 127.0.0.1,localhost
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
