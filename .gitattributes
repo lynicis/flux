@@ -1,0 +1,3 @@
+# Vendored crates must keep their original byte content so that
+# .cargo-checksum.json hashes stay valid on every platform.
+vendor/** -text
