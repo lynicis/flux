@@ -6,7 +6,7 @@ A Flutter/Dart package manager and script runner in a single Rust binary.
 
 flux talks to pub.dev directly (no `flutter pub` subprocess), writes a
 pub-compatible `pubspec.lock` and `.dart_tool/package_config.json`, and runs
-named scripts from `flux.yaml`.
+named scripts from `flux.yaml` or `pubspec.yaml`.
 
 > **Status: early.** Version 0.1.3, pre-1.0, expect breaking changes between
 > releases. The dependency path is exercised against real Flutter apps; the
@@ -76,7 +76,7 @@ tooling.
 ## Commands
 
 ```text
-flux init [--name NAME]            create flux.yaml with default scripts
+flux init [--name NAME]            create flux.yaml with default scripts (optional if scripts are in pubspec.yaml)
 flux get [--offline] [--dry-run]   resolve and install dependencies
 flux add <pkg[@constraint]>... [--dev] [--dry-run]
 flux remove <pkg>... [--dry-run]
@@ -96,6 +96,11 @@ constraints; `upgrade` unlocks all dependencies, or only the named ones.
 
 ## Scripts
 
+Scripts can be defined in `flux.yaml` or directly in `pubspec.yaml` under a
+`flux:` key. `flux.yaml` takes precedence when both exist.
+
+**`flux.yaml`:**
+
 ```yaml
 name: my_app
 scripts:
@@ -105,6 +110,24 @@ scripts:
     description: Static analysis
     env:
       CI: "1"
+```
+
+**`pubspec.yaml`:**
+
+```yaml
+name: my_app
+dependencies:
+  flutter:
+    sdk: flutter
+
+flux:
+  scripts:
+    test: flutter test
+    analyze:
+      run: dart analyze
+      description: Static analysis
+      env:
+        CI: "1"
 ```
 
 ```sh

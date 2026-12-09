@@ -234,7 +234,7 @@ pub fn run(dir: Option<&Path>, list: bool, script: Option<&str>, args: &[String]
     };
     let Some((project_dir, config)) = scripts::find_config(&start)? else {
         bail!(
-            "no flux.yaml found in {} or any parent directory; run `flux init` first",
+            "no flux.yaml or pubspec.yaml with flux: scripts found in {} or any parent directory",
             start.display()
         );
     };
