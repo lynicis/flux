@@ -550,18 +550,20 @@ sdks:
 
     #[test]
     fn computes_relative_paths() {
+        let root = std::env::current_dir().unwrap();
+        let a_b_c = root.join("a").join("b").join("c");
+        let a_d = root.join("a").join("d");
+        let a_b = root.join("a").join("b");
+
         assert_eq!(
-            relative_path(Path::new("/a/b/c"), Path::new("/a/d")).unwrap(),
-            PathBuf::from("../../d")
+            relative_path(&a_b_c, &a_d).unwrap(),
+            PathBuf::from("..").join("..").join("d")
         );
         assert_eq!(
-            relative_path(Path::new("/a/b"), Path::new("/a/b/c")).unwrap(),
+            relative_path(&a_b, &a_b.join("c")).unwrap(),
             PathBuf::from("c")
         );
-        assert_eq!(
-            relative_path(Path::new("/a/b"), Path::new("/a/b")).unwrap(),
-            PathBuf::from(".")
-        );
+        assert_eq!(relative_path(&a_b, &a_b).unwrap(), PathBuf::from("."));
     }
 
     #[test]
