@@ -6,9 +6,16 @@
     <title>flux</title>
     <authors>lynicis</authors>
     <projectUrl>https://github.com/lynicis/flux</projectUrl>
+    <iconUrl>https://cdn.jsdelivr.net/gh/lynicis/flux@master/assets/logo.png</iconUrl>
     <licenseUrl>https://github.com/lynicis/flux/blob/master/LICENSE</licenseUrl>
     <requireLicenseAcceptance>false</requireLicenseAcceptance>
     <description>A native Flutter package manager and script runner.</description>
+    <summary>A native Flutter package manager and script runner that simplifies dependency management and automates common Flutter workflows.</summary>
+    <releaseNotes>https://github.com/lynicis/flux/releases</releaseNotes>
+    <packageSourceUrl>https://github.com/lynicis/flux/tree/master/packaging/chocolatey</packageSourceUrl>
+    <projectSourceUrl>https://github.com/lynicis/flux</projectSourceUrl>
+    <bugTrackerUrl>https://github.com/lynicis/flux/issues</bugTrackerUrl>
+    <docsUrl>https://github.com/lynicis/flux#readme</docsUrl>
     <tags>flutter dart package-manager cli</tags>
   </metadata>
   <files>
