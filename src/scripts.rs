@@ -210,7 +210,9 @@ pub fn execute(project_dir: &Path, config: &Config, name: &str, args: &[String])
         if available.is_empty() {
             bail!("script `{name}` is not defined in flux.yaml or pubspec.yaml");
         }
-        bail!("script `{name}` is not defined in flux.yaml or pubspec.yaml (available: {available})");
+        bail!(
+            "script `{name}` is not defined in flux.yaml or pubspec.yaml (available: {available})"
+        );
     };
 
     let mut command = build_shell_command(&script.run, name, args);
