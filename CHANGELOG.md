@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-09
+
+### Changed
+
+- Chocolatey package metadata: added iconUrl, summary, releaseNotes,
+  packageSourceUrl, projectSourceUrl, bugTrackerUrl, and docsUrl to
+  address Chocolatey review guidelines.
+
 ## [0.1.4] - 2026-12-09
 
 ### Fixed
