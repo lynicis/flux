@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-10
+
+### Fixed
+
+- `flux get` now writes `package_graph.json` and `version` to `.dart_tool/`
+  alongside `package_config.json`. Flutter 3.50.2 requires these files;
+  after `flux clean` the build failed with `PathNotFoundException` for
+  `package_graph.json`.
+
 ## [0.1.6] - 2026-12-10
 
 ### Added
