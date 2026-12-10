@@ -248,6 +248,90 @@ pub fn run(dir: Option<&Path>, list: bool, script: Option<&str>, args: &[String]
     scripts::execute(&project_dir, &config, script, args)
 }
 
+pub fn clean(dir: Option<&Path>, all: bool) -> Result<()> {
+    let dir = find_project_dir(dir)?;
+
+    let mut targets: Vec<(&str, bool)> = vec![
+        ("build", true),
+        (".dart_tool", true),
+        (".flutter-plugins", false),
+        (".flutter-plugins-dependencies", false),
+        (".packages", false),
+    ];
+    if all {
+        targets.push(("pubspec.lock", false));
+    }
+
+    let mut total_freed: u64 = 0;
+    let mut removed_count: usize = 0;
+
+    for (name, _is_dir) in &targets {
+        let path = dir.join(name);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let file_type = meta.file_type();
+        let is_symlink = file_type.is_symlink();
+        let size = if file_type.is_dir() && !is_symlink {
+            dir_size(&path)?
+        } else {
+            meta.len()
+        };
+        if file_type.is_dir() && !is_symlink {
+            std::fs::remove_dir_all(&path)
+                .with_context(|| format!("removing {}", path.display()))?;
+        } else {
+            std::fs::remove_file(&path)
+                .with_context(|| format!("removing {}", path.display()))?;
+        }
+        total_freed += size;
+        removed_count += 1;
+    }
+
+    if removed_count == 0 {
+        println!("Already clean.");
+    } else {
+        println!(
+            "Removed {} item(s), freed {}.",
+            removed_count,
+            human_size(total_freed)
+        );
+    }
+    Ok(())
+}
+
+fn dir_size(path: &Path) -> Result<u64> {
+    let mut total = 0;
+    for entry in std::fs::read_dir(path)
+        .with_context(|| format!("reading {}", path.display()))?
+    {
+        let entry = entry?;
+        let meta = entry.metadata()?;
+        if meta.is_dir() {
+            total += dir_size(&entry.path())?;
+        } else {
+            total += meta.len();
+        }
+    }
+    Ok(total)
+}
+
+fn human_size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = KB * 1024;
+    const GB: u64 = MB * 1024;
+    if bytes >= GB {
+        format!("{:.1} GB", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.1} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test_helpers {
     use super::*;
@@ -318,5 +402,74 @@ pub(crate) mod test_helpers {
         .unwrap_err()
         .to_string();
         assert!(err.contains("boom at 5"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_project() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pubspec.yaml"), "name: test\n").unwrap();
+        dir
+    }
+
+    #[test]
+    fn clean_removes_build_and_dart_tool() {
+        let dir = make_project();
+        std::fs::create_dir(dir.path().join("build")).unwrap();
+        std::fs::create_dir(dir.path().join(".dart_tool")).unwrap();
+        std::fs::write(dir.path().join("build/app.bin"), "data").unwrap();
+        std::fs::write(
+            dir.path().join(".dart_tool/package_config.json"),
+            "{}",
+        )
+        .unwrap();
+
+        clean(Some(dir.path()), false).unwrap();
+
+        assert!(!dir.path().join("build").exists());
+        assert!(!dir.path().join(".dart_tool").exists());
+    }
+
+    #[test]
+    fn clean_succeeds_on_empty_project() {
+        let dir = make_project();
+        clean(Some(dir.path()), false).unwrap();
+    }
+
+    #[test]
+    fn clean_removes_flutter_plugin_files() {
+        let dir = make_project();
+        std::fs::write(dir.path().join(".flutter-plugins"), "").unwrap();
+        std::fs::write(dir.path().join(".flutter-plugins-dependencies"), "{}").unwrap();
+        std::fs::write(dir.path().join(".packages"), "").unwrap();
+
+        clean(Some(dir.path()), false).unwrap();
+
+        assert!(!dir.path().join(".flutter-plugins").exists());
+        assert!(!dir.path().join(".flutter-plugins-dependencies").exists());
+        assert!(!dir.path().join(".packages").exists());
+    }
+
+    #[test]
+    fn clean_all_removes_lockfile() {
+        let dir = make_project();
+        std::fs::write(dir.path().join("pubspec.lock"), "data").unwrap();
+
+        clean(Some(dir.path()), true).unwrap();
+
+        assert!(!dir.path().join("pubspec.lock").exists());
+    }
+
+    #[test]
+    fn clean_without_all_keeps_lockfile() {
+        let dir = make_project();
+        std::fs::write(dir.path().join("pubspec.lock"), "data").unwrap();
+
+        clean(Some(dir.path()), false).unwrap();
+
+        assert!(dir.path().join("pubspec.lock").exists());
     }
 }

@@ -103,6 +103,12 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Remove build artifacts and generated files
+    Clean {
+        /// Also remove pubspec.lock
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 fn main() {
@@ -131,6 +137,7 @@ fn main() {
         Command::Search { query, limit, json } => commands::search(&query.join(" "), limit, json),
         Command::Info { package, json } => commands::info(&package, json),
         Command::Run { list, script, args } => commands::run(dir, list, script.as_deref(), &args),
+        Command::Clean { all } => commands::clean(dir, all),
     };
 
     if let Err(error) = result {
