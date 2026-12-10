@@ -1,8 +1,9 @@
-//! Writing `.dart_tool/package_config.json` (config version 2).
+//! Writing `.dart_tool/package_config.json`, `package_graph.json`, and `version`.
 
 use crate::cache::Cache;
 use crate::pubspec::{Pubspec, Source};
 use crate::resolver::Resolution;
+use crate::sdk::Sdk;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -77,10 +78,51 @@ pub(crate) fn entries(
     Ok(packages)
 }
 
-/// Write the config unless flux already wrote an identical one. The
-/// timestamp-only difference is discarded so watchers do not reload; a file
-/// some other tool wrote is always replaced.
-pub(crate) fn write_entries(project_dir: &Path, packages: &[Entry]) -> Result<()> {
+/// Write the package config, package graph, and version files unless flux
+/// already wrote identical ones. The timestamp-only difference is discarded so
+/// watchers do not reload; a file some other tool wrote is always replaced.
+///
+/// When `graph_json` or `version_text` are provided (from the warm cache),
+/// they are written verbatim. Otherwise the data is built from `root`,
+/// `resolution`, and `sdk`.
+pub(crate) fn write_entries(
+    project_dir: &Path,
+    root: &Pubspec,
+    resolution: &Resolution,
+    sdk: &Sdk,
+    packages: &[Entry],
+) -> Result<()> {
+    write_package_config(project_dir, packages)?;
+    write_package_graph(project_dir, root, resolution)?;
+    write_version_file(project_dir, sdk)?;
+    Ok(())
+}
+
+/// Write all three `.dart_tool/` files using pre-serialized graph and version
+/// data from the warm cache, avoiding pubspec parsing entirely.
+pub(crate) fn write_entries_from_warm(
+    project_dir: &Path,
+    packages: &[Entry],
+    graph_json: Option<&str>,
+    version_text: Option<&str>,
+) -> Result<()> {
+    write_package_config(project_dir, packages)?;
+    if let Some(graph) = graph_json {
+        crate::cache::atomic_write(
+            &project_dir.join(".dart_tool/package_graph.json"),
+            graph,
+        )?;
+    }
+    if let Some(version) = version_text {
+        crate::cache::atomic_write(
+            &project_dir.join(".dart_tool/version"),
+            version,
+        )?;
+    }
+    Ok(())
+}
+
+fn write_package_config(project_dir: &Path, packages: &[Entry]) -> Result<()> {
     let path = project_dir.join(".dart_tool/package_config.json");
     if let Ok(text) = std::fs::read_to_string(&path)
         && let Ok(existing) = serde_json::from_str::<Config>(&text)
@@ -107,6 +149,75 @@ pub(crate) fn write_entries(project_dir: &Path, packages: &[Entry]) -> Result<()
     Ok(())
 }
 
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PackageGraph {
+    pub(crate) roots: Vec<String>,
+    pub(crate) packages: Vec<GraphPackage>,
+    #[serde(rename = "configVersion")]
+    pub(crate) config_version: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct GraphPackage {
+    pub(crate) name: String,
+    pub(crate) version: String,
+    pub(crate) dependencies: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) dev_dependencies: Vec<String>,
+}
+
+fn write_package_graph(
+    project_dir: &Path,
+    root: &Pubspec,
+    resolution: &Resolution,
+) -> Result<()> {
+    let mut graph_packages = Vec::with_capacity(resolution.packages.len() + 1);
+
+    for package in resolution.packages.values() {
+        graph_packages.push(GraphPackage {
+            name: package.name.clone(),
+            version: package.version.to_string(),
+            dependencies: package.pubspec.dependencies.keys().cloned().collect(),
+            dev_dependencies: Vec::new(),
+        });
+    }
+
+    let dev_deps: Vec<String> = root.dev_dependencies.keys().cloned().collect();
+    graph_packages.push(GraphPackage {
+        name: root.name.clone(),
+        version: root
+            .version
+            .as_ref()
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        dependencies: root.dependencies.keys().cloned().collect(),
+        dev_dependencies: dev_deps,
+    });
+
+    let graph = PackageGraph {
+        roots: vec![root.name.clone()],
+        packages: graph_packages,
+        config_version: 1,
+    };
+
+    let text = serde_json::to_string_pretty(&graph)? + "\n";
+    crate::cache::atomic_write(
+        &project_dir.join(".dart_tool/package_graph.json"),
+        text,
+    )?;
+    Ok(())
+}
+
+fn write_version_file(project_dir: &Path, sdk: &Sdk) -> Result<()> {
+    if let Some(flutter_version) = &sdk.flutter_version {
+        crate::cache::atomic_write(
+            &project_dir.join(".dart_tool/version"),
+            format!("{flutter_version}\n"),
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn file_uri(path: &Path) -> Result<String> {
     let absolute =
         std::path::absolute(path).with_context(|| format!("resolving {}", path.display()))?;
@@ -122,6 +233,18 @@ mod tests {
     use crate::version::Version;
     use anyhow::bail;
     use std::collections::BTreeMap;
+
+    fn fake_sdk(root: &Path) -> Sdk {
+        let sdk_dir = root.join(".fake_sdk");
+        std::fs::create_dir_all(sdk_dir.join("bin/cache/dart-sdk")).unwrap();
+        std::fs::write(sdk_dir.join("bin/cache/dart-sdk/version"), "3.14.2\n").unwrap();
+        std::fs::write(
+            sdk_dir.join("bin/cache/flutter.version.json"),
+            r#"{"frameworkVersion":"3.50.2"}"#,
+        )
+        .unwrap();
+        Sdk::from_flutter_root(&sdk_dir).unwrap()
+    }
 
     fn read(path: &Path) -> Result<serde_json::Value> {
         let text =
@@ -168,8 +291,9 @@ mod tests {
             sdks: ResolvedSdks::default(),
         };
         let root = Pubspec::parse("name: app\nenvironment:\n  sdk: ^3.14.2\n").unwrap();
+        let sdk = fake_sdk(dir.path());
         let packages = entries(&root, &resolution, &cache).unwrap();
-        write_entries(dir.path(), &packages).unwrap();
+        write_entries(dir.path(), &root, &resolution, &sdk, &packages).unwrap();
 
         let config = read(&dir.path().join(".dart_tool/package_config.json")).unwrap();
         assert_eq!(config["configVersion"], 2);
@@ -184,6 +308,21 @@ mod tests {
         assert_eq!(entries[1]["rootUri"], ROOT_URI);
         assert_eq!(entries[1]["languageVersion"], "3.14");
         assert_eq!(config["generator"], "flux");
+
+        let graph = read(&dir.path().join(".dart_tool/package_graph.json")).unwrap();
+        assert_eq!(graph["configVersion"], 1);
+        assert_eq!(graph["roots"], serde_json::json!(["app"]));
+        let graph_names: Vec<&str> = graph["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert!(graph_names.contains(&"demo"));
+        assert!(graph_names.contains(&"app"));
+
+        let version = std::fs::read_to_string(dir.path().join(".dart_tool/version")).unwrap();
+        assert_eq!(version.trim(), "3.50.2");
     }
 
     #[test]
@@ -244,7 +383,7 @@ mod tests {
                 language_version: "3.14".into(),
             },
         ];
-        write_entries(dir.path(), &packages).unwrap();
+        write_package_config(dir.path(), &packages).unwrap();
         let path = dir.path().join(".dart_tool/package_config.json");
 
         // Mark the timestamp so a rewrite is observable.
@@ -252,7 +391,7 @@ mod tests {
         value["generated"] = serde_json::json!("1970-01-01T00:00:00Z");
         std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap() + "\n").unwrap();
 
-        write_entries(dir.path(), &packages).unwrap();
+        write_package_config(dir.path(), &packages).unwrap();
         assert_eq!(
             read(&path).unwrap()["generated"],
             "1970-01-01T00:00:00Z",
@@ -261,14 +400,14 @@ mod tests {
 
         let mut changed = packages.clone();
         changed[0].language_version = "3.5".into();
-        write_entries(dir.path(), &changed).unwrap();
+        write_package_config(dir.path(), &changed).unwrap();
         assert_eq!(read(&path).unwrap()["generator"], "flux");
 
         // A config another tool wrote is never adopted, even with the same list.
         let mut value = read(&path).unwrap();
         value["generator"] = serde_json::json!("pub");
         std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap() + "\n").unwrap();
-        write_entries(dir.path(), &changed).unwrap();
+        write_package_config(dir.path(), &changed).unwrap();
         assert_eq!(
             read(&path).unwrap()["generator"],
             "flux",

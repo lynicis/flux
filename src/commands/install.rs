@@ -80,12 +80,19 @@ fn write_outputs(
     warm_inputs: Option<&warm::InputSnapshot>,
 ) -> Result<()> {
     let packages = package_config::entries(root, resolution, &project.cache)?;
-    package_config::write_entries(&project.dir, &packages)?;
+    package_config::write_entries(
+        &project.dir,
+        root,
+        resolution,
+        &project.sdk,
+        &packages,
+    )?;
     warm::record(
         warm_dir,
         &project.dir,
         &project.sdk,
         warm_inputs,
+        root,
         resolution,
         packages,
     );
@@ -182,9 +189,14 @@ fn run_get(
     if !verbose
         && !dry_run
         && let Some(dir) = warm_dir.as_deref()
-        && let Ok(Some(packages)) = warm::lookup_in(dir, &project_dir, &sdk)
+        && let Ok(Some(warm_data)) = warm::lookup_in(dir, &project_dir, &sdk)
     {
-        package_config::write_entries(&project_dir, &packages)?;
+        package_config::write_entries_from_warm(
+            &project_dir,
+            &warm_data.packages,
+            warm_data.package_graph.as_deref(),
+            warm_data.flutter_version.as_deref(),
+        )?;
         println!("Got dependencies!");
         return Ok(());
     }
@@ -1057,7 +1069,17 @@ mod tests {
         };
         let sdk = Sdk::from_flutter_root(&root.join("flutter")).unwrap();
         let inputs = warm::InputSnapshot::read(&project).unwrap();
-        warm::record_in(&warm, &project, &sdk, &inputs, &resolution, packages).unwrap();
+        let root_pubspec = Pubspec::parse("name: app\n").unwrap();
+        warm::record_in(
+            &warm,
+            &project,
+            &sdk,
+            &inputs,
+            &root_pubspec,
+            &resolution,
+            packages,
+        )
+        .unwrap();
 
         run_get(
             Some(warm),
@@ -1094,7 +1116,17 @@ mod tests {
         };
         let sdk = Sdk::from_flutter_root(&root.join("flutter")).unwrap();
         let inputs = warm::InputSnapshot::read(&project).unwrap();
-        warm::record_in(&warm, &project, &sdk, &inputs, &resolution, packages).unwrap();
+        let root_pubspec = Pubspec::parse("name: app\n").unwrap();
+        warm::record_in(
+            &warm,
+            &project,
+            &sdk,
+            &inputs,
+            &root_pubspec,
+            &resolution,
+            packages,
+        )
+        .unwrap();
 
         for (dry_run, verbose) in [(true, false), (false, true)] {
             let error = run_get(
