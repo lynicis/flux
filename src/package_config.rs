@@ -108,16 +108,10 @@ pub(crate) fn write_entries_from_warm(
 ) -> Result<()> {
     write_package_config(project_dir, packages)?;
     if let Some(graph) = graph_json {
-        crate::cache::atomic_write(
-            &project_dir.join(".dart_tool/package_graph.json"),
-            graph,
-        )?;
+        crate::cache::atomic_write(&project_dir.join(".dart_tool/package_graph.json"), graph)?;
     }
     if let Some(version) = version_text {
-        crate::cache::atomic_write(
-            &project_dir.join(".dart_tool/version"),
-            version,
-        )?;
+        crate::cache::atomic_write(&project_dir.join(".dart_tool/version"), version)?;
     }
     Ok(())
 }
@@ -166,11 +160,7 @@ pub(crate) struct GraphPackage {
     pub(crate) dev_dependencies: Vec<String>,
 }
 
-fn write_package_graph(
-    project_dir: &Path,
-    root: &Pubspec,
-    resolution: &Resolution,
-) -> Result<()> {
+fn write_package_graph(project_dir: &Path, root: &Pubspec, resolution: &Resolution) -> Result<()> {
     let mut graph_packages = Vec::with_capacity(resolution.packages.len() + 1);
 
     for package in resolution.packages.values() {
@@ -201,10 +191,7 @@ fn write_package_graph(
     };
 
     let text = serde_json::to_string_pretty(&graph)? + "\n";
-    crate::cache::atomic_write(
-        &project_dir.join(".dart_tool/package_graph.json"),
-        text,
-    )?;
+    crate::cache::atomic_write(&project_dir.join(".dart_tool/package_graph.json"), text)?;
     Ok(())
 }
 

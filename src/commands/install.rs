@@ -80,13 +80,7 @@ fn write_outputs(
     warm_inputs: Option<&warm::InputSnapshot>,
 ) -> Result<()> {
     let packages = package_config::entries(root, resolution, &project.cache)?;
-    package_config::write_entries(
-        &project.dir,
-        root,
-        resolution,
-        &project.sdk,
-        &packages,
-    )?;
+    package_config::write_entries(&project.dir, root, resolution, &project.sdk, &packages)?;
     warm::record(
         warm_dir,
         &project.dir,
