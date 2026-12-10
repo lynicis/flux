@@ -282,8 +282,7 @@ pub fn clean(dir: Option<&Path>, all: bool) -> Result<()> {
             std::fs::remove_dir_all(&path)
                 .with_context(|| format!("removing {}", path.display()))?;
         } else {
-            std::fs::remove_file(&path)
-                .with_context(|| format!("removing {}", path.display()))?;
+            std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
         }
         total_freed += size;
         removed_count += 1;
@@ -303,9 +302,7 @@ pub fn clean(dir: Option<&Path>, all: bool) -> Result<()> {
 
 fn dir_size(path: &Path) -> Result<u64> {
     let mut total = 0;
-    for entry in std::fs::read_dir(path)
-        .with_context(|| format!("reading {}", path.display()))?
-    {
+    for entry in std::fs::read_dir(path).with_context(|| format!("reading {}", path.display()))? {
         let entry = entry?;
         let meta = entry.metadata()?;
         if meta.is_dir() {
@@ -421,11 +418,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("build")).unwrap();
         std::fs::create_dir(dir.path().join(".dart_tool")).unwrap();
         std::fs::write(dir.path().join("build/app.bin"), "data").unwrap();
-        std::fs::write(
-            dir.path().join(".dart_tool/package_config.json"),
-            "{}",
-        )
-        .unwrap();
+        std::fs::write(dir.path().join(".dart_tool/package_config.json"), "{}").unwrap();
 
         clean(Some(dir.path()), false).unwrap();
 
