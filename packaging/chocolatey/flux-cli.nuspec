@@ -6,7 +6,8 @@
     <title>flux</title>
     <authors>lynicis</authors>
     <projectUrl>https://github.com/lynicis/flux</projectUrl>
-    <iconUrl>https://cdn.jsdelivr.net/gh/lynicis/flux@master/assets/logo.png</iconUrl>
+    <copyright>Copyright (c) 2026 Emre Sırmalı</copyright>
+    <iconUrl>https://cdn.jsdelivr.net/gh/lynicis/flux@v0.1.4/assets/logo.png</iconUrl>
     <licenseUrl>https://github.com/lynicis/flux/blob/master/LICENSE</licenseUrl>
     <requireLicenseAcceptance>false</requireLicenseAcceptance>
     <description>A native Flutter package manager and script runner.</description>
