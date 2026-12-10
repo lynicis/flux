@@ -7,8 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-10
+
+### Added
+
+- `flux clean` command to remove build artifacts (`.dart_tool`, `build/`, etc.).
+
 ### Changed
-- Pinned the Chocolatey package icon to v0.1.4 and added copyright metadata
+
+- Chocolatey package metadata: pinned icon to v0.1.4 and added copyright.
+
+### Fixed
+
+- Lint cleanups.
+
 ## [0.1.5] - 2026-12-09
 
 ### Changed
