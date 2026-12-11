@@ -133,12 +133,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y debhelper
           stage="$RUNNER_TEMP/flux-vendor"
           mkdir -p "$stage"
           git archive HEAD | tar -x -C "$stage"
           cd "$stage"
           mkdir -p .cargo
           cargo vendor --locked vendor > .cargo/config.toml
+          cp -a "$GITHUB_WORKSPACE/packaging/debian" debian
+          sed -i \
+            -e 's/__VERSION__/0.0.0/g' \
+            -e 's/__SERIES__/unstable/g' \
+            -e "s/__DATE__/$(date -R)/g" \
+            debian/changelog
+          debian/rules clean
           cargo build --release --offline --locked
           cargo test  --release --offline --locked
 

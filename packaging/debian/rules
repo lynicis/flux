@@ -14,3 +14,7 @@ override_dh_auto_install:
 
 override_dh_auto_clean:
 	rm -rf target
+
+override_dh_clean:
+	# Cargo checksums include files such as Cargo.toml.orig.
+	dh_clean -X./vendor/
