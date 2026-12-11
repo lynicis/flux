@@ -22,8 +22,13 @@ struct Plan {
     lock: Lockfile,
 }
 
-fn plan(project: &Project, pubspec: &Pubspec, locked: LockedPackages) -> Result<Plan> {
-    let resolution = project.resolve(pubspec, locked)?;
+fn plan(
+    project: &Project,
+    pubspec: &Pubspec,
+    locked: LockedPackages,
+    upgrading: bool,
+) -> Result<Plan> {
+    let resolution = project.resolve(pubspec, locked, upgrading)?;
     let lock = Lockfile::from_resolution(&project.dir, &resolution);
     Ok(Plan { resolution, lock })
 }
@@ -239,7 +244,7 @@ fn run_get(
     }
     println!("Resolving dependencies...");
     let locked = project.locked_packages();
-    let plan = plan(&project, &project.pubspec, locked)?;
+    let plan = plan(&project, &project.pubspec, locked, false)?;
     apply(
         &project,
         &plan,
@@ -617,7 +622,7 @@ pub fn add(
 
     let new_pubspec = Pubspec::parse(&text).context("editing pubspec.yaml")?;
     println!("Resolving dependencies...");
-    let plan = plan(&project, &new_pubspec, project.locked_packages())?;
+    let plan = plan(&project, &new_pubspec, project.locked_packages(), false)?;
     let warm = warm::warm_dir();
     apply(
         &project,
@@ -646,7 +651,7 @@ pub fn remove(dir: Option<&Path>, names: &[String], dry_run: bool, verbose: bool
     }
     let new_pubspec = Pubspec::parse(&text).context("editing pubspec.yaml")?;
     println!("Resolving dependencies...");
-    let plan = plan(&project, &new_pubspec, project.locked_packages())?;
+    let plan = plan(&project, &new_pubspec, project.locked_packages(), false)?;
     let warm = warm::warm_dir();
     apply(
         &project,
@@ -674,7 +679,7 @@ pub fn upgrade(dir: Option<&Path>, names: &[String], dry_run: bool, verbose: boo
         }
     }
     println!("Resolving dependencies...");
-    let plan = plan(&project, &project.pubspec, locked)?;
+    let plan = plan(&project, &project.pubspec, locked, true)?;
     let warm = warm::warm_dir();
     apply(
         &project,

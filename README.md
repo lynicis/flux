@@ -92,7 +92,7 @@ flux init [--name NAME]            create flux.yaml with default scripts (option
 flux get [--offline] [--dry-run]   resolve and install dependencies
 flux add <pkg[@constraint]>... [--dev] [--dry-run]
 flux remove <pkg>... [--dry-run]
-flux upgrade [pkg]... [--dry-run]  re-resolve, ignoring locked versions
+flux upgrade [pkg]... [--dry-run]  upgrade to compatible versions
 flux outdated [--json]
 flux deps [--dev] [--json]
 flux search <query> [--limit N] [--json]
@@ -104,7 +104,9 @@ flux clean [--all]             remove build artifacts and generated files
 Global options: `-C/--directory <PATH>`, `-v/--verbose`.
 
 `get` keeps versions already in `pubspec.lock` when they still satisfy the
-constraints; `upgrade` unlocks all dependencies, or only the named ones.
+constraints; `upgrade` unlocks all dependencies, or only the named ones, and
+skips versions that would downgrade a locked package from the same package
+registry. Use `flux get` if a manifest or SDK change requires a downgrade.
 `--dry-run` resolves and prints changes without writing or downloading anything.
 `clean` removes `build/`, `.dart_tool/`, `.flutter-plugins`,
 `.flutter-plugins-dependencies`, and `.packages`; pass `--all` to also remove

@@ -108,6 +108,8 @@ pub struct LockedPackages {
     pub git: BTreeMap<String, LockedGit>,
 }
 
+pub(crate) type HostedVersionFloors = BTreeMap<String, (Option<String>, Version)>;
+
 #[derive(Clone, Debug)]
 pub struct Resolution {
     pub packages: BTreeMap<String, ResolvedPackage>,
@@ -149,6 +151,7 @@ struct PubGrubProvider<'a, P: Provider> {
     chosen: RefCell<BTreeMap<(String, Version), Candidate>>,
     root_deps: RefCell<DependencyConstraints<String, Ranges<Version>>>,
     locked: LockedPackages,
+    upgrade_floors: &'a HostedVersionFloors,
     /// Hosted (name, source) pairs already queued for or offered to prefetch.
     prefetched: RefCell<std::collections::BTreeSet<(String, Option<String>)>>,
     /// Newly registered hosted sources awaiting a batch fetch.
@@ -294,6 +297,12 @@ impl<'a, P: Provider> PubGrubProvider<'a, P> {
                 }]
             }
         };
+        if let Source::Hosted { url } = &source
+            && let Some((locked_host, minimum)) = self.upgrade_floors.get(name)
+            && locked_host == url
+        {
+            candidates.retain(|candidate| candidate.version >= *minimum);
+        }
         // Evaluate SDK compatibility once; selection consults it repeatedly.
         for candidate in &mut candidates {
             let (sdk, flutter) = candidate.pubspec.environment();
@@ -498,6 +507,14 @@ impl<'a, P: Provider> Resolver<'a, P> {
     }
 
     pub fn resolve(&mut self, root: &Pubspec) -> Result<Resolution> {
+        self.resolve_with_floors(root, &HostedVersionFloors::new())
+    }
+
+    pub(crate) fn resolve_with_floors(
+        &mut self,
+        root: &Pubspec,
+        upgrade_floors: &HostedVersionFloors,
+    ) -> Result<Resolution> {
         check_root_environment(self.sdk, root)?;
 
         let graph = PubGrubProvider {
@@ -512,6 +529,7 @@ impl<'a, P: Provider> Resolver<'a, P> {
             chosen: RefCell::new(BTreeMap::new()),
             root_deps: RefCell::new(DependencyConstraints::default()),
             locked: self.locked.clone(),
+            upgrade_floors,
             prefetched: RefCell::new(std::collections::BTreeSet::new()),
             pending_prefetch: RefCell::new(Vec::new()),
         };
@@ -534,6 +552,12 @@ fn run_pubgrub<P: Provider>(
         Err(PubGrubError::NoSolution(mut tree)) => {
             tree.collapse_no_versions();
             let report = DefaultStringReporter::report(&tree);
+            if !graph.upgrade_floors.is_empty() {
+                bail!(
+                    "failed to resolve an upgrade without downgrading locked hosted packages:\n{report}\n\
+                     If a downgrade is required, run `flux get`."
+                );
+            }
             bail!("failed to resolve dependencies:\n{report}");
         }
         Err(PubGrubError::ErrorChoosingVersion { package, source }) => {

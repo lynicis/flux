@@ -12,7 +12,7 @@ use crate::lockfile::{LockSource, LockedPackage, Lockfile};
 use crate::provider::NetworkProvider;
 use crate::pubdev::{Client, SharedHttp};
 use crate::pubspec::Pubspec;
-use crate::resolver::{LockedPackages, Resolution, Resolver};
+use crate::resolver::{HostedVersionFloors, LockedPackages, Resolution, Resolver};
 use crate::scripts;
 use crate::sdk::Sdk;
 use anyhow::{Context, Result, bail};
@@ -79,7 +79,13 @@ impl Project {
         })
     }
 
-    pub(crate) fn resolve(&self, pubspec: &Pubspec, locked: LockedPackages) -> Result<Resolution> {
+    pub(crate) fn resolve(
+        &self,
+        pubspec: &Pubspec,
+        locked: LockedPackages,
+        upgrading: bool,
+    ) -> Result<Resolution> {
+        let mut floors = HostedVersionFloors::new();
         // The lockfile names most of the graph, so fetch it in one parallel
         // batch before PubGrub walks dependencies one package at a time.
         if let Some(lock) = &self.lock {
@@ -88,7 +94,11 @@ impl Project {
                 .iter()
                 .filter_map(|(name, entry)| match &entry.source {
                     LockSource::Hosted { url, .. } => {
-                        Some((name.clone(), crate::pubdev::normalize_host(Some(url))))
+                        let host = crate::pubdev::normalize_host(Some(url));
+                        if upgrading {
+                            floors.insert(name.clone(), (host.clone(), entry.version.clone()));
+                        }
+                        Some((name.clone(), host))
                     }
                     _ => None,
                 })
@@ -97,7 +107,7 @@ impl Project {
         }
         let mut provider = NetworkProvider::new(&self.client, &self.cache);
         let mut resolver = Resolver::new(&mut provider, &self.sdk, self.dir.clone(), locked);
-        resolver.resolve(pubspec)
+        resolver.resolve_with_floors(pubspec, &floors)
     }
 
     pub(crate) fn locked_packages(&self) -> LockedPackages {

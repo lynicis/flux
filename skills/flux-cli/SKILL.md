@@ -21,7 +21,7 @@ flux is a native Rust binary that replaces `flutter pub` for dependency manageme
 | `flux get` | Resolve and install dependencies |
 | `flux add <pkgs>` | Add dependencies to pubspec.yaml |
 | `flux remove <pkgs>` | Remove dependencies from pubspec.yaml |
-| `flux upgrade [pkgs]` | Re-resolve, ignoring locked versions |
+| `flux upgrade [pkgs]` | Upgrade to compatible versions without downgrading locked hosted packages |
 | `flux outdated` | Show dependencies with newer versions available |
 | `flux deps` | Print the resolved dependency tree |
 | `flux search <query>` | Search pub.dev |

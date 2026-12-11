@@ -51,14 +51,16 @@ Removes from both `dependencies` and `dev_dependencies`. Fails if the package is
 
 ## flux upgrade
 
-Re-resolve dependencies, ignoring locked versions.
+Resolve compatible upgrades without downgrading locked hosted packages.
 
 | Arg | Type | Required | Description |
 |-----|------|----------|-------------|
-| `[packages]...` | String(s) | No | If empty, upgrades all. Otherwise only these. |
+| `[packages]...` | String(s) | No | If empty, unlocks all. Otherwise prefers keeping existing versions for other packages. |
 | `--dry-run` | flag | No | Resolve without writing |
 
-Clears locked versions (and git refs) for the named packages (or all), then re-resolves.
+Clears version preferences and Git ref pins for the named packages (or all).
+For packages from the same registry, locked versions are still treated as
+minimums. Use `flux get` if a manifest or SDK change requires a downgrade.
 
 ## flux outdated
 

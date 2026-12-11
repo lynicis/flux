@@ -57,9 +57,9 @@ enum Command {
         #[arg(long = "dry-run")]
         dry_run: bool,
     },
-    /// Re-resolve dependencies, ignoring locked versions
+    /// Upgrade to compatible versions without downgrading locked hosted packages
     Upgrade {
-        /// Only upgrade these packages
+        /// Unlock only these packages (defaults to all)
         packages: Vec<String>,
         #[arg(long = "dry-run")]
         dry_run: bool,

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Prevented `flux upgrade` from downgrading locked hosted packages; use `flux get` when a downgrade is required
 ## [0.1.7] - 2026-12-10
 
 ### Fixed
