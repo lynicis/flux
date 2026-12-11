@@ -98,6 +98,7 @@ flux deps [--dev] [--json]
 flux search <query> [--limit N] [--json]
 flux info <package> [--json]
 flux run [--list] <script> [args...]
+flux clean [--all]             remove build artifacts and generated files
 ```
 
 Global options: `-C/--directory <PATH>`, `-v/--verbose`.
@@ -105,6 +106,9 @@ Global options: `-C/--directory <PATH>`, `-v/--verbose`.
 `get` keeps versions already in `pubspec.lock` when they still satisfy the
 constraints; `upgrade` unlocks all dependencies, or only the named ones.
 `--dry-run` resolves and prints changes without writing or downloading anything.
+`clean` removes `build/`, `.dart_tool/`, `.flutter-plugins`,
+`.flutter-plugins-dependencies`, and `.packages`; pass `--all` to also remove
+`pubspec.lock`.
 
 ## Scripts
 
