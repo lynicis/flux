@@ -60,31 +60,18 @@ jobs:
             dist/*.zip
           if-no-files-found: error
 
-  release:
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          path: dist
-          merge-multiple: true
-      - name: Create GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" --generate-notes --verify-tag
-
   homebrew:
-    needs: release
+    needs: build
     runs-on: ubuntu-latest
     env:
       PACKAGES_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
     steps:
       - uses: actions/checkout@v7
-      - name: Download release assets
+      - uses: actions/download-artifact@v8
         if: env.PACKAGES_TOKEN != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release download "${GITHUB_REF_NAME}" --dir dist --repo "${GITHUB_REPOSITORY}"
+        with:
+          path: dist
+          merge-multiple: true
       - name: Render formula
         if: env.PACKAGES_TOKEN != ''
         run: |
@@ -111,17 +98,17 @@ jobs:
           git push
 
   scoop:
-    needs: release
+    needs: build
     runs-on: ubuntu-latest
     env:
       PACKAGES_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
     steps:
       - uses: actions/checkout@v7
-      - name: Download release assets
+      - uses: actions/download-artifact@v8
         if: env.PACKAGES_TOKEN != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release download "${GITHUB_REF_NAME}" --dir dist --repo "${GITHUB_REPOSITORY}"
+        with:
+          name: x86_64-pc-windows-msvc
+          path: dist
       - name: Render manifest
         if: env.PACKAGES_TOKEN != ''
         run: |
@@ -142,18 +129,17 @@ jobs:
           git push
 
   chocolatey:
-    needs: release
+    needs: build
     runs-on: windows-latest
     env:
       CHOCO_API_KEY: ${{ secrets.CHOCO_API_KEY }}
     steps:
       - uses: actions/checkout@v7
-      - name: Download release assets
+      - uses: actions/download-artifact@v8
         if: env.CHOCO_API_KEY != ''
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release download $env:GITHUB_REF_NAME --dir dist --repo $env:GITHUB_REPOSITORY
+        with:
+          name: x86_64-pc-windows-msvc
+          path: dist
       - name: Pack and push
         if: env.CHOCO_API_KEY != ''
         shell: pwsh
@@ -170,7 +156,7 @@ jobs:
           choco push "dist/flux-cli.$version.nupkg" --source https://push.chocolatey.org/ --api-key $env:CHOCO_API_KEY
 
   ppa:
-    needs: release
+    needs: build
     runs-on: ubuntu-latest
     env:
       GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
@@ -225,7 +211,7 @@ jobs:
           dput ppa:lynicis/flux "$work/flux_${version}-1~${SERIES}1_source.changes"
 
   crates:
-    needs: release
+    needs: build
     runs-on: ubuntu-latest
     env:
       CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
@@ -239,3 +225,16 @@ jobs:
       - name: cargo publish
         if: env.CARGO_REGISTRY_TOKEN != ''
         run: cargo publish --locked
+
+  release:
+    needs: [homebrew, scoop, chocolatey, ppa, crates]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" --generate-notes --verify-tag
