@@ -73,6 +73,18 @@ flux finds the Flutter SDK via `FLUTTER_ROOT` or `flutter` on `PATH`, and uses
 `$PUB_CACHE` (default `~/.pub-cache`), so caches are shared with the Dart SDK
 tooling.
 
+## Agent Skills
+
+flux ships an [agent skill](skills/flux-cli/) that teaches AI coding agents how
+to use the CLI. Install it with [skills.sh](https://skills.sh):
+
+```sh
+npx skills add lynicis/flux
+```
+
+Works with Claude Code, Codex, Cursor, Qoder, and [75+ other
+agents](https://github.com/vercel-labs/skills/blob/main/docs/agents.md).
+
 ## Commands
 
 ```text
