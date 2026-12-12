@@ -38,6 +38,9 @@ enum Command {
         /// Resolve without writing any files
         #[arg(long = "dry-run")]
         dry_run: bool,
+        /// Target Dart version for SDK-free dependency resolution (no Flutter packages)
+        #[arg(long, value_name = "VERSION")]
+        dart_version: Option<flux::version::Version>,
     },
     /// Add dependencies to pubspec.yaml
     Add {
@@ -92,6 +95,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Interpret supported Dart tests without a Dart or Flutter SDK
+    Test {
+        /// Dart file relative to the project root (defaults to test/**/*_test.dart)
+        file: Option<PathBuf>,
+    },
     /// Run a script from flux.yaml
     Run {
         /// List the available scripts
@@ -122,7 +130,11 @@ fn main() {
 
     let result = match command {
         Command::Init { name } => commands::init(dir, name),
-        Command::Get { offline, dry_run } => commands::get(dir, offline, dry_run, verbose),
+        Command::Get {
+            offline,
+            dry_run,
+            dart_version,
+        } => commands::get(dir, offline, dry_run, verbose, dart_version),
         Command::Add {
             packages,
             dev,
@@ -136,6 +148,7 @@ fn main() {
         Command::Deps { dev, json } => commands::deps(dir, dev, json, verbose),
         Command::Search { query, limit, json } => commands::search(&query.join(" "), limit, json),
         Command::Info { package, json } => commands::info(&package, json),
+        Command::Test { file } => commands::test(dir, file.as_deref()),
         Command::Run { list, script, args } => commands::run(dir, list, script.as_deref(), &args),
         Command::Clean { all } => commands::clean(dir, all),
     };

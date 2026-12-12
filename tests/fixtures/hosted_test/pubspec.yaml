@@ -1,0 +1,7 @@
+name: my_app
+environment:
+  sdk: '>=3.11.0 <4.0.0'
+dependencies:
+  is_even: 1.0.1
+dev_dependencies:
+  test: ^1.25.0
