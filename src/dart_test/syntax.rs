@@ -141,6 +141,25 @@ impl std::fmt::Display for Token<'_> {
     }
 }
 
+fn is_language_version_comment(comment: &str) -> bool {
+    let Some(version) = comment
+        .trim_start_matches([' ', '\t'])
+        .strip_prefix("@dart")
+        .and_then(|rest| rest.trim_start_matches([' ', '\t']).strip_prefix('='))
+    else {
+        return false;
+    };
+    version
+        .trim_end_matches('\r')
+        .trim_matches([' ', '\t'])
+        .split_once('.')
+        .is_some_and(|(major, minor)| {
+            [major, minor]
+                .into_iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
 fn lex<'a>(path: &Path, mut source: &'a str) -> Result<Vec<(usize, Token<'a>)>> {
     let mut tokens = Vec::new();
     let mut line = 1;
@@ -159,7 +178,7 @@ fn lex<'a>(path: &Path, mut source: &'a str) -> Result<Vec<(usize, Token<'a>)>> 
             }
             b'/' if source.starts_with("//") => {
                 let end = source.find('\n').unwrap_or(source.len());
-                if source[2..end].trim_start().starts_with("@dart") {
+                if tokens.is_empty() && is_language_version_comment(&source[2..end]) {
                     return Err(error("Dart language-version overrides are unsupported"));
                 }
                 source = &source[end..];
@@ -495,7 +514,14 @@ impl<'a> Parser<'a> {
             }
             Token::Symbol("-") => {
                 self.pos += 1;
-                Expression::Negate(Box::new(self.expr(4, depth + 1)?))
+                // The magnitude of the minimum signed value cannot be parsed as an i64.
+                if matches!(self.peek().1, Token::Number(n) if n.trim_start_matches('0') == "9223372036854775808")
+                {
+                    self.pos += 1;
+                    Expression::Literal(Value::Int(i64::MIN))
+                } else {
+                    Expression::Negate(Box::new(self.expr(4, depth + 1)?))
+                }
             }
             Token::Symbol("!") => {
                 self.pos += 1;
@@ -553,5 +579,55 @@ impl<'a> Parser<'a> {
             } // Dart equality operators don't chain.
         }
         Ok(expr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_the_minimum_signed_decimal_literal_but_rejects_out_of_range_literals() {
+        let path = Path::new("suite.dart");
+        let parsed = parse(path, "int minimum() => -9223372036854775808;").unwrap();
+        let Statement::Return(Some(expr)) = &parsed.functions[0].body[0].kind else {
+            panic!("expected a return expression");
+        };
+        assert!(matches!(
+            expr.kind,
+            Expression::Literal(Value::Int(i64::MIN))
+        ));
+        for literal in ["9223372036854775808", "-9223372036854775809"] {
+            let error = parse(path, &format!("int tooBig() => {literal};"))
+                .err()
+                .expect("literal should be rejected");
+            assert!(error.to_string().contains("exceeds signed 64-bit range"));
+        }
+    }
+
+    #[test]
+    fn rejects_only_leading_language_version_comments() {
+        let path = Path::new("suite.dart");
+        assert!(
+            parse(
+                path,
+                "/// @dart = 2.19\n\
+                 // @dart format notes\n\
+                 // @dart = 2.19.0\n\
+                 void main() { // @dart = 2.19\n\
+                 // @dart format notes inside main\n}",
+            )
+            .is_ok()
+        );
+        for directive in ["// @dart = 2.19\n", "// note\n//\t@dart\t=\t2.19 \r\n"] {
+            let error = parse(path, &format!("{directive}void main() {{}}"))
+                .err()
+                .expect("leading language version directive should be rejected");
+            assert!(
+                error
+                    .to_string()
+                    .contains("language-version overrides are unsupported")
+            );
+        }
     }
 }

@@ -214,6 +214,37 @@ fn boolean_matchers_use_boolean_equality_and_respect_local_names() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn reports_dangling_suite_links_and_still_runs_files_without_following_directories() {
+    use std::os::unix::fs::symlink;
+
+    let dir = project();
+    let root = dir.path();
+    fs::create_dir(root.join("outside")).unwrap();
+    fs::write(root.join("outside/ignored_test.dart"), "not valid Dart").unwrap();
+    symlink("missing.dart", root.join("test/broken_test.dart")).unwrap();
+    symlink("../outside", root.join("test/dir_test.dart")).unwrap();
+    symlink(
+        "nested/calculator_test.dart",
+        root.join("test/linked_test.dart"),
+    )
+    .unwrap();
+
+    let result = flux(root, &[]);
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert_eq!(
+        stdout.matches("[PASS] adds two numbers").count(),
+        2,
+        "{stdout}"
+    );
+    assert!(stdout.contains("linked_test.dart"), "{stdout}");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("broken_test.dart"), "{stderr}");
+    assert!(stderr.contains("1 of 3 suites failed"), "{stderr}");
+}
+
 #[test]
 fn executes_unchanged_dart_test_and_reacts_to_an_application_source_change() {
     let dir = project();
@@ -270,6 +301,18 @@ fn discovers_suites_recursively_and_explicit_selection_runs_only_that_file() {
     let selected = flux(root, &["test/nested/calculator_test.dart"]);
     assert!(selected.status.success(), "{selected:?}");
     assert!(!String::from_utf8_lossy(&selected.stdout).contains("another test"));
+
+    let relative = Command::new(env!("CARGO_BIN_EXE_flux"))
+        .current_dir(root.parent().unwrap())
+        .arg("-C")
+        .arg(root.file_name().unwrap())
+        .args(["test", "test/nested/calculator_test.dart"])
+        .env_clear()
+        .output()
+        .unwrap();
+    assert!(relative.status.success(), "{relative:?}");
+    assert!(String::from_utf8_lossy(&relative.stdout).contains("[PASS] adds two numbers"));
+
     let invalid = flux(root, &["missing.dart"]);
     assert!(!invalid.status.success());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("missing.dart"));
@@ -492,9 +535,14 @@ dev_dependencies:
         } else {
             ""
         };
+        let sdk = if name == "is_even" {
+            "^3.12.0"
+        } else {
+            "^3.0.0"
+        };
         fs::write(
             package.join("pubspec.yaml"),
-            format!("name: {name}\nversion: 1.0.1\nenvironment:\n  sdk: ^3.0.0\n{deps}"),
+            format!("name: {name}\nversion: 1.0.1\nenvironment:\n  sdk: '{sdk}'\n{deps}"),
         )
         .unwrap();
     }
@@ -541,16 +589,27 @@ dev_dependencies:
             .output()
             .unwrap()
     };
-    let installed = get("3.11.0", &[]);
+    let installed = get("3.12.0", &[]);
     assert!(installed.status.success(), "{installed:?}");
-    let offline = get("3.11.0", &["--offline"]);
+    for args in [&[][..], &["--offline"][..]] {
+        let incompatible = get("3.11.0", args);
+        assert!(!incompatible.status.success(), "{incompatible:?}");
+        let error = String::from_utf8_lossy(&incompatible.stderr);
+        let expected = if args.is_empty() {
+            "is_even"
+        } else {
+            "out of date"
+        };
+        assert!(error.contains(expected), "{incompatible:?}");
+        let incompatible = get("3.10.0", args);
+        assert!(!incompatible.status.success(), "{incompatible:?}");
+        assert!(
+            String::from_utf8_lossy(&incompatible.stderr).contains("requires Dart"),
+            "{incompatible:?}"
+        );
+    }
+    let offline = get("3.12.0", &["--offline"]);
     assert!(offline.status.success(), "{offline:?}");
-    let incompatible = get("3.10.0", &[]);
-    assert!(!incompatible.status.success(), "{incompatible:?}");
-    assert!(
-        String::from_utf8_lossy(&incompatible.stderr).contains("requires Dart"),
-        "{incompatible:?}"
-    );
     let output = flux(root, &[]);
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("[PASS] adds up to an even number"));
@@ -561,7 +620,7 @@ fn modulo_uses_euclidean_remainders_and_reports_division_by_zero() {
     let dir = project();
     let root = dir.path();
     let suite = root.join("test/nested/calculator_test.dart");
-    fs::write(&suite, SUITE.replace("expect(result, 5);", "expect(-result % -3, 1);\n    expect(!(-result % 2 == 0), true);\n    expect((-9223372036854775807 - 1) % -1, 0);")).unwrap();
+    fs::write(&suite, SUITE.replace("expect(result, 5);", "expect(-result % -3, 1);\n    expect(!(-result % 2 == 0), true);\n    expect(-9223372036854775808 % -1, 0);")).unwrap();
     let output = flux(root, &[]);
     assert!(output.status.success(), "{output:?}");
     fs::write(
@@ -576,6 +635,43 @@ fn modulo_uses_euclidean_remainders_and_reports_division_by_zero() {
         error.contains("calculator_test.dart:7:") && error.contains("modulo by zero"),
         "{error}"
     );
+}
+
+#[test]
+fn negating_a_computed_minimum_integer_still_overflows() {
+    let result =
+        run_suite("test('overflow', () { final min = -9223372036854775808; expect(-min, 0); });");
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("integer overflow"));
+}
+
+#[test]
+fn local_functions_shadow_re_exports_at_each_library_boundary() {
+    let dir = project();
+    let root = dir.path();
+    for (name, source) in [
+        ("calculator", "export 'facade.dart';\nexport 'shared.dart';"),
+        (
+            "facade",
+            "export 'base.dart';\nint add(int a, int b) => a + b;",
+        ),
+        (
+            "base",
+            "export 'facade.dart';\nexport 'shared.dart';\nint add(int a, int b) => a - b;",
+        ),
+        ("shared", "int total() => 5;"),
+    ] {
+        fs::write(root.join(format!("lib/{name}.dart")), source).unwrap();
+    }
+    fs::write(
+        root.join("test/nested/calculator_test.dart"),
+        SUITE.replace("expect(result, 5)", "expect(result, total())"),
+    )
+    .unwrap();
+
+    let result = flux(root, &[]);
+    assert!(result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stdout).contains("[PASS] adds two numbers"));
 }
 
 #[test]

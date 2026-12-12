@@ -77,9 +77,8 @@ fn suites(root: &Path, file: Option<&Path>) -> Result<Vec<PathBuf>> {
                 .ends_with(b"_test.dart")
                 && (kind.is_file()
                     || (kind.is_symlink()
-                        && fs::metadata(&path)
-                            .with_context(|| format!("checking {}", path.display()))?
-                            .is_file()))
+                        // Report inaccessible targets as suite failures, not discovery failures.
+                        && fs::metadata(&path).map_or(true, |metadata| metadata.is_file())))
             {
                 paths.push(path);
             }

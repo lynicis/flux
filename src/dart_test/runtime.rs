@@ -4,7 +4,7 @@ use super::Program;
 use super::syntax::{Expr, Expression, Function, Op, Statement, Stmt, Type, Value, diagnostic};
 use anyhow::{Result, bail};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, hash_map::Entry};
 use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,39 +58,51 @@ impl Program {
         &self.modules[id.0].source.functions[id.1]
     }
 
-    fn public_names(&self, library: usize) -> Result<Namespace<'_>> {
-        let mut names = HashMap::new();
-        let mut visited = HashSet::new();
-        let mut pending = vec![(None, library)];
-        while let Some((export_line, id)) = pending.pop() {
-            if !visited.insert(id) {
-                continue;
-            }
-            let module = &self.modules[id];
+    fn public_names(&self) -> Result<Vec<Namespace<'_>>> {
+        let mut public = vec![HashMap::new(); self.modules.len()];
+        let mut exporters = vec![Vec::new(); self.modules.len()];
+        let mut pending = Vec::new();
+        for (id, module) in self.modules.iter().enumerate() {
             for (index, function) in module.source.functions.iter().enumerate() {
                 let name = function.name.as_str();
-                if !name.starts_with('_') && names.insert(name, FnId(id, index)).is_some() {
-                    let message = if export_line.is_some() {
-                        "ambiguous export"
-                    } else {
-                        "duplicate function"
-                    };
+                let function_id = FnId(id, index);
+                if public[id].insert(name, function_id).is_some() {
                     return Err(diagnostic(
-                        &self.modules[library].path,
-                        export_line.unwrap_or(function.line),
-                        format_args!("{message} `{name}`"),
+                        &module.path,
+                        function.line,
+                        format_args!("duplicate function `{name}`"),
                     ));
                 }
+                if !name.starts_with('_') {
+                    pending.push((id, name, function_id));
+                }
             }
-            pending.extend(
-                module
-                    .exports
-                    .iter()
-                    .rev()
-                    .map(|&(line, target)| (export_line.or(Some(line)), target)),
-            );
+            public[id].retain(|name, _| !name.starts_with('_'));
+            for &(line, target) in &module.exports {
+                exporters[target].push((id, line));
+            }
         }
-        Ok(names)
+
+        // Seed every local name before propagating exports, including through cycles.
+        while let Some((target, name, function)) = pending.pop() {
+            for &(id, line) in &exporters[target] {
+                match public[id].entry(name) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(function);
+                        pending.push((id, name, function));
+                    }
+                    Entry::Occupied(entry) if entry.get().0 != id && *entry.get() != function => {
+                        return Err(diagnostic(
+                            &self.modules[id].path,
+                            line,
+                            format_args!("ambiguous export `{name}`"),
+                        ));
+                    }
+                    Entry::Occupied(_) => (),
+                }
+            }
+        }
+        Ok(public)
     }
 
     pub(super) fn run(&self) -> Result<bool> {
@@ -111,21 +123,11 @@ impl Program {
             ));
         }
 
-        let public = (0..self.modules.len())
-            .map(|id| self.public_names(id))
-            .collect::<Result<Vec<_>>>()?;
+        let public = self.public_names()?;
         let mut code = Vec::new();
         for (module, source) in self.modules.iter().enumerate() {
             let mut functions = Vec::new();
-            let mut names = HashSet::new();
             for (index, function) in source.source.functions.iter().enumerate() {
-                if !names.insert(&function.name) {
-                    return Err(diagnostic(
-                        &source.path,
-                        function.line,
-                        format_args!("duplicate function `{}`", function.name),
-                    ));
-                }
                 let mut locals = HashMap::new();
                 for (index, (ty, name)) in function.params.iter().enumerate() {
                     let local = Local {
