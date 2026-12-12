@@ -7,8 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-12
+
+### Added
+
+- `flux test [FILE]` runs Flutter suites with `flutter test --no-pub` or interprets a supported subset of pure-Dart tests without a Dart or Flutter SDK.
+- `flux get --dart-version VERSION` resolves dependencies for pure-Dart projects without an installed SDK.
+
 ### Fixed
-- Prevented `flux upgrade` from downgrading locked hosted packages; use `flux get` when a downgrade is required
+
+- Publish GitHub release assets before updating Homebrew, Scoop, and Chocolatey manifests that download them.
+
 ## [0.1.8] - 2026-12-11
 
 ### Fixed
