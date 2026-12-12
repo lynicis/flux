@@ -1,11 +1,11 @@
 ---
 name: flux-cli
-description: Use the flux CLI to manage Flutter/Dart dependencies and run scripts. Load when the user asks to add, remove, upgrade, search, or inspect Dart/Flutter packages, resolve dependencies, run project scripts, or clean build artifacts in a Flutter/Dart project. flux is a fast native replacement for flutter pub that writes pub-compatible output.
+description: Use when working in a Flutter or Dart project with flux, including resolving or inspecting dependencies, running Flutter tests or SDK-free Dart tests, running project scripts, or cleaning build artifacts.
 ---
 
 # flux CLI
 
-flux is a native Rust binary that replaces `flutter pub` for dependency management and script running in Flutter/Dart projects. It writes pub-compatible files (`pubspec.lock`, `.dart_tool/package_config.json`, `.dart_tool/package_graph.json`) so it is fully interoperable with the Flutter toolchain.
+flux is a native Rust CLI for Flutter and Dart dependency management, tests, and scripts. It writes pub-compatible dependency files such as `pubspec.lock` and `.dart_tool/package_config.json`.
 
 ## Global Options
 
@@ -18,7 +18,7 @@ flux is a native Rust binary that replaces `flutter pub` for dependency manageme
 
 | Command | Purpose |
 |---------|---------|
-| `flux get` | Resolve and install dependencies |
+| `flux get [--dart-version VERSION]` | Resolve and install dependencies; specify a target Dart version for SDK-free pure-Dart projects |
 | `flux add <pkgs>` | Add dependencies to pubspec.yaml |
 | `flux remove <pkgs>` | Remove dependencies from pubspec.yaml |
 | `flux upgrade [pkgs]` | Upgrade to compatible versions without downgrading locked hosted packages |
@@ -26,7 +26,8 @@ flux is a native Rust binary that replaces `flutter pub` for dependency manageme
 | `flux deps` | Print the resolved dependency tree |
 | `flux search <query>` | Search pub.dev |
 | `flux info <package>` | Show package details |
-| `flux run [script]` | Run a script from flux.yaml |
+| `flux test [FILE]` | Run Flutter tests or supported pure-Dart tests |
+| `flux run [script]` | Run a configured shell script, not the built-in test runner |
 | `flux init` | Create a flux.yaml with default scripts |
 | `flux clean` | Remove build artifacts |
 
@@ -69,6 +70,9 @@ flux deps --dev --json
 # Search and inspect packages
 flux search state management --limit 20
 flux info provider
+
+# Run tests; add a project-relative file to select just that suite
+flux test test/calculator_test.dart
 
 # Run project scripts
 flux run test

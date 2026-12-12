@@ -18,6 +18,9 @@ Resolve dependencies and install them into the pub cache. Drop-in replacement fo
 |-----|------|-------------|
 | `--offline` | flag | Use only cached packages. No network. |
 | `--dry-run` | flag | Resolve without writing files or downloading. |
+| `--dart-version <VERSION>` | version | Resolve for an explicit target Dart version without detecting an installed SDK. Pure-Dart projects only. |
+
+Use the exact Dart version the project targets. This flag does not install an SDK, enable Flutter dependencies, or change which Dart syntax `flux test` supports.
 
 Resolution order:
 1. Warm cache hit (keyed by pubspec+lock bytes, SDK versions, flux version) → writes `.dart_tool/package_config.json` only.
@@ -114,6 +117,22 @@ Show information about a package.
 Shows: name, latest version, description, homepage, repository, Dart SDK constraint, Flutter SDK constraint, and up to 10 recent versions. JSON includes all versions.
 
 JSON format: `{name, latest, description, homepage, repository, versions[], environment{sdk, flutter}}`
+
+## flux test
+
+Run project tests. Pass `flux test [FILE]` to select one Dart test file; relative paths start at the project root (`pubspec.yaml`), including when `-C` points to a subdirectory. `flux run test` instead runs the configured shell script.
+
+- **Flutter:** If the manifest, local dependencies, or lockfile indicate a Flutter project, Flux uses `FLUTTER_ROOT` or `flutter` on `PATH` to run `flutter test --no-pub` from the project root. Run `flux get` first if dependencies are not ready. Flutter discovers tests when `FILE` is omitted; Flux passes through Flutter's output and exit status.
+- **Pure Dart:** Flux discovers `test/**/*_test.dart` recursively in sorted order without following symlinked directories, or runs the selected `.dart` file. It requires a version 2 `.dart_tool/package_config.json` and the imported source files at their configured paths. The test command itself needs no SDK, does not fetch packages, and does not write project files.
+
+For an unprepared pure-Dart project on a machine without an SDK, substitute the project's target version and run:
+
+```sh
+flux get --dart-version 3.11.0
+flux test test/calculator_test.dart
+```
+
+The standalone runner supports a small, synchronous Dart subset and the testing APIs `test`, `group`, `setUp`, `expect`, `equals`, `isTrue`, and `isFalse`. It does not execute `package:test`'s Dart source and is not a general Dart runtime. Unsupported syntax or options (including async tests, classes, and `dart_test.yaml`) fail rather than being skipped. Failed tests, unsupported suites, and no tests produce a nonzero exit status.
 
 ## flux run
 
