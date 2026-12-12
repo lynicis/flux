@@ -60,8 +60,9 @@ jobs:
             dist/*.zip
           if-no-files-found: error
 
+  # These package manifests point at the GitHub release assets.
   homebrew:
-    needs: build
+    needs: release
     runs-on: ubuntu-latest
     env:
       PACKAGES_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
@@ -98,7 +99,7 @@ jobs:
           git push
 
   scoop:
-    needs: build
+    needs: release
     runs-on: ubuntu-latest
     env:
       PACKAGES_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
@@ -129,7 +130,7 @@ jobs:
           git push
 
   chocolatey:
-    needs: build
+    needs: release
     runs-on: windows-latest
     env:
       CHOCO_API_KEY: ${{ secrets.CHOCO_API_KEY }}
@@ -227,7 +228,7 @@ jobs:
         run: cargo publish --locked
 
   release:
-    needs: [homebrew, scoop, chocolatey, ppa, crates]
+    needs: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
