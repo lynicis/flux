@@ -116,11 +116,12 @@ registry. Use `flux get` if a manifest or SDK change requires a downgrade.
 ## Running tests
 
 Flux recognizes Flutter projects by their Flutter SDK dependencies, Flutter
-environment constraint, or `flutter:` section in `pubspec.yaml`. It runs
-`flutter test --no-pub` from the project root using `FLUTTER_ROOT` or `flutter`
-on `PATH`. Run `flux get` first if dependencies are not ready. An optional
-`FILE` is resolved from the project root and passed to Flutter. Flutter's
-output and exit status pass through unchanged.
+environment constraint, or `flutter:` section in `pubspec.yaml`. It also
+checks transitive Flutter requirements in `pubspec.lock` and local path
+dependencies. It runs `flutter test --no-pub` from the project root using
+`FLUTTER_ROOT` or `flutter` on `PATH`. Run `flux get` first if dependencies
+are not ready. An optional `FILE` is resolved from the project root and
+passed to Flutter. Flutter's output and exit status pass through unchanged.
 
 ### Standalone Dart tests
 
@@ -159,9 +160,10 @@ The Rust interpreter validates each suite and its transitive imports before
 running its `void main()`. This is **not** general Dart or `package:test`
 compatibility. The current subset is:
 
-- **Libraries:** optional `library;` or `library name;`, unprefixed imports,
-  and unconditional `export 'uri';` of source libraries. `package:` paths
-  and relative paths in the same directory or a subdirectory are supported.
+- **Libraries:** optional `library;` or `library name;` (including dotted names),
+  unprefixed imports, and unconditional `export 'uri';` of source libraries.
+  `package:` paths and relative paths in the same directory or a subdirectory
+  are supported.
   Public top-level functions are available through direct imports and
   transitive re-exports; `_private` functions stay local. Ambiguous exports
   fail. No explicit `dart:` libraries, import prefixes, combinators,
@@ -192,8 +194,9 @@ compatibility. The current subset is:
   callback. `setUp` runs before each test in its scope, outermost first and in
   registration order within each scope. Synchronous `() { ... }` callbacks
   share captured bindings, including mutable locals. `expect` checks scalar
-  equality and supports `equals(value)`, `isTrue`, and `isFalse` as its second
-  argument. Other matchers and hooks, async tests, skips, named arguments,
+  equality in tests, setup callbacks, and helpers they call. It supports
+  `equals(value)`, `isTrue`, and `isFalse` as its second argument. Other
+  matchers and hooks, async tests, skips, named arguments,
   reporters, `dart_test.yaml`, and Flutter widget tests are unsupported.
 
 Unsupported syntax, calls, types, or imports produce a source file and line

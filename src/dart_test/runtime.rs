@@ -486,7 +486,7 @@ impl Compiler<'_> {
                 Code::SetUp(self.callback(callback, locals, Scope::Test)?)
             }
             Target::Expect => {
-                if self.scope != Scope::Test {
+                if self.scope == Scope::Registration {
                     return Err(self.error(
                         line,
                         "`expect` is only supported inside test or setup callbacks",
@@ -726,6 +726,11 @@ impl<'a> Vm<'a> {
                     stack.push(Value::Void);
                 }
                 Code::Expect => {
+                    if self.registering {
+                        return Err(error(
+                            "`expect` is only supported inside test or setup callbacks",
+                        ));
+                    }
                     let expected = top(&mut stack);
                     let actual = top(&mut stack);
                     if actual != expected {
@@ -750,8 +755,12 @@ mod tests {
     use std::path::PathBuf;
 
     fn run_main(body: &str) -> Result<bool> {
+        run_source(&format!("void main() {{\n{body}\n}}"))
+    }
+
+    fn run_source(text: &str) -> Result<bool> {
         let path = PathBuf::from("suite.dart");
-        let source = syntax::parse(&path, &format!("void main() {{\n{body}\n}}"))?;
+        let source = syntax::parse(&path, text)?;
         Program {
             modules: vec![Module {
                 path,
@@ -762,6 +771,24 @@ mod tests {
             }],
         }
         .run()
+    }
+
+    #[test]
+    fn assertion_helpers_use_the_active_test_or_setup_context() {
+        let run = |body| {
+            run_source(&format!(
+                "void check(int n) {{ expect(n, 2); }}\nvoid main() {{ {body} }}"
+            ))
+        };
+        assert!(run("setUp(() { check(2); }); test('helper', () { check(2); });").unwrap());
+        assert!(!run("test('failing helper', () { check(3); });").unwrap());
+        for body in ["check(2);", "group('register', () { check(2); });"] {
+            let error = run(body).unwrap_err().to_string();
+            assert!(
+                error.starts_with("suite.dart:1:") && error.contains("expect"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

@@ -315,3 +315,33 @@ impl Program {
         Ok(Self { modules })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_relative_package_roots_from_the_package_config_directory() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let tool = root.join(".dart_tool");
+        fs::create_dir(&tool).unwrap();
+        let config = tool.join("package_config.json");
+        fs::write(
+            &config,
+            r#"{"configVersion":2,"packages":[{"name":"example","rootUri":"../","packageUri":"lib/"}]}"#,
+        )
+        .unwrap();
+
+        let packages = Packages::read(&config).unwrap();
+        assert_eq!(
+            packages
+                .resolve(
+                    &root.join("test/calculator_test.dart"),
+                    "package:example/calculator.dart"
+                )
+                .unwrap(),
+            root.join("lib/calculator.dart")
+        );
+    }
+}

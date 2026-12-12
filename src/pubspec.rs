@@ -3,7 +3,7 @@
 use crate::version::{Version, VersionConstraint};
 use anyhow::{Context, Result, bail};
 use serde_norway::{Mapping, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -176,25 +176,63 @@ impl Pubspec {
     }
 }
 
-pub(crate) fn requires_flutter(path: &Path) -> Result<bool> {
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    // Test dispatch doesn't need to parse constraints or validate dependency sources.
-    let manifest: Value =
-        serde_norway::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    if manifest.get("flutter").is_some()
-        || manifest
-            .get("environment")
-            .is_some_and(|env| env.get("flutter").is_some())
-    {
-        return Ok(true);
+pub(crate) fn requires_flutter(root: &Path) -> Result<bool> {
+    fn read(path: &Path) -> Result<Value> {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        // Test dispatch doesn't need to parse constraints or validate dependency sources.
+        serde_norway::from_str(&text).with_context(|| format!("parsing {}", path.display()))
     }
 
-    Ok([DepKind::Main, DepKind::Dev, DepKind::Override]
-        .into_iter()
-        .filter_map(|kind| manifest.get(kind.section())?.as_mapping())
-        .flat_map(Mapping::values)
-        .any(|dep| dep.get("sdk").and_then(Value::as_str) == Some("flutter")))
+    let mut pending = vec![root.to_path_buf()];
+    let mut seen: HashSet<_> = root.canonicalize().into_iter().collect();
+    let mut overrides = None;
+    while let Some(dir) = pending.pop() {
+        let is_root = dir == root;
+        let path = dir.join("pubspec.yaml");
+        let manifest = if is_root {
+            let manifest = read(&path)?;
+            overrides = manifest.get(DepKind::Override.section()).cloned();
+            manifest
+        } else {
+            // A copied standalone project need not have every dependency's sources.
+            if !path.is_file() {
+                continue;
+            }
+            let Ok(manifest) = read(&path) else { continue };
+            manifest
+        };
+        if (is_root && manifest.get("flutter").is_some())
+            || manifest
+                .get("environment")
+                .is_some_and(|env| env.get("flutter").is_some())
+        {
+            return Ok(true);
+        }
+        for kind in [DepKind::Main, DepKind::Dev, DepKind::Override] {
+            if !is_root && kind != DepKind::Main {
+                continue;
+            }
+            let Some(deps) = manifest.get(kind.section()).and_then(Value::as_mapping) else {
+                continue;
+            };
+            for (name, declared) in deps {
+                let overridden = name.as_str().and_then(|name| overrides.as_ref()?.get(name));
+                let (dep, base) = overridden.map_or((declared, dir.as_path()), |dep| (dep, root));
+                if dep.get("sdk").and_then(Value::as_str) == Some("flutter") {
+                    return Ok(true);
+                }
+                if kind != DepKind::Override
+                    && let Some(path) = dep.get("path").and_then(Value::as_str)
+                    && let Ok(dir) = base.join(path).canonicalize()
+                    && seen.insert(dir.clone())
+                {
+                    pending.push(dir);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The (sdk, flutter) environment constraints of a JSON pubspec, without a

@@ -261,7 +261,20 @@ pub fn run(dir: Option<&Path>, list: bool, script: Option<&str>, args: &[String]
 pub fn test(dir: Option<&Path>, file: Option<&Path>) -> Result<()> {
     let root = find_project_dir(dir)?;
     let file = file.map(|path| root.join(path));
-    if !pubspec::requires_flutter(&root.join("pubspec.yaml"))? {
+    // The lock may record Flutter dependencies not visible in local manifests.
+    let lock_path = root.join("pubspec.lock");
+    let needs_flutter = pubspec::requires_flutter(&root)?
+        || lock_path.is_file()
+            && Lockfile::load(&lock_path)
+                .ok()
+                .flatten()
+                .is_some_and(|lock| {
+                    lock.sdks.contains_key("flutter")
+                    || lock.packages.values().any(|package| {
+                        matches!(&package.source, LockSource::Sdk { name } if name == "flutter")
+                    })
+                });
+    if !needs_flutter {
         return crate::dart_test::run(&root, file);
     }
 

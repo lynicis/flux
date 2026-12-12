@@ -272,7 +272,8 @@ fn lex<'a>(path: &Path, mut source: &'a str) -> Result<Vec<(usize, Token<'a>)>> 
                 (Token::Symbol(&source[..2]), &source[2..])
             }
             [
-                b'(' | b')' | b'{' | b'}' | b';' | b',' | b'=' | b'+' | b'-' | b'*' | b'!' | b'%',
+                b'(' | b')' | b'{' | b'}' | b';' | b',' | b'.' | b'=' | b'+' | b'-' | b'*' | b'!'
+                | b'%',
                 ..,
             ] => (Token::Symbol(&source[..1]), &source[1..]),
             _ => bail!(diagnostic(
@@ -296,6 +297,9 @@ pub(super) fn parse(path: &Path, source: &str) -> Result<Library> {
     };
     if parser.eat("library") && !parser.eat(";") {
         parser.name()?;
+        while parser.eat(".") {
+            parser.name()?;
+        }
         parser.need(";")?;
     }
     let mut directives = Vec::new();
@@ -638,6 +642,18 @@ mod tests {
             let error = parse(path, &source).err().expect("unsupported class");
             assert!(error.to_string().starts_with("suite.dart:2:"), "{error}");
         }
+    }
+
+    #[test]
+    fn accepts_dots_only_between_library_name_segments() {
+        let path = Path::new("suite.dart");
+        for name in ["", "example", "example.src.calculator"] {
+            assert!(parse(path, &format!("library {name}; void main() {{}}")).is_ok());
+        }
+        for name in [".example", "example.", "example..calculator", "example.1"] {
+            assert!(parse(path, &format!("library {name}; void main() {{}}")).is_err());
+        }
+        assert!(parse(path, "int f() => value.member;").is_err());
     }
 
     #[test]
