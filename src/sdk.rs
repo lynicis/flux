@@ -83,13 +83,17 @@ impl Sdk {
             .context("unexpected dart executable layout")?;
         let dart_version = read_standalone_dart_version(root)
             .with_context(|| format!("could not read the Dart version from {}", root.display()))?;
-        Ok(Self {
+        Ok(Self::dart_only(dart_version))
+    }
+
+    pub(crate) fn dart_only(dart_version: Version) -> Self {
+        Self {
             flutter_root: None,
             dart_version,
             flutter_version: None,
             discovery: RwLock::new(Some(Discovery::default())),
             parsed: RwLock::new(BTreeMap::new()),
-        })
+        }
     }
 
     /// Scan the Flutter root's package directories once, without parsing any

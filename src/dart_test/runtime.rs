@@ -1,0 +1,743 @@
+//! Validate and bind all code before running a suite, including functions it never calls.
+
+use super::Program;
+use super::syntax::{Expr, Expression, Function, Op, Statement, Stmt, Type, Value, diagnostic};
+use anyhow::{Result, bail};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FnId(usize, usize);
+
+type Namespace<'a> = HashMap<&'a str, FnId>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Function(FnId),
+    Test,
+    Group,
+    SetUp,
+    Expect,
+    Equals,
+    BoolMatcher(bool),
+}
+
+struct Instruction {
+    line: usize,
+    op: Code,
+}
+
+enum Code {
+    Push(Value),
+    Load(usize),
+    Store,
+    DeclareLate,
+    Assign(usize),
+    Discard,
+    Return,
+    Negate,
+    Not,
+    Binary(Op),
+    Call(FnId, usize),
+    Register(Vec<Instruction>),
+    Group(Vec<Instruction>),
+    SetUp(Vec<Instruction>),
+    Expect,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Registration,
+    Test,
+    Function,
+}
+
+impl Program {
+    fn function(&self, id: FnId) -> &Function {
+        &self.modules[id.0].source.functions[id.1]
+    }
+
+    fn public_names(&self, library: usize) -> Result<Namespace<'_>> {
+        let mut names = HashMap::new();
+        let mut visited = HashSet::new();
+        let mut pending = vec![(None, library)];
+        while let Some((export_line, id)) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let module = &self.modules[id];
+            for (index, function) in module.source.functions.iter().enumerate() {
+                let name = function.name.as_str();
+                if !name.starts_with('_') && names.insert(name, FnId(id, index)).is_some() {
+                    let message = if export_line.is_some() {
+                        "ambiguous export"
+                    } else {
+                        "duplicate function"
+                    };
+                    return Err(diagnostic(
+                        &self.modules[library].path,
+                        export_line.unwrap_or(function.line),
+                        format_args!("{message} `{name}`"),
+                    ));
+                }
+            }
+            pending.extend(
+                module
+                    .exports
+                    .iter()
+                    .rev()
+                    .map(|&(line, target)| (export_line.or(Some(line)), target)),
+            );
+        }
+        Ok(names)
+    }
+
+    pub(super) fn run(&self) -> Result<bool> {
+        let entry = &self.modules[0];
+        let main = entry
+            .source
+            .functions
+            .iter()
+            .position(|f| f.name == "main")
+            .ok_or_else(|| diagnostic(&entry.path, 1, "expected `void main()` in test suite"))?;
+        let main = FnId(0, main);
+        let function = self.function(main);
+        if function.result != Type::Void || !function.params.is_empty() {
+            return Err(diagnostic(
+                &entry.path,
+                function.line,
+                "expected `void main()` in test suite",
+            ));
+        }
+
+        let public = (0..self.modules.len())
+            .map(|id| self.public_names(id))
+            .collect::<Result<Vec<_>>>()?;
+        let mut code = Vec::new();
+        for (module, source) in self.modules.iter().enumerate() {
+            let mut functions = Vec::new();
+            let mut names = HashSet::new();
+            for (index, function) in source.source.functions.iter().enumerate() {
+                if !names.insert(&function.name) {
+                    return Err(diagnostic(
+                        &source.path,
+                        function.line,
+                        format_args!("duplicate function `{}`", function.name),
+                    ));
+                }
+                let mut locals = HashMap::new();
+                for (index, (ty, name)) in function.params.iter().enumerate() {
+                    let local = Local {
+                        ty: *ty,
+                        slot: index,
+                        mutable: true,
+                    };
+                    if locals.insert(name.as_str(), local).is_some() {
+                        return Err(diagnostic(
+                            &source.path,
+                            function.line,
+                            format_args!("duplicate parameter `{name}`"),
+                        ));
+                    }
+                }
+                let compiler = Compiler {
+                    program: self,
+                    public: &public,
+                    module,
+                    scope: if FnId(module, index) == main {
+                        Scope::Registration
+                    } else {
+                        Scope::Function
+                    },
+                };
+                functions.push(compiler.body(
+                    &function.body,
+                    locals,
+                    function.result,
+                    function.line,
+                )?);
+            }
+            code.push(functions);
+        }
+
+        let mut vm = Vm {
+            program: self,
+            code: &code,
+            tests: Vec::new(),
+            groups: vec![Group::default()],
+            group: 0,
+            steps: STEP_LIMIT,
+        };
+        vm.execute(0, &code[0][main.1], Vec::new(), 0)?;
+        let tests = std::mem::take(&mut vm.tests);
+        if tests.is_empty() {
+            return Err(diagnostic(
+                &entry.path,
+                function.line,
+                "no tests registered",
+            ));
+        }
+        let mut passed = true;
+        for test in tests {
+            vm.steps = STEP_LIMIT;
+            let name = test.name.escape_debug();
+            match vm.run_test(test.group, test.body) {
+                Ok(_) => println!("[PASS] {name} ({})", entry.path.display()),
+                Err(error) => {
+                    println!("[FAIL] {name} ({})", entry.path.display());
+                    eprintln!("{error:#}");
+                    passed = false;
+                }
+            }
+        }
+        Ok(passed)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Local {
+    ty: Type,
+    slot: usize,
+    mutable: bool,
+}
+
+type Locals<'a> = HashMap<&'a str, Local>;
+
+struct Compiler<'a> {
+    program: &'a Program,
+    public: &'a [Namespace<'a>],
+    module: usize,
+    scope: Scope,
+}
+
+impl Compiler<'_> {
+    fn error(&self, line: usize, message: impl std::fmt::Display) -> anyhow::Error {
+        diagnostic(&self.program.modules[self.module].path, line, message)
+    }
+
+    fn lookup(&self, name: &str, line: usize) -> Result<Option<Target>> {
+        let modules = &self.program.modules;
+        let find = |module: usize| {
+            modules[module]
+                .source
+                .functions
+                .iter()
+                .position(|f| f.name == name)
+                .map(|index| Target::Function(FnId(module, index)))
+        };
+        let mut target = find(self.module);
+        if target.is_some() || name.starts_with('_') {
+            return Ok(target);
+        }
+        if modules[self.module].test_api {
+            target = match name {
+                "test" => Some(Target::Test),
+                "group" => Some(Target::Group),
+                "setUp" => Some(Target::SetUp),
+                "expect" => Some(Target::Expect),
+                "equals" => Some(Target::Equals),
+                "isTrue" => Some(Target::BoolMatcher(true)),
+                "isFalse" => Some(Target::BoolMatcher(false)),
+                _ => None,
+            };
+        }
+        for &import in &modules[self.module].imports {
+            if let Some(&id) = self.public[import].get(name) {
+                let imported = Target::Function(id);
+                if target.is_some() && target != Some(imported) {
+                    return Err(self.error(line, format_args!("ambiguous imported name `{name}`")));
+                }
+                target = Some(imported);
+            }
+        }
+        Ok(target)
+    }
+
+    fn target(&self, name: &str, line: usize, locals: &Locals<'_>) -> Result<Target> {
+        if locals.contains_key(name) {
+            return Err(self.error(line, format_args!("local `{name}` is not a function")));
+        }
+        self.lookup(name, line)?.ok_or_else(|| {
+            self.error(
+                line,
+                format_args!("unknown or unsupported function `{name}`"),
+            )
+        })
+    }
+
+    fn body<'a>(
+        &self,
+        body: &'a [Stmt],
+        mut locals: Locals<'a>,
+        result: Type,
+        line: usize,
+    ) -> Result<Vec<Instruction>> {
+        let mut instructions = Vec::new();
+        let mut returned = false;
+        for stmt in body {
+            let at = stmt.line;
+            if returned {
+                return Err(self.error(at, "statements after a return are unsupported"));
+            }
+            let op = match &stmt.kind {
+                Statement::Local {
+                    declared,
+                    name,
+                    initializer,
+                    mutable,
+                } => {
+                    if locals.contains_key(name.as_str())
+                        || self
+                            .lookup(name, at)?
+                            .is_some_and(|target| !matches!(target, Target::BoolMatcher(_)))
+                    {
+                        return Err(self.error(
+                            at,
+                            format_args!("duplicate or shadowing local `{name}` is unsupported"),
+                        ));
+                    }
+                    let (ty, op) = if let Some(expr) = initializer {
+                        let ty = self.expr(expr, &locals, &mut instructions)?;
+                        self.scalar(expr.line, ty)?;
+                        self.require(expr.line, declared.unwrap_or(ty), ty)?;
+                        (ty, Code::Store)
+                    } else {
+                        (
+                            declared.expect("late local with an explicit type"),
+                            Code::DeclareLate,
+                        )
+                    };
+                    locals.insert(
+                        name,
+                        Local {
+                            ty,
+                            slot: locals.len(),
+                            mutable: *mutable,
+                        },
+                    );
+                    op
+                }
+                Statement::Assign(name, value) => {
+                    let local = self.local(name, at, &locals)?;
+                    if !local.mutable {
+                        return Err(
+                            self.error(at, format_args!("cannot assign to final local `{name}`"))
+                        );
+                    }
+                    let ty = self.expr(value, &locals, &mut instructions)?;
+                    self.require(value.line, local.ty, ty)?;
+                    Code::Assign(local.slot)
+                }
+                Statement::Return(value) => {
+                    if let Some(value) = value {
+                        let ty = self.expr(value, &locals, &mut instructions)?;
+                        self.scalar(value.line, ty)?;
+                        self.require(at, result, ty)?;
+                    } else {
+                        self.require(at, result, Type::Void)?;
+                        instructions.push(Instruction {
+                            line: at,
+                            op: Code::Push(Value::Void),
+                        });
+                    }
+                    returned = true;
+                    Code::Return
+                }
+                Statement::Eval(expr) => {
+                    self.expr(expr, &locals, &mut instructions)?;
+                    Code::Discard
+                }
+            };
+            instructions.push(Instruction { line: at, op });
+        }
+        if !returned && result != Type::Void {
+            return Err(self.error(
+                line,
+                format_args!("missing return value of type `{result}`"),
+            ));
+        }
+        Ok(instructions)
+    }
+
+    fn scalar(&self, line: usize, ty: Type) -> Result<()> {
+        if ty == Type::Void {
+            return Err(self.error(line, "expected a scalar value, got `void`"));
+        }
+        Ok(())
+    }
+
+    fn require(&self, line: usize, expected: Type, actual: Type) -> Result<()> {
+        if expected != actual {
+            return Err(self.error(line, format_args!("expected `{expected}`, got `{actual}`")));
+        }
+        Ok(())
+    }
+
+    fn local(&self, name: &str, line: usize, locals: &Locals<'_>) -> Result<Local> {
+        locals
+            .get(name)
+            .copied()
+            .ok_or_else(|| self.error(line, format_args!("unknown or unsupported value `{name}`")))
+    }
+
+    fn callback(&self, expr: &Expr, locals: &Locals<'_>, scope: Scope) -> Result<Vec<Instruction>> {
+        let Expression::Callback(body) = &expr.kind else {
+            return Err(self.error(expr.line, "expected a synchronous callback `() { ... }`"));
+        };
+        Compiler { scope, ..*self }.body(body, locals.clone(), Type::Void, expr.line)
+    }
+
+    fn expr(&self, expr: &Expr, locals: &Locals<'_>, out: &mut Vec<Instruction>) -> Result<Type> {
+        let line = expr.line;
+        let (op, ty) = match &expr.kind {
+            Expression::Literal(value) => (Code::Push(value.clone()), value.ty()),
+            Expression::Local(name) => {
+                let local = self.local(name, line, locals)?;
+                (Code::Load(local.slot), local.ty)
+            }
+            Expression::Callback(_) => {
+                return Err(self.error(
+                    line,
+                    "callbacks are supported only in supported test API calls",
+                ));
+            }
+            Expression::Negate(value) => {
+                let ty = self.expr(value, locals, out)?;
+                self.require(line, Type::Int, ty)?;
+                (Code::Negate, Type::Int)
+            }
+            Expression::Not(value) => {
+                let ty = self.expr(value, locals, out)?;
+                self.require(line, Type::Bool, ty)?;
+                (Code::Not, Type::Bool)
+            }
+            Expression::Binary(op, lhs, rhs) => {
+                let left = self.expr(lhs, locals, out)?;
+                let right = self.expr(rhs, locals, out)?;
+                let ty = match op {
+                    Op::Eq | Op::Ne => {
+                        self.scalar(lhs.line, left)?;
+                        self.scalar(rhs.line, right)?;
+                        Type::Bool
+                    }
+                    _ => {
+                        self.require(lhs.line, Type::Int, left)?;
+                        self.require(rhs.line, Type::Int, right)?;
+                        Type::Int
+                    }
+                };
+                (Code::Binary(*op), ty)
+            }
+            Expression::Call(name, args) => match self.target(name, line, locals)? {
+                Target::Function(id) => {
+                    let function = self.program.function(id);
+                    if args.len() != function.params.len() {
+                        return Err(self.error(
+                            line,
+                            format_args!(
+                                "`{name}` takes {} positional arguments, got {}",
+                                function.params.len(),
+                                args.len()
+                            ),
+                        ));
+                    }
+                    for (actual, (expected, _)) in args.iter().zip(&function.params) {
+                        let ty = self.expr(actual, locals, out)?;
+                        self.require(actual.line, *expected, ty)?;
+                    }
+                    (Code::Call(id, args.len()), function.result)
+                }
+                target @ (Target::Test | Target::Group) => {
+                    if self.scope != Scope::Registration {
+                        return Err(self.error(
+                            line,
+                            format_args!("`{name}` is only supported while registering tests"),
+                        ));
+                    }
+                    let [description, callback] = args.as_slice() else {
+                        return Err(
+                            self.error(line, format_args!("expected `{name}(name, () {{ ... }})`"))
+                        );
+                    };
+                    let ty = self.expr(description, locals, out)?;
+                    self.require(description.line, Type::String, ty)?;
+                    let is_group = target == Target::Group;
+                    let body = self.callback(
+                        callback,
+                        locals,
+                        if is_group {
+                            Scope::Registration
+                        } else {
+                            Scope::Test
+                        },
+                    )?;
+                    (
+                        if is_group {
+                            Code::Group(body)
+                        } else {
+                            Code::Register(body)
+                        },
+                        Type::Void,
+                    )
+                }
+                Target::SetUp => {
+                    if self.scope != Scope::Registration {
+                        return Err(
+                            self.error(line, "`setUp` is only supported while registering tests")
+                        );
+                    }
+                    let [callback] = args.as_slice() else {
+                        return Err(self.error(line, "expected `setUp(() { ... })`"));
+                    };
+                    (
+                        Code::SetUp(self.callback(callback, locals, Scope::Test)?),
+                        Type::Void,
+                    )
+                }
+                Target::Expect => {
+                    if self.scope != Scope::Test {
+                        return Err(self.error(
+                            line,
+                            "`expect` is only supported inside test or setup callbacks",
+                        ));
+                    }
+                    let [actual, expected] = args.as_slice() else {
+                        return Err(self.error(line, "expected `expect(actual, expected)`"));
+                    };
+                    let ty = self.expr(actual, locals, out)?;
+                    self.scalar(actual.line, ty)?;
+                    if let Expression::Local(name) = &expected.kind
+                        && !locals.contains_key(name.as_str())
+                        && let Some(Target::BoolMatcher(value)) =
+                            self.lookup(name, expected.line)?
+                    {
+                        out.push(Instruction {
+                            line: expected.line,
+                            op: Code::Push(Value::Bool(value)),
+                        });
+                    } else {
+                        let value = if let Expression::Call(name, args) = &expected.kind
+                            && self.target(name, expected.line, locals)? == Target::Equals
+                        {
+                            let [value] = args.as_slice() else {
+                                return Err(self.error(expected.line, "expected `equals(value)`"));
+                            };
+                            value
+                        } else {
+                            expected
+                        };
+                        let ty = self.expr(value, locals, out)?;
+                        self.scalar(value.line, ty)?;
+                    }
+                    (Code::Expect, Type::Void)
+                }
+                Target::BoolMatcher(_) => {
+                    return Err(
+                        self.error(line, format_args!("`{name}` is a matcher, not a function"))
+                    );
+                }
+                Target::Equals => {
+                    return Err(self.error(
+                        line,
+                        "`equals` is only supported as the second argument to `expect`",
+                    ));
+                }
+            },
+        };
+        out.push(Instruction { line, op });
+        Ok(ty)
+    }
+}
+
+const STEP_LIMIT: usize = 1_000_000;
+
+// Each callback gets its own frame but captures the enclosing bindings, not their values.
+type Slot = Rc<RefCell<Option<Value>>>;
+
+#[derive(Clone)]
+struct Callback<'a> {
+    code: &'a [Instruction],
+    locals: Vec<Slot>,
+}
+
+struct Test<'a> {
+    name: String,
+    group: usize,
+    body: Callback<'a>,
+}
+
+#[derive(Default)]
+struct Group<'a> {
+    parent: Option<usize>,
+    name: String,
+    setups: Vec<Callback<'a>>,
+}
+
+struct Vm<'a> {
+    program: &'a Program,
+    code: &'a [Vec<Vec<Instruction>>],
+    tests: Vec<Test<'a>>,
+    groups: Vec<Group<'a>>,
+    group: usize,
+    steps: usize,
+}
+
+impl<'a> Vm<'a> {
+    fn run_test(&mut self, group: usize, body: Callback<'a>) -> Result<Value> {
+        let mut groups = Vec::new();
+        let mut next = Some(group);
+        while let Some(id) = next {
+            groups.push(id);
+            next = self.groups[id].parent;
+        }
+        for group in groups.into_iter().rev() {
+            for index in 0..self.groups[group].setups.len() {
+                let setup = self.groups[group].setups[index].clone();
+                self.execute(0, setup.code, setup.locals, 0)?;
+            }
+        }
+        self.execute(0, body.code, body.locals, 0)
+    }
+
+    fn execute(
+        &mut self,
+        module: usize,
+        code: &'a [Instruction],
+        mut locals: Vec<Slot>,
+        depth: usize,
+    ) -> Result<Value> {
+        let path = &self.program.modules[module].path;
+        let mut stack = Vec::new();
+        for Instruction { line, op } in code {
+            let error = |msg| diagnostic(path, *line, msg);
+            self.steps = self
+                .steps
+                .checked_sub(1)
+                .ok_or_else(|| error("execution step limit exceeded"))?;
+            // The compiler supplies each instruction's stack operands and types.
+            let top = |stack: &mut Vec<Value>| stack.pop().expect("compiled stack operand");
+            let integer = |value| match value {
+                Value::Int(n) => n,
+                _ => unreachable!("compiled integer operand"),
+            };
+            match op {
+                Code::Push(value) => stack.push(value.clone()),
+                Code::Load(slot) => stack.push(
+                    locals[*slot]
+                        .borrow()
+                        .clone()
+                        .ok_or_else(|| error("late local read before initialization"))?,
+                ),
+                Code::Store => locals.push(Rc::new(RefCell::new(Some(top(&mut stack))))),
+                Code::DeclareLate => locals.push(Rc::new(RefCell::new(None))),
+                Code::Assign(slot) => *locals[*slot].borrow_mut() = Some(top(&mut stack)),
+                Code::Discard => {
+                    top(&mut stack);
+                }
+                Code::Return => return Ok(top(&mut stack)),
+                Code::Negate => {
+                    let n = integer(top(&mut stack));
+                    stack.push(Value::Int(
+                        n.checked_neg().ok_or_else(|| error("integer overflow"))?,
+                    ));
+                }
+                Code::Not => {
+                    let Value::Bool(value) = top(&mut stack) else {
+                        unreachable!("compiled boolean operand");
+                    };
+                    stack.push(Value::Bool(!value));
+                }
+                Code::Binary(op) => {
+                    let right = top(&mut stack);
+                    let left = top(&mut stack);
+                    let value = match op {
+                        Op::Eq => Value::Bool(left == right),
+                        Op::Ne => Value::Bool(left != right),
+                        _ => {
+                            let (left, right) = (integer(left), integer(right));
+                            let n = match op {
+                                Op::Add => left.checked_add(right),
+                                Op::Sub => left.checked_sub(right),
+                                Op::Mul => left.checked_mul(right),
+                                Op::Modulo => Some(match right {
+                                    0 => return Err(error("modulo by zero")),
+                                    -1 => 0, // i64::MIN % -1 would overflow in Rust.
+                                    _ => left.rem_euclid(right),
+                                }),
+                                _ => unreachable!(),
+                            };
+                            Value::Int(n.ok_or_else(|| error("integer overflow"))?)
+                        }
+                    };
+                    stack.push(value);
+                }
+                Code::Call(FnId(module, index), argc) => {
+                    if depth == 64 {
+                        return Err(error("Dart call depth limit exceeded"));
+                    }
+                    let args = stack
+                        .split_off(stack.len() - argc)
+                        .into_iter()
+                        .map(|arg| Rc::new(RefCell::new(Some(arg))))
+                        .collect();
+                    let value =
+                        self.execute(*module, &self.code[*module][*index], args, depth + 1)?;
+                    stack.push(value);
+                }
+                Code::Register(code) | Code::Group(code) => {
+                    let Value::String(name) = top(&mut stack) else {
+                        unreachable!("compiled test/group description");
+                    };
+                    let group = &self.groups[self.group];
+                    let name = if group.parent.is_some() {
+                        format!("{} {name}", group.name)
+                    } else {
+                        name
+                    };
+                    if matches!(op, Code::Group(_)) {
+                        let parent = self.group;
+                        self.group = self.groups.len();
+                        self.groups.push(Group {
+                            parent: Some(parent),
+                            name,
+                            setups: Vec::new(),
+                        });
+                        self.execute(module, code, locals.clone(), depth + 1)?;
+                        self.group = parent;
+                    } else {
+                        self.tests.push(Test {
+                            name,
+                            group: self.group,
+                            body: Callback {
+                                code,
+                                locals: locals.clone(),
+                            },
+                        });
+                    }
+                    stack.push(Value::Void);
+                }
+                Code::SetUp(code) => {
+                    self.groups[self.group].setups.push(Callback {
+                        code,
+                        locals: locals.clone(),
+                    });
+                    stack.push(Value::Void);
+                }
+                Code::Expect => {
+                    let expected = top(&mut stack);
+                    let actual = top(&mut stack);
+                    if actual != expected {
+                        bail!(diagnostic(
+                            path,
+                            *line,
+                            format_args!("expected {expected}, got {actual}")
+                        ));
+                    }
+                    stack.push(Value::Void);
+                }
+            }
+        }
+        Ok(Value::Void)
+    }
+}

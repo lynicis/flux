@@ -89,7 +89,7 @@ agents](https://github.com/vercel-labs/skills/blob/main/docs/agents.md).
 
 ```text
 flux init [--name NAME]            create flux.yaml with default scripts (optional if scripts are in pubspec.yaml)
-flux get [--offline] [--dry-run]   resolve and install dependencies
+flux get [--offline] [--dry-run] [--dart-version VERSION]
 flux add <pkg[@constraint]>... [--dev] [--dry-run]
 flux remove <pkg>... [--dry-run]
 flux upgrade [pkg]... [--dry-run]  upgrade to compatible versions
@@ -97,6 +97,7 @@ flux outdated [--json]
 flux deps [--dev] [--json]
 flux search <query> [--limit N] [--json]
 flux info <package> [--json]
+flux test [FILE]                  interpret tests in the supported Dart subset
 flux run [--list] <script> [args...]
 flux clean [--all]             remove build artifacts and generated files
 ```
@@ -111,6 +112,85 @@ registry. Use `flux get` if a manifest or SDK change requires a downgrade.
 `clean` removes `build/`, `.dart_tool/`, `.flutter-plugins`,
 `.flutter-plugins-dependencies`, and `.packages`; pass `--all` to also remove
 `pubspec.lock`.
+
+## Standalone Dart tests
+
+`flux -C path/to/project test` runs `test/**/*_test.dart` recursively, in
+sorted file order, without following symlinked directories. Use
+`flux -C path/to/project test test/example_test.dart` to run just one `.dart`
+file. `-C` can point to a directory inside the project; relative file selectors
+start at the `pubspec.yaml` directory. Flux reports each test by name and exits
+nonzero on a failed test, a suite it cannot run, or when no tests are found.
+`flux run test` still runs the configured shell script, not this interpreter.
+
+Copy the native Flux binary, your sources, `.dart_tool/package_config.json`
+(version 2), and any **imported** dependency sources needed by that config.
+`package:` imports use its `rootUri` and `packageUri` entries. Paths must still
+resolve on the destination machine; copying a config does not relocate
+absolute paths. Flux does not load a Dart or Flutter SDK, fetch packages, or
+write project files.
+
+To start from an unprepared pure-Dart project **without an installed SDK**,
+resolve and download packages explicitly with Flux, then run the tests:
+
+```sh
+flux -C path/to/project get --dart-version 3.11.0
+flux -C path/to/project test
+```
+
+Set `--dart-version` to the exact Dart version targeted by the project. It is
+used to check and resolve package constraints; it does not install an SDK,
+enable Flutter dependencies, or make the interpreter compatible with that
+Dart release. Without the flag, `flux get` still detects the installed SDK.
+The [offline verification](docs/standalone-dart-verification.md) runs both
+unchanged tests from the published `is_even` 1.0.1 release and shows how an
+application-only mutation fails one of them by name.
+
+The Rust interpreter validates each suite and its transitive imports before
+running its `void main()`. This is **not** general Dart or `package:test`
+compatibility. The current subset is:
+
+- **Libraries:** optional `library;` or `library name;`, unprefixed imports,
+  and unconditional `export 'uri';` of source libraries. `package:` paths
+  and relative paths in the same directory or a subdirectory are supported.
+  Public top-level functions are available through direct imports and
+  transitive re-exports; `_private` functions stay local. Ambiguous exports
+  fail. No explicit `dart:` libraries, import prefixes, combinators,
+  conditional directives, parts, or language version overrides.
+- **Functions and statements:** synchronous top-level functions with explicit
+  return types and typed required positional parameters. Return and parameter
+  types are `int`, `bool`, and `String`, plus `void` for block-bodied functions.
+  Value-returning functions can also use `=>`. Blocks allow initialized
+  `var`, `final`, and explicitly typed locals, expression statements, and a
+  final `return` (`return;` for `void`). A typed mutable `late` local can be
+  declared without an initializer; reading it before assignment fails.
+  `name = value;` assigns to a mutable local or parameter with type checking.
+  No `late final`, lazy initializers, compound assignments, or assignment
+  expressions. Local shadowing is limited.
+- **Expressions:** decimal signed-64-bit-range integers, `true`/`false`, plain
+  single- or double-quoted strings, local and parameter reads, named
+  calls with positional arguments, and parentheses. Operators are integer `+`,
+  `-`, `*`, `%` (Euclidean modulo), unary `-`, Boolean `!`, and scalar `==`
+  and `!=`. Integer overflow and modulo by zero are errors.
+  Line and nested block comments are accepted. No strings with escapes or
+  interpolation, collections, nullable types, floating point, generics,
+  classes, member access, branches, loops, exceptions, or async code.
+- **Testing APIs:** importing `package:test/test.dart` enables Rust
+  implementations of `test`, `group`, `setUp`, `expect`, `equals`, `isTrue`,
+  and `isFalse`; Flux resolves the `test` package entry but does not execute
+  its Dart source. Register tests and nested groups from `main` or a `group`
+  callback. `setUp` runs before each test in its scope, outermost first and in
+  registration order within each scope. Synchronous `() { ... }` callbacks
+  share captured bindings, including mutable locals. `expect` checks scalar
+  equality and supports `equals(value)`, `isTrue`, and `isFalse` as its second
+  argument. Other matchers and hooks, async tests, skips, named arguments,
+  reporters, `dart_test.yaml`, and Flutter widget tests are unsupported.
+
+Unsupported syntax, calls, types, or imports produce a source file and line
+diagnostic instead of being skipped. The interpreter also bounds library count,
+expression nesting and length, call depth, and the instructions run by `main`
+or any one test, including its setup. Flux is not a replacement for the Dart
+analyzer; in particular, it checks late initialization at runtime.
 
 ## Scripts
 

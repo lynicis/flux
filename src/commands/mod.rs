@@ -258,6 +258,10 @@ pub fn run(dir: Option<&Path>, list: bool, script: Option<&str>, args: &[String]
     scripts::execute(&project_dir, &config, script, args)
 }
 
+pub fn test(dir: Option<&Path>, file: Option<&Path>) -> Result<()> {
+    crate::dart_test::run(dir, file)
+}
+
 pub fn clean(dir: Option<&Path>, all: bool) -> Result<()> {
     let dir = find_project_dir(dir)?;
 

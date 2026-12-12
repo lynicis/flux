@@ -160,9 +160,18 @@ fn print_changes(old: Option<&Lockfile>, new: &Lockfile) {
     }
 }
 
-pub fn get(dir: Option<&Path>, offline: bool, dry_run: bool, verbose: bool) -> Result<()> {
+pub fn get(
+    dir: Option<&Path>,
+    offline: bool,
+    dry_run: bool,
+    verbose: bool,
+    dart_version: Option<crate::version::Version>,
+) -> Result<()> {
     let project_dir = find_project_dir(dir)?;
-    let sdk = Sdk::detect()?;
+    let sdk = match dart_version {
+        Some(version) => Sdk::dart_only(version),
+        None => Sdk::detect()?,
+    };
     run_get(
         warm::warm_dir(),
         project_dir,
