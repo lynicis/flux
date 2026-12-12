@@ -3,7 +3,6 @@
 mod runtime;
 mod syntax;
 
-use crate::commands::find_project_dir;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -12,8 +11,7 @@ use std::path::{Path, PathBuf};
 use syntax::{Library, diagnostic};
 use url::Url;
 
-pub(crate) fn run(dir: Option<&Path>, file: Option<&Path>) -> Result<()> {
-    let root = find_project_dir(dir)?;
+pub(crate) fn run(root: &Path, file: Option<PathBuf>) -> Result<()> {
     let config = root.join("dart_test.yaml");
     if config
         .try_exists()
@@ -25,7 +23,7 @@ pub(crate) fn run(dir: Option<&Path>, file: Option<&Path>) -> Result<()> {
             "dart_test.yaml is unsupported by the standalone runner",
         ));
     }
-    let suites = suites(&root, file)?;
+    let suites = suites(root, file)?;
     let packages = Packages::read(&root.join(".dart_tool/package_config.json"))?;
     let mut failed = 0;
     for suite in &suites {
@@ -45,9 +43,8 @@ pub(crate) fn run(dir: Option<&Path>, file: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-fn suites(root: &Path, file: Option<&Path>) -> Result<Vec<PathBuf>> {
-    if let Some(file) = file {
-        let path = root.join(file);
+fn suites(root: &Path, file: Option<PathBuf>) -> Result<Vec<PathBuf>> {
+    if let Some(path) = file {
         if !is_dart(&path) || !path.is_file() {
             bail!("expected a Dart test file at {}", path.display());
         }

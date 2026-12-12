@@ -97,7 +97,7 @@ flux outdated [--json]
 flux deps [--dev] [--json]
 flux search <query> [--limit N] [--json]
 flux info <package> [--json]
-flux test [FILE]                  interpret tests in the supported Dart subset
+flux test [FILE]                  run Flutter tests or interpret standalone Dart tests
 flux run [--list] <script> [args...]
 flux clean [--all]             remove build artifacts and generated files
 ```
@@ -113,10 +113,19 @@ registry. Use `flux get` if a manifest or SDK change requires a downgrade.
 `.flutter-plugins-dependencies`, and `.packages`; pass `--all` to also remove
 `pubspec.lock`.
 
-## Standalone Dart tests
+## Running tests
 
-`flux -C path/to/project test` runs `test/**/*_test.dart` recursively, in
-sorted file order, without following symlinked directories. Use
+Flux recognizes Flutter projects by their Flutter SDK dependencies, Flutter
+environment constraint, or `flutter:` section in `pubspec.yaml`. It runs
+`flutter test --no-pub` from the project root using `FLUTTER_ROOT` or `flutter`
+on `PATH`. Run `flux get` first if dependencies are not ready. An optional
+`FILE` is resolved from the project root and passed to Flutter. Flutter's
+output and exit status pass through unchanged.
+
+### Standalone Dart tests
+
+In pure-Dart projects, `flux -C path/to/project test` runs `test/**/*_test.dart`
+recursively, in sorted file order, without following symlinked directories. Use
 `flux -C path/to/project test test/example_test.dart` to run just one `.dart`
 file. `-C` can point to a directory inside the project; relative file selectors
 start at the `pubspec.yaml` directory. Flux reports each test by name and exits
@@ -167,12 +176,13 @@ compatibility. The current subset is:
   `name = value;` assigns to a mutable local or parameter with type checking.
   No `late final`, lazy initializers, compound assignments, or assignment
   expressions. Local shadowing is limited.
-- **Expressions:** decimal signed-64-bit-range integers, `true`/`false`, plain
-  single- or double-quoted strings, local and parameter reads, named
-  calls with positional arguments, and parentheses. Operators are integer `+`,
+- **Expressions:** decimal signed-64-bit-range integers, `true`/`false`,
+  single-line strings (including raw strings and escapes for quotes, `\`,
+  and `$`), local and parameter reads, named calls with positional arguments,
+  and parentheses. Operators are integer `+`,
   `-`, `*`, `%` (Euclidean modulo), unary `-`, Boolean `!`, and scalar `==`
   and `!=`. Integer overflow and modulo by zero are errors.
-  Line and nested block comments are accepted. No strings with escapes or
+  Line and nested block comments are accepted. No other string escapes,
   interpolation, collections, nullable types, floating point, generics,
   classes, member access, branches, loops, exceptions, or async code.
 - **Testing APIs:** importing `package:test/test.dart` enables Rust

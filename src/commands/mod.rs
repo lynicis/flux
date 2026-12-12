@@ -11,10 +11,10 @@ use crate::cache::{self, Cache};
 use crate::lockfile::{LockSource, LockedPackage, Lockfile};
 use crate::provider::NetworkProvider;
 use crate::pubdev::{Client, SharedHttp};
-use crate::pubspec::Pubspec;
+use crate::pubspec::{self, Pubspec};
 use crate::resolver::{HostedVersionFloors, LockedPackages, Resolution, Resolver};
 use crate::scripts;
-use crate::sdk::Sdk;
+use crate::sdk::{self, Sdk};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -259,7 +259,21 @@ pub fn run(dir: Option<&Path>, list: bool, script: Option<&str>, args: &[String]
 }
 
 pub fn test(dir: Option<&Path>, file: Option<&Path>) -> Result<()> {
-    crate::dart_test::run(dir, file)
+    let root = find_project_dir(dir)?;
+    let file = file.map(|path| root.join(path));
+    if !pubspec::requires_flutter(&root.join("pubspec.yaml"))? {
+        return crate::dart_test::run(&root, file);
+    }
+
+    let flutter = sdk::find_flutter_executable()
+        .context("could not find Flutter; set FLUTTER_ROOT or add flutter to PATH")?;
+    let status = std::process::Command::new(absolute(&flutter)?)
+        .current_dir(root)
+        .args(["test", "--no-pub"])
+        .args(file)
+        .status()
+        .with_context(|| format!("running flutter test via {}", flutter.display()))?;
+    scripts::ScriptExit::check(status)
 }
 
 pub fn clean(dir: Option<&Path>, all: bool) -> Result<()> {

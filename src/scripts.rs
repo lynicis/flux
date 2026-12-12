@@ -5,11 +5,20 @@ use serde_norway::Value;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus};
 
-/// Returned when a user script finishes with a non-zero exit code.
+/// Propagate a script or test runner's failure to the CLI without printing a second error.
 #[derive(Debug)]
 pub struct ScriptExit(pub i32);
+
+impl ScriptExit {
+    pub(crate) fn check(status: ExitStatus) -> Result<()> {
+        if !status.success() {
+            return Err(Self(status.code().unwrap_or(1)).into());
+        }
+        Ok(())
+    }
+}
 
 impl fmt::Display for ScriptExit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -39,19 +48,7 @@ impl Config {
             bail!("flux.yaml must be a YAML mapping");
         };
         let name = map.get("name").and_then(Value::as_str).map(str::to_string);
-        let mut scripts = BTreeMap::new();
-        if let Some(Value::Mapping(entries)) = map.get("scripts") {
-            for (key, value) in entries {
-                let Some(name) = key.as_str() else {
-                    bail!("script names must be strings");
-                };
-                scripts.insert(name.to_string(), parse_script(name, value)?);
-            }
-        } else if let Some(other) = map.get("scripts")
-            && !other.is_null()
-        {
-            bail!("`scripts` must be a mapping");
-        }
+        let scripts = parse_scripts(map.get("scripts"), "`scripts`")?;
         Ok(Self { name, scripts })
     }
 
@@ -65,28 +62,13 @@ impl Config {
     /// Returns `None` if no `flux:` section exists.
     pub fn from_pubspec(text: &str) -> Result<Option<Self>> {
         let value: Value = serde_norway::from_str(text)?;
-        let Some(map) = value.as_mapping() else {
+        let Some(flux) = value.get("flux") else {
             return Ok(None);
         };
-        let Some(flux) = map.get("flux") else {
-            return Ok(None);
-        };
-        let Some(flux_map) = flux.as_mapping() else {
-            bail!("`flux` in pubspec.yaml must be a mapping");
-        };
-        let mut scripts = BTreeMap::new();
-        if let Some(Value::Mapping(entries)) = flux_map.get("scripts") {
-            for (key, value) in entries {
-                let Some(name) = key.as_str() else {
-                    bail!("script names must be strings");
-                };
-                scripts.insert(name.to_string(), parse_script(name, value)?);
-            }
-        } else if let Some(other) = flux_map.get("scripts")
-            && !other.is_null()
-        {
-            bail!("`flux.scripts` in pubspec.yaml must be a mapping");
-        }
+        let flux_map = flux
+            .as_mapping()
+            .context("`flux` in pubspec.yaml must be a mapping")?;
+        let scripts = parse_scripts(flux_map.get("scripts"), "`flux.scripts` in pubspec.yaml")?;
         Ok(Some(Self {
             name: None,
             scripts,
@@ -94,44 +76,49 @@ impl Config {
     }
 }
 
-fn parse_script(name: &str, value: &Value) -> Result<Script> {
-    match value {
-        Value::String(run) if !run.trim().is_empty() => Ok(Script {
-            run: run.clone(),
-            description: None,
-            env: BTreeMap::new(),
-        }),
-        Value::String(_) => bail!("script `{name}` has an empty command"),
-        Value::Mapping(map) => {
-            let run = map
-                .get("run")
-                .and_then(Value::as_str)
-                .with_context(|| format!("script `{name}` is missing `run`"))?
-                .to_string();
-            if run.trim().is_empty() {
-                bail!("script `{name}` has an empty command");
-            }
-            let description = map
-                .get("description")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let mut env = BTreeMap::new();
-            if let Some(Value::Mapping(entries)) = map.get("env") {
-                for (key, value) in entries {
-                    let (Some(key), Some(value)) = (key.as_str(), scalar(value)) else {
-                        bail!("script `{name}` has an invalid `env` entry");
-                    };
-                    env.insert(key.to_string(), value);
-                }
-            }
-            Ok(Script {
-                run,
-                description,
-                env,
-            })
+fn parse_scripts(value: Option<&Value>, field: &str) -> Result<BTreeMap<String, Script>> {
+    let mut scripts = BTreeMap::new();
+    if let Some(Value::Mapping(entries)) = value {
+        for (key, value) in entries {
+            let name = key.as_str().context("script names must be strings")?;
+            scripts.insert(name.to_owned(), parse_script(name, value)?);
         }
-        _ => bail!("script `{name}` must be a string or mapping"),
+    } else if value.is_some_and(|v| !v.is_null()) {
+        bail!("{field} must be a mapping");
     }
+    Ok(scripts)
+}
+
+fn parse_script(name: &str, value: &Value) -> Result<Script> {
+    let run = match value {
+        Value::String(run) => run.as_str(),
+        Value::Mapping(map) => map
+            .get("run")
+            .and_then(Value::as_str)
+            .with_context(|| format!("script `{name}` is missing `run`"))?,
+        _ => bail!("script `{name}` must be a string or mapping"),
+    };
+    if run.trim().is_empty() {
+        bail!("script `{name}` has an empty command");
+    }
+    let description = value
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let mut env = BTreeMap::new();
+    if let Some(Value::Mapping(entries)) = value.get("env") {
+        for (key, value) in entries {
+            let (Some(key), Some(value)) = (key.as_str(), scalar(value)) else {
+                bail!("script `{name}` has an invalid `env` entry");
+            };
+            env.insert(key.to_string(), value);
+        }
+    }
+    Ok(Script {
+        run: run.to_owned(),
+        description,
+        env,
+    })
 }
 
 fn scalar(value: &Value) -> Option<String> {
@@ -215,24 +202,14 @@ pub fn execute(project_dir: &Path, config: &Config, name: &str, args: &[String])
         );
     };
 
-    let mut command = build_shell_command(&script.run, name, args);
-    command
+    let status = build_shell_command(&script.run, name, args)
         .current_dir(project_dir)
         .env("FLUX_ROOT", project_dir)
         .env("FLUX_SCRIPT", name)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-    for (key, value) in &script.env {
-        command.env(key, value);
-    }
-    let status = command
+        .envs(&script.env)
         .status()
         .with_context(|| format!("running script `{name}`"))?;
-    if !status.success() {
-        return Err(ScriptExit(status.code().unwrap_or(1)).into());
-    }
-    Ok(())
+    ScriptExit::check(status)
 }
 
 #[cfg(not(windows))]

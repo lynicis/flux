@@ -64,7 +64,7 @@ status=0
 cat unsupported.log
 test "$status" -eq 1
 grep -qE '/lib/src/is_even.dart:[0-9]+:.*unsupported' unsupported.log
-if grep -q '^\[PASS\]' unsupported.log; then exit 1; fi
+if grep -qE '^\[(PASS|FAIL)\]' unsupported.log; then exit 1; fi
 
 mkdir script-project
 printf 'name: shell_dispatch\n' > script-project/pubspec.yaml

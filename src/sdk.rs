@@ -45,7 +45,7 @@ struct Discovery {
 
 impl Sdk {
     pub fn detect() -> Result<Self> {
-        if let Some(root) = std::env::var_os("FLUTTER_ROOT").map(PathBuf::from)
+        if let Some(root) = flutter_root_from_env()
             && root.join("packages").is_dir()
         {
             return Self::from_flutter_root(&root);
@@ -308,6 +308,24 @@ fn read_flutter_version(root: &Path) -> Option<Version> {
     let version_path = root.join("version");
     let text = std::fs::read_to_string(version_path).ok()?;
     Version::parse(text.trim()).ok()
+}
+
+fn flutter_root_from_env() -> Option<PathBuf> {
+    std::env::var_os("FLUTTER_ROOT")
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from)
+}
+
+pub(crate) fn find_flutter_executable() -> Option<PathBuf> {
+    let executable = if cfg!(windows) {
+        "flutter.bat"
+    } else {
+        "flutter"
+    };
+    flutter_root_from_env()
+        .map(|root| root.join("bin").join(executable))
+        .filter(|path| path.is_file())
+        .or_else(|| find_on_path("flutter"))
 }
 
 fn find_flutter_root() -> Result<Option<PathBuf>> {

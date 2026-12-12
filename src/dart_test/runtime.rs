@@ -125,40 +125,20 @@ impl Program {
 
         let public = self.public_names()?;
         let mut code = Vec::new();
-        for (module, source) in self.modules.iter().enumerate() {
+        for (id, module) in self.modules.iter().enumerate() {
             let mut functions = Vec::new();
-            for (index, function) in source.source.functions.iter().enumerate() {
-                let mut locals = HashMap::new();
-                for (index, (ty, name)) in function.params.iter().enumerate() {
-                    let local = Local {
-                        ty: *ty,
-                        slot: index,
-                        mutable: true,
-                    };
-                    if locals.insert(name.as_str(), local).is_some() {
-                        return Err(diagnostic(
-                            &source.path,
-                            function.line,
-                            format_args!("duplicate parameter `{name}`"),
-                        ));
-                    }
-                }
+            for (index, function) in module.source.functions.iter().enumerate() {
                 let compiler = Compiler {
                     program: self,
                     public: &public,
-                    module,
-                    scope: if FnId(module, index) == main {
+                    module: id,
+                    scope: if FnId(id, index) == main {
                         Scope::Registration
                     } else {
                         Scope::Function
                     },
                 };
-                functions.push(compiler.body(
-                    &function.body,
-                    locals,
-                    function.result,
-                    function.line,
-                )?);
+                functions.push(compiler.function(function)?);
             }
             code.push(functions);
         }
@@ -170,8 +150,10 @@ impl Program {
             groups: vec![Group::default()],
             group: 0,
             steps: STEP_LIMIT,
+            registering: true,
         };
         vm.execute(0, &code[0][main.1], Vec::new(), 0)?;
+        vm.registering = false;
         let tests = std::mem::take(&mut vm.tests);
         if tests.is_empty() {
             return Err(diagnostic(
@@ -219,20 +201,17 @@ impl Compiler<'_> {
     }
 
     fn lookup(&self, name: &str, line: usize) -> Result<Option<Target>> {
-        let modules = &self.program.modules;
-        let find = |module: usize| {
-            modules[module]
-                .source
-                .functions
-                .iter()
-                .position(|f| f.name == name)
-                .map(|index| Target::Function(FnId(module, index)))
-        };
-        let mut target = find(self.module);
+        let module = &self.program.modules[self.module];
+        let mut target = module
+            .source
+            .functions
+            .iter()
+            .position(|f| f.name == name)
+            .map(|index| Target::Function(FnId(self.module, index)));
         if target.is_some() || name.starts_with('_') {
             return Ok(target);
         }
-        if modules[self.module].test_api {
+        if module.test_api {
             target = match name {
                 "test" => Some(Target::Test),
                 "group" => Some(Target::Group),
@@ -244,7 +223,7 @@ impl Compiler<'_> {
                 _ => None,
             };
         }
-        for &import in &modules[self.module].imports {
+        for &import in &module.imports {
             if let Some(&id) = self.public[import].get(name) {
                 let imported = Target::Function(id);
                 if target.is_some() && target != Some(imported) {
@@ -266,6 +245,21 @@ impl Compiler<'_> {
                 format_args!("unknown or unsupported function `{name}`"),
             )
         })
+    }
+
+    fn function(&self, function: &Function) -> Result<Vec<Instruction>> {
+        let mut locals = Locals::new();
+        for (slot, (ty, name)) in function.params.iter().enumerate() {
+            let local = Local {
+                ty: *ty,
+                slot,
+                mutable: true,
+            };
+            if locals.insert(name, local).is_some() {
+                return Err(self.error(function.line, format_args!("duplicate parameter `{name}`")));
+            }
+        }
+        self.body(&function.body, locals, function.result, function.line)
     }
 
     fn body<'a>(
@@ -431,128 +425,128 @@ impl Compiler<'_> {
                 };
                 (Code::Binary(*op), ty)
             }
-            Expression::Call(name, args) => match self.target(name, line, locals)? {
-                Target::Function(id) => {
-                    let function = self.program.function(id);
-                    if args.len() != function.params.len() {
-                        return Err(self.error(
-                            line,
-                            format_args!(
-                                "`{name}` takes {} positional arguments, got {}",
-                                function.params.len(),
-                                args.len()
-                            ),
-                        ));
-                    }
-                    for (actual, (expected, _)) in args.iter().zip(&function.params) {
-                        let ty = self.expr(actual, locals, out)?;
-                        self.require(actual.line, *expected, ty)?;
-                    }
-                    (Code::Call(id, args.len()), function.result)
-                }
-                target @ (Target::Test | Target::Group) => {
-                    if self.scope != Scope::Registration {
-                        return Err(self.error(
-                            line,
-                            format_args!("`{name}` is only supported while registering tests"),
-                        ));
-                    }
-                    let [description, callback] = args.as_slice() else {
-                        return Err(
-                            self.error(line, format_args!("expected `{name}(name, () {{ ... }})`"))
-                        );
-                    };
-                    let ty = self.expr(description, locals, out)?;
-                    self.require(description.line, Type::String, ty)?;
-                    let is_group = target == Target::Group;
-                    let body = self.callback(
-                        callback,
-                        locals,
-                        if is_group {
-                            Scope::Registration
-                        } else {
-                            Scope::Test
-                        },
-                    )?;
-                    (
-                        if is_group {
-                            Code::Group(body)
-                        } else {
-                            Code::Register(body)
-                        },
-                        Type::Void,
-                    )
-                }
-                Target::SetUp => {
-                    if self.scope != Scope::Registration {
-                        return Err(
-                            self.error(line, "`setUp` is only supported while registering tests")
-                        );
-                    }
-                    let [callback] = args.as_slice() else {
-                        return Err(self.error(line, "expected `setUp(() { ... })`"));
-                    };
-                    (
-                        Code::SetUp(self.callback(callback, locals, Scope::Test)?),
-                        Type::Void,
-                    )
-                }
-                Target::Expect => {
-                    if self.scope != Scope::Test {
-                        return Err(self.error(
-                            line,
-                            "`expect` is only supported inside test or setup callbacks",
-                        ));
-                    }
-                    let [actual, expected] = args.as_slice() else {
-                        return Err(self.error(line, "expected `expect(actual, expected)`"));
-                    };
-                    let ty = self.expr(actual, locals, out)?;
-                    self.scalar(actual.line, ty)?;
-                    if let Expression::Local(name) = &expected.kind
-                        && !locals.contains_key(name.as_str())
-                        && let Some(Target::BoolMatcher(value)) =
-                            self.lookup(name, expected.line)?
-                    {
-                        out.push(Instruction {
-                            line: expected.line,
-                            op: Code::Push(Value::Bool(value)),
-                        });
-                    } else {
-                        let value = if let Expression::Call(name, args) = &expected.kind
-                            && self.target(name, expected.line, locals)? == Target::Equals
-                        {
-                            let [value] = args.as_slice() else {
-                                return Err(self.error(expected.line, "expected `equals(value)`"));
-                            };
-                            value
-                        } else {
-                            expected
-                        };
-                        let ty = self.expr(value, locals, out)?;
-                        self.scalar(value.line, ty)?;
-                    }
-                    (Code::Expect, Type::Void)
-                }
-                Target::BoolMatcher(_) => {
-                    return Err(
-                        self.error(line, format_args!("`{name}` is a matcher, not a function"))
-                    );
-                }
-                Target::Equals => {
-                    return Err(self.error(
-                        line,
-                        "`equals` is only supported as the second argument to `expect`",
-                    ));
-                }
-            },
+            Expression::Call(name, args) => self.call(name, args, line, locals, out)?,
         };
         out.push(Instruction { line, op });
         Ok(ty)
     }
+
+    fn call(
+        &self,
+        name: &str,
+        args: &[Expr],
+        line: usize,
+        locals: &Locals<'_>,
+        out: &mut Vec<Instruction>,
+    ) -> Result<(Code, Type)> {
+        let target = self.target(name, line, locals)?;
+        let op = match target {
+            Target::Function(id) => {
+                let function = self.program.function(id);
+                if args.len() != function.params.len() {
+                    return Err(self.error(
+                        line,
+                        format_args!(
+                            "`{name}` takes {} positional arguments, got {}",
+                            function.params.len(),
+                            args.len()
+                        ),
+                    ));
+                }
+                for (actual, (expected, _)) in args.iter().zip(&function.params) {
+                    let ty = self.expr(actual, locals, out)?;
+                    self.require(actual.line, *expected, ty)?;
+                }
+                return Ok((Code::Call(id, args.len()), function.result));
+            }
+            Target::Test | Target::Group | Target::SetUp if self.scope != Scope::Registration => {
+                return Err(self.error(
+                    line,
+                    format_args!("`{name}` is only supported while registering tests"),
+                ));
+            }
+            Target::Test | Target::Group => {
+                let [description, callback] = args else {
+                    return Err(
+                        self.error(line, format_args!("expected `{name}(name, () {{ ... }})`"))
+                    );
+                };
+                let ty = self.expr(description, locals, out)?;
+                self.require(description.line, Type::String, ty)?;
+                if target == Target::Group {
+                    Code::Group(self.callback(callback, locals, Scope::Registration)?)
+                } else {
+                    Code::Register(self.callback(callback, locals, Scope::Test)?)
+                }
+            }
+            Target::SetUp => {
+                let [callback] = args else {
+                    return Err(self.error(line, "expected `setUp(() { ... })`"));
+                };
+                Code::SetUp(self.callback(callback, locals, Scope::Test)?)
+            }
+            Target::Expect => {
+                if self.scope != Scope::Test {
+                    return Err(self.error(
+                        line,
+                        "`expect` is only supported inside test or setup callbacks",
+                    ));
+                }
+                let [actual, expected] = args else {
+                    return Err(self.error(line, "expected `expect(actual, expected)`"));
+                };
+                let ty = self.expr(actual, locals, out)?;
+                self.scalar(actual.line, ty)?;
+                self.matcher(expected, locals, out)?;
+                Code::Expect
+            }
+            Target::BoolMatcher(_) => {
+                return Err(self.error(line, format_args!("`{name}` is a matcher, not a function")));
+            }
+            Target::Equals => {
+                return Err(self.error(
+                    line,
+                    "`equals` is only supported as the second argument to `expect`",
+                ));
+            }
+        };
+        Ok((op, Type::Void))
+    }
+
+    fn matcher(
+        &self,
+        expected: &Expr,
+        locals: &Locals<'_>,
+        out: &mut Vec<Instruction>,
+    ) -> Result<()> {
+        let line = expected.line;
+        if let Expression::Local(name) = &expected.kind
+            && !locals.contains_key(name.as_str())
+            && let Some(Target::BoolMatcher(value)) = self.lookup(name, line)?
+        {
+            out.push(Instruction {
+                line,
+                op: Code::Push(Value::Bool(value)),
+            });
+            return Ok(());
+        }
+        let value = if let Expression::Call(name, args) = &expected.kind
+            && self.target(name, line, locals)? == Target::Equals
+        {
+            let [value] = args.as_slice() else {
+                return Err(self.error(line, "expected `equals(value)`"));
+            };
+            value
+        } else {
+            expected
+        };
+        let ty = self.expr(value, locals, out)?;
+        self.scalar(value.line, ty)
+    }
 }
 
 const STEP_LIMIT: usize = 1_000_000;
+const CALL_DEPTH_LIMIT: usize = 64;
 
 // Each callback gets its own frame but captures the enclosing bindings, not their values.
 type Slot = Rc<RefCell<Option<Value>>>;
@@ -583,6 +577,7 @@ struct Vm<'a> {
     groups: Vec<Group<'a>>,
     group: usize,
     steps: usize,
+    registering: bool,
 }
 
 impl<'a> Vm<'a> {
@@ -610,6 +605,10 @@ impl<'a> Vm<'a> {
         depth: usize,
     ) -> Result<Value> {
         let path = &self.program.modules[module].path;
+        if depth >= CALL_DEPTH_LIMIT {
+            let line = code.first().map_or(1, |instruction| instruction.line);
+            return Err(diagnostic(path, line, "Dart call depth limit exceeded"));
+        }
         let mut stack = Vec::new();
         for Instruction { line, op } in code {
             let error = |msg| diagnostic(path, *line, msg);
@@ -675,9 +674,6 @@ impl<'a> Vm<'a> {
                     stack.push(value);
                 }
                 Code::Call(FnId(module, index), argc) => {
-                    if depth == 64 {
-                        return Err(error("Dart call depth limit exceeded"));
-                    }
                     let args = stack
                         .split_off(stack.len() - argc)
                         .into_iter()
@@ -686,6 +682,9 @@ impl<'a> Vm<'a> {
                     let value =
                         self.execute(*module, &self.code[*module][*index], args, depth + 1)?;
                     stack.push(value);
+                }
+                Code::Register(_) | Code::Group(_) | Code::SetUp(_) if !self.registering => {
+                    return Err(error("registration is closed after tests start running"));
                 }
                 Code::Register(code) | Code::Group(code) => {
                     let Value::String(name) = top(&mut stack) else {
@@ -741,5 +740,58 @@ impl<'a> Vm<'a> {
             }
         }
         Ok(Value::Void)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dart_test::{Module, syntax};
+    use std::path::PathBuf;
+
+    fn run_main(body: &str) -> Result<bool> {
+        let path = PathBuf::from("suite.dart");
+        let source = syntax::parse(&path, &format!("void main() {{\n{body}\n}}"))?;
+        Program {
+            modules: vec![Module {
+                path,
+                source,
+                imports: Vec::new(),
+                exports: Vec::new(),
+                test_api: true,
+            }],
+        }
+        .run()
+    }
+
+    #[test]
+    fn reports_the_unknown_call_line_inside_parentheses() {
+        let error = run_main("test('invalid', () { expect((\n  missing()\n), 0); });")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("suite.dart:3:") && error.contains("missing"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn limits_recursion_through_groups_and_function_calls() {
+        let error = run_main("group('recursive', () { main(); });").unwrap_err();
+        assert!(
+            error.to_string().contains("Dart call depth limit exceeded"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn rejects_late_registration_from_test_and_setup_callbacks() {
+        for body in [
+            "test('reenter', () { main(); });",
+            "group('register', () {}); test('reenter', () { main(); });",
+            "setUp(() { main(); }); test('registered', () {});",
+        ] {
+            assert!(!run_main(body).unwrap(), "{body}");
+        }
     }
 }

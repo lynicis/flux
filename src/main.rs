@@ -95,7 +95,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Interpret supported Dart tests without a Dart or Flutter SDK
+    /// Run tests with Flutter or the SDK-free Dart interpreter
     Test {
         /// Dart file relative to the project root (defaults to test/**/*_test.dart)
         file: Option<PathBuf>,

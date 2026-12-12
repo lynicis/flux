@@ -176,6 +176,27 @@ impl Pubspec {
     }
 }
 
+pub(crate) fn requires_flutter(path: &Path) -> Result<bool> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    // Test dispatch doesn't need to parse constraints or validate dependency sources.
+    let manifest: Value =
+        serde_norway::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    if manifest.get("flutter").is_some()
+        || manifest
+            .get("environment")
+            .is_some_and(|env| env.get("flutter").is_some())
+    {
+        return Ok(true);
+    }
+
+    Ok([DepKind::Main, DepKind::Dev, DepKind::Override]
+        .into_iter()
+        .filter_map(|kind| manifest.get(kind.section())?.as_mapping())
+        .flat_map(Mapping::values)
+        .any(|dep| dep.get("sdk").and_then(Value::as_str) == Some("flutter")))
+}
+
 /// The (sdk, flutter) environment constraints of a JSON pubspec, without a
 /// full parse; used to order pub.dev version candidates cheaply.
 pub(crate) fn json_environment(

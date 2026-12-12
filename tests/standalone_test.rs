@@ -75,6 +75,60 @@ fn prefixes_nested_test_names_and_does_not_count_groups_as_tests() {
 }
 
 #[test]
+fn runs_tests_with_unicode_and_escaped_punctuation_in_descriptions() {
+    let result = run_suite(
+        r#"
+        group('İşlem → sürücü\'nün', () {
+          test("\"\$50\" \\ 🚗", () {
+            expect('sürücü\'nün', "sürücü'nün");
+          });
+        });
+        "#,
+    );
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        stdout.starts_with(r#"[PASS] İşlem → sürücü\'nün \"$50\" \\ 🚗 ("#),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn runs_tests_with_literal_dollars_and_backslashes_in_raw_descriptions() {
+    let result = run_suite(
+        r#"
+        group(r'${label}', () {
+          test(r"C:\test\", () { expect(r'$name', '\$name'); });
+        });
+        "#,
+    );
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        stdout.starts_with(r"[PASS] ${label} C:\\test\\ ("),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn rejects_unsupported_string_forms_in_test_descriptions() {
+    for (description, message) in [
+        (r"'$name'", "interpolation"),
+        (r"'\u2192'", "unsupported string escape"),
+        ("r'''multiple'''", "multiline strings"),
+        ("'first\nsecond'", "multiline strings"),
+    ] {
+        let result = run_suite(&format!("test({description}, () {{}});"));
+        assert!(!result.status.success(), "{description}: {result:?}");
+        assert!(result.stdout.is_empty(), "{description}: {result:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(message), "{description}: {stderr}");
+    }
+}
+
+#[test]
 fn an_empty_group_description_still_prefixes_the_test_name() {
     let result = run_suite("group('', () { test('leaf', () { expect(1, 1); }); });");
     assert!(result.status.success(), "{result:?}");
@@ -623,18 +677,21 @@ fn modulo_uses_euclidean_remainders_and_reports_division_by_zero() {
     fs::write(&suite, SUITE.replace("expect(result, 5);", "expect(-result % -3, 1);\n    expect(!(-result % 2 == 0), true);\n    expect(-9223372036854775808 % -1, 0);")).unwrap();
     let output = flux(root, &[]);
     assert!(output.status.success(), "{output:?}");
-    fs::write(
-        &suite,
-        SUITE.replace("expect(result, 5)", "expect(result % 0, 5)"),
-    )
-    .unwrap();
-    let output = flux(root, &[]);
-    assert!(!output.status.success(), "{output:?}");
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        error.contains("calculator_test.dart:7:") && error.contains("modulo by zero"),
-        "{error}"
-    );
+    for (expression, line) in [("result % 0", 7), ("result\n      % 0", 8)] {
+        fs::write(
+            &suite,
+            SUITE.replace("result, 5", &format!("{expression}, 5")),
+        )
+        .unwrap();
+        let output = flux(root, &[]);
+        assert!(!output.status.success(), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains(&format!("calculator_test.dart:{line}:"))
+                && error.contains("modulo by zero"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
