@@ -24,6 +24,47 @@ It shares the pub cache and writes a pub-compatible `pubspec.lock` and
 | Ubuntu (PPA) | `sudo add-apt-repository ppa:lynicis/flux && sudo apt install flux` |
 | Cargo (Rust 1.92+) | `cargo install flux-pm` |
 
+## Benchmark
+
+![Terminal recording of the flux get and flux test benchmarks](assets/benchmark.gif)
+
+Local results on Apple Silicon with Flux 0.2.0, Flutter 3.50.3, and Dart 3.14.3.
+Each command was measured five times after warmup.
+
+### Benchmarking `flux get`
+
+All runs used the same app with 77 dependencies and a warm pub cache. For the
+rows marked “no `.dart_tool`”, the directory was removed before each run.
+
+| Command                             |    Median |      Best | vs `flutter pub get` |
+| ----------------------------------- | --------: | --------: | -------------------: |
+| `flutter pub get`                   | 773.89 ms | 718.65 ms |             baseline |
+| `flux get`                          |   4.07 ms |   3.34 ms |          190x faster |
+| `flutter pub get` (no `.dart_tool`) | 769.74 ms | 726.31 ms |             baseline |
+| `flux get` (no `.dart_tool`)        |   5.29 ms |   4.56 ms |          145x faster |
+| `flux get --offline`                |   3.05 ms |   2.80 ms |          254x faster |
+
+On repeat runs, Flux can reuse the lockfile and cached packages instead of
+solving again. Its warm cache also lets it skip re-parsing package manifests
+when the inputs haven't changed. Flux leaves `.dart_tool/package_config.json`
+alone when the package list is unchanged.
+
+### Benchmarking `flux test`
+
+The benchmark uses a small calculator suite in two temporary projects. It
+resolves dependencies before timing and alternates which runner goes first.
+
+| Project         | Command                 |     Median |       Best |   vs SDK runner |
+| --------------- | ----------------------- | ---------: | ---------: | --------------: |
+| Standalone Dart | `dart test`             |  295.08 ms |  292.58 ms |        baseline |
+| Standalone Dart | `flux test`             |    2.72 ms |    2.26 ms |  108.5× as fast |
+| Flutter         | `flutter test --no-pub` | 1282.94 ms | 1243.27 ms |        baseline |
+| Flutter         | `flux test`             | 1277.32 ms | 1260.31 ms | 0.44% less time |
+
+The Dart comparison includes runner startup; it does not predict speed on
+larger suites. The Flutter comparison measures delegation overhead, not a
+different test runner. Neither comparison has a pass/fail timing threshold.
+
 ### Quick start
 
 From an existing Flutter or Dart project, check the installation and install the project's dependencies:
@@ -223,48 +264,7 @@ control where arguments go. If the command doesn't reference positional
 arguments, Flux appends them. On Windows, Flux passes the command and arguments
 to `cmd /C`.
 
-## Benchmark
-
-![Terminal recording of the flux get and flux test benchmarks](assets/benchmark.gif)
-
-Local results on Apple Silicon with Flux 0.2.0, Flutter 3.50.3, and Dart 3.14.3.
-Each command was measured five times after warmup.
-
-### Benchmarking `flux get`
-
-All runs used the same app with 77 dependencies and a warm pub cache. For the
-rows marked “no `.dart_tool`”, the directory was removed before each run.
-
-| Command                             |    Median |      Best | vs `flutter pub get` |
-| ----------------------------------- | --------: | --------: | -------------------: |
-| `flutter pub get`                   | 773.89 ms | 718.65 ms |             baseline |
-| `flux get`                          |   4.07 ms |   3.34 ms |          190x faster |
-| `flutter pub get` (no `.dart_tool`) | 769.74 ms | 726.31 ms |             baseline |
-| `flux get` (no `.dart_tool`)        |   5.29 ms |   4.56 ms |          145x faster |
-| `flux get --offline`                |   3.05 ms |   2.80 ms |          254x faster |
-
-On repeat runs, Flux can reuse the lockfile and cached packages instead of
-solving again. Its warm cache also lets it skip re-parsing package manifests
-when the inputs haven't changed. Flux leaves `.dart_tool/package_config.json`
-alone when the package list is unchanged.
-
-### Benchmarking `flux test`
-
-The benchmark uses a small calculator suite in two temporary projects. It
-resolves dependencies before timing and alternates which runner goes first.
-
-| Project         | Command                 |     Median |       Best |   vs SDK runner |
-| --------------- | ----------------------- | ---------: | ---------: | --------------: |
-| Standalone Dart | `dart test`             |  295.08 ms |  292.58 ms |        baseline |
-| Standalone Dart | `flux test`             |    2.72 ms |    2.26 ms |  108.5× as fast |
-| Flutter         | `flutter test --no-pub` | 1282.94 ms | 1243.27 ms |        baseline |
-| Flutter         | `flux test`             | 1277.32 ms | 1260.31 ms | 0.44% less time |
-
-The Dart comparison includes runner startup; it does not predict speed on
-larger suites. The Flutter comparison measures delegation overhead, not a
-different test runner. Neither comparison has a pass/fail timing threshold.
-
-### Recording and reproduction
+### Benchmark recording and reproduction
 
 With Flutter on `PATH` and access to pub.dev, run the [dependency benchmark](tests/benchmark.rs)
 and [test-runner benchmark](tests/test_benchmark.rs) from this repository:
