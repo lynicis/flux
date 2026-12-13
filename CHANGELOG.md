@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-13
+
+### Changed
+
+- Speed up standalone Dart test runs by reusing parsed imports across suites while keeping validation, compilation, and runtime state isolated.
+- Add test-runner benchmarks and reorganize the README around installation and everyday commands.
+
 ## [0.2.0] - 2026-12-12
 
 ### Added
