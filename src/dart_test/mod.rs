@@ -8,6 +8,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use syntax::{Library, diagnostic};
 use url::Url;
 
@@ -25,9 +26,12 @@ pub(crate) fn run(root: &Path, file: Option<PathBuf>) -> Result<()> {
     }
     let suites = suites(root, file)?;
     let packages = Packages::read(&root.join(".dart_tool/package_config.json"))?;
+    let mut parsed = ParsedImports::default();
+    let share_imports = suites.len() > 1;
     let mut failed = 0;
     for suite in &suites {
-        let result = Program::load(suite, &packages).and_then(|program| program.run());
+        let result = Program::load(suite, &packages, &mut parsed, share_imports)
+            .and_then(|program| program.run());
         match result {
             Ok(true) => (),
             Ok(false) => failed += 1,
@@ -226,9 +230,40 @@ fn directory_url(base: &Url, uri: &str) -> Result<Url> {
     }
 }
 
+#[derive(Default)]
+struct ParsedImports {
+    libraries: HashMap<PathBuf, Rc<Library>>,
+    retained_source_bytes: usize,
+}
+
+impl ParsedImports {
+    fn read(&mut self, path: &Path, reuse: bool) -> Result<Rc<Library>> {
+        if reuse && let Some(source) = self.libraries.get(path) {
+            return Ok(Rc::clone(source));
+        }
+        if !fs::metadata(path)
+            .with_context(|| format!("reading {}", path.display()))?
+            .is_file()
+        {
+            bail!("not a regular Dart source file: {}", path.display());
+        }
+        let text =
+            fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let source = Rc::new(syntax::parse(path, &text)?);
+        // shortcut: budget uses source size as a proxy; add AST accounting if retained memory becomes a problem.
+        let charge = text.len().max(1024);
+        if reuse && charge <= 1024 * 1024 - self.retained_source_bytes {
+            self.libraries
+                .insert(path.to_path_buf(), Rc::clone(&source));
+            self.retained_source_bytes += charge;
+        }
+        Ok(source)
+    }
+}
+
 struct Module {
     path: PathBuf,
-    source: Library,
+    source: Rc<Library>,
     imports: Vec<usize>,
     exports: Vec<(usize, usize)>,
     test_api: bool,
@@ -239,44 +274,46 @@ struct Program {
 }
 
 impl Program {
-    fn load(suite: &Path, packages: &Packages) -> Result<Self> {
-        fn read(path: PathBuf) -> Result<Module> {
-            if !fs::metadata(&path)
-                .with_context(|| format!("reading {}", path.display()))?
-                .is_file()
-            {
-                bail!("not a regular Dart source file: {}", path.display());
-            }
-            let text =
-                fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-            let source = syntax::parse(&path, &text)?;
-            Ok(Module {
+    fn load(
+        suite: &Path,
+        packages: &Packages,
+        parsed: &mut ParsedImports,
+        share_imports: bool,
+    ) -> Result<Self> {
+        fn module(path: PathBuf, source: Rc<Library>) -> Module {
+            Module {
                 path,
                 source,
                 imports: Vec::new(),
                 exports: Vec::new(),
                 test_api: false,
-            })
+            }
         }
 
         let entry = file_url(suite)?
             .to_file_path()
             .map_err(|()| anyhow!("invalid suite path {}", suite.display()))?;
         let mut ids = HashMap::from([(entry.clone(), 0)]);
-        let mut modules = vec![read(entry)?];
+        let source = parsed.read(&entry, false)?;
+        let mut modules = vec![module(entry, source)];
         let mut id = 0;
         while id < modules.len() {
             let mut imports = Vec::new();
             let mut exports = Vec::new();
             let mut test_api = false;
-            for syntax::Directive { line, uri, export } in
-                std::mem::take(&mut modules[id].source.directives)
+            let source = Rc::clone(&modules[id].source);
+            for &syntax::Directive {
+                line,
+                ref uri,
+                export,
+            } in &source.directives
             {
+                let uri = uri.as_str();
                 let path = &modules[id].path;
                 let action = if export { "export" } else { "import" };
                 let context = || diagnostic(path, line, format_args!("{action} `{uri}`"));
                 if !export && uri == "package:test/test.dart" {
-                    packages.resolve(path, &uri).with_context(context)?;
+                    packages.resolve(path, uri).with_context(context)?;
                     test_api = true;
                     continue;
                 }
@@ -287,7 +324,7 @@ impl Program {
                         format_args!("unsupported library `{uri}`"),
                     ));
                 }
-                let target = packages.resolve(path, &uri).with_context(context)?;
+                let target = packages.resolve(path, uri).with_context(context)?;
                 let other = if let Some(&other) = ids.get(&target) {
                     other
                 } else {
@@ -296,9 +333,9 @@ impl Program {
                         return Err(diagnostic(path, line, "library count limit exceeded"));
                     }
                     let other = modules.len();
-                    let imported = read(target.clone()).with_context(context)?;
+                    let imported = parsed.read(&target, share_imports).with_context(context)?;
+                    modules.push(module(target.clone(), imported));
                     ids.insert(target, other);
-                    modules.push(imported);
                     other
                 };
                 if export {
@@ -319,6 +356,29 @@ impl Program {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parsed_imports_reuse_only_successful_reads_within_budget() {
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().join("small.dart");
+        let text = "int value() => 1;\n";
+        fs::write(&path, text).unwrap();
+
+        let mut parsed = ParsedImports::default();
+        let cached = parsed.read(&path, true).unwrap();
+        assert!(Rc::ptr_eq(&cached, &parsed.read(&path, true).unwrap()));
+        assert!(!Rc::ptr_eq(&cached, &parsed.read(&path, false).unwrap()));
+
+        let missing = project.path().join("missing.dart");
+        assert!(parsed.read(&missing, true).is_err());
+        fs::write(&missing, text).unwrap();
+        assert!(parsed.read(&missing, true).is_ok());
+
+        let oversized = project.path().join("oversized.dart");
+        fs::write(&oversized, format!("{text}//{}", " ".repeat(1024 * 1024))).unwrap();
+        let first = parsed.read(&oversized, true).unwrap();
+        assert!(!Rc::ptr_eq(&first, &parsed.read(&oversized, true).unwrap()));
+    }
 
     #[test]
     fn resolves_relative_package_roots_from_the_package_config_directory() {

@@ -1,6 +1,8 @@
+use anyhow::{Context, Result, bail, ensure};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::time::Instant;
 
 const CALCULATOR: &str = include_str!("fixtures/standalone_test/calculator.dart");
 const SUITE: &str = include_str!("fixtures/standalone_test/calculator_test.dart");
@@ -23,16 +25,136 @@ fn project() -> tempfile::TempDir {
     dir
 }
 
-fn flux(root: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_flux"))
+fn flux_command(binary: &Path, root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(binary);
+    command
         .arg("-C")
         .arg(root.join("test"))
         .arg("test")
         .args(args)
         .env_clear()
-        .env("PATH", root.join("no-sdk-on-path"))
+        .env("PATH", root.join("no-sdk-on-path"));
+    command
+}
+
+fn flux(root: &Path, args: &[&str]) -> Output {
+    flux_command(Path::new(env!("CARGO_BIN_EXE_flux")), root, args)
         .output()
         .unwrap()
+}
+
+#[test]
+#[ignore = "local timing benchmark; no SDK required"]
+fn standalone_multi_suite_benchmark() -> Result<()> {
+    let runs = match std::env::var("FLUX_BENCHMARK_RUNS") {
+        Ok(value) => value
+            .parse::<usize>()
+            .context("parsing FLUX_BENCHMARK_RUNS")?,
+        Err(std::env::VarError::NotPresent) => 5,
+        Err(error) => return Err(error).context("reading FLUX_BENCHMARK_RUNS"),
+    };
+    ensure!(runs > 0, "FLUX_BENCHMARK_RUNS must be positive");
+
+    let mut runners = Vec::new();
+    if let Some(base) = std::env::var_os("FLUX_BENCHMARK_BASE") {
+        ensure!(!base.is_empty(), "FLUX_BENCHMARK_BASE must not be empty");
+        let base = Path::new(&base)
+            .canonicalize()
+            .context("resolving FLUX_BENCHMARK_BASE")?;
+        ensure!(base.is_file(), "FLUX_BENCHMARK_BASE must be a file");
+        runners.push(("baseline", base));
+    }
+    runners.push(("flux test", env!("CARGO_BIN_EXE_flux").into()));
+
+    let helpers: String = (0..192)
+        .map(|j| format!("int helper_{j}(int value) => value + {j};\n"))
+        .collect();
+    println!("\n| Workload | Runner | Median | Best |");
+    println!("| --- | --- | ---: | ---: |");
+    for (workload, suites, distinct) in [
+        ("single", 1, false),
+        ("shared imports", 128, false),
+        ("distinct imports", 128, true),
+    ] {
+        let project = project();
+        let root = project.path();
+        fs::remove_file(root.join("test/nested/calculator_test.dart"))?;
+        for i in 0..suites {
+            let suffix = if distinct {
+                format!("_{i:03}")
+            } else {
+                String::new()
+            };
+            if i == 0 || distinct {
+                fs::write(root.join(format!("lib/helpers{suffix}.dart")), &helpers)?;
+                fs::write(
+                    root.join(format!("lib/calculator{suffix}.dart")),
+                    format!("export 'helpers{suffix}.dart';\n{CALCULATOR}"),
+                )?;
+            }
+            fs::write(
+                root.join(format!("test/suite_{i:03}_test.dart")),
+                SUITE.replace(
+                    "my_app/calculator.dart",
+                    &format!("my_app/calculator{suffix}.dart"),
+                ),
+            )?;
+        }
+
+        let n = runners.len();
+        let mut commands = Vec::new();
+        for (runner, binary) in &runners {
+            let mut command = flux_command(binary, root, &[]);
+            let output = command
+                .output()
+                .with_context(|| format!("warming {command:?}"))?;
+            ensure!(
+                output.status.success(),
+                "{workload} / {runner} warm-up failed with {}:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let passed = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter(|line| line.starts_with("[PASS] "))
+                .count();
+            ensure!(
+                passed == suites,
+                "{workload} / {runner} warm-up: expected {suites} passing suites, got {passed}"
+            );
+            commands.push(command);
+        }
+
+        let mut samples = vec![Vec::with_capacity(runs); n];
+        for round in 0..runs {
+            for offset in 0..n {
+                let index = (round % n + offset) % n;
+                let command = &mut commands[index];
+                let start = Instant::now();
+                let output = command.output();
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                let output = output.with_context(|| format!("running {command:?}"))?;
+                if !output.status.success() {
+                    bail!(
+                        "{workload} / {} failed with {}:\n{}",
+                        runners[index].0,
+                        output.status,
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+                samples[index].push(ms);
+            }
+        }
+
+        for ((runner, _), samples) in runners.iter().zip(&mut samples) {
+            samples.sort_by(f64::total_cmp);
+            let len = samples.len();
+            let median = (samples[(len - 1) / 2] + samples[len / 2]) / 2.0;
+            let best = samples[0];
+            println!("| {workload} | {runner} | {median:.3} ms | {best:.3} ms |");
+        }
+    }
+    Ok(())
 }
 
 fn run_suite(body: &str) -> Output {
@@ -330,6 +452,51 @@ fn executes_unchanged_dart_test_and_reacts_to_an_application_source_change() {
     );
     assert_eq!(fs::read_dir(root.join(".dart_tool")).unwrap().count(), 1);
     assert!(!root.join("pubspec.lock").exists());
+}
+
+#[test]
+fn shared_imports_keep_suite_outcomes_independent() {
+    let dir = project();
+    let root = dir.path();
+    fs::remove_file(root.join("test/nested/calculator_test.dart")).unwrap();
+    fs::write(root.join("lib/calculator.dart"), "export 'math.dart';\n").unwrap();
+    let math = root.join("lib/math.dart");
+    fs::write(&math, CALCULATOR).unwrap();
+    fs::write(
+        root.join("test/a_test.dart"),
+        SUITE
+            .replace("adds two numbers", "expects 99")
+            .replace("expect(result, 5)", "expect(result, 99)"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/z_test.dart"),
+        SUITE.replace("adds two numbers", "expects 5"),
+    )
+    .unwrap();
+
+    let check = |expected: [&str; 2], summary: &str| {
+        let result = flux(root, &[]);
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let outcomes: Vec<_> = stdout
+            .lines()
+            .map(|line| line.split(" (").next().unwrap())
+            .collect();
+        assert_eq!(outcomes, expected, "{stdout}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(summary), "{stderr}");
+    };
+
+    check(
+        ["[FAIL] expects 99", "[PASS] expects 5"],
+        "1 of 2 suites failed",
+    );
+    fs::write(math, CALCULATOR.replace("left + right", "left - right")).unwrap();
+    check(
+        ["[FAIL] expects 99", "[FAIL] expects 5"],
+        "2 of 2 suites failed",
+    );
 }
 
 #[test]

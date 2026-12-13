@@ -28,11 +28,11 @@ Both commands use the same app with 77 dependencies and a warm pub cache.
 
 | Command                             |    Median |      Best | vs `flutter pub get` |
 | ----------------------------------- | --------: | --------: | -------------------: |
-| `flutter pub get`                   | 730.39 ms | 709.98 ms |             baseline |
-| `flux get`                          |   3.54 ms |   2.96 ms |          206x faster |
-| `flutter pub get` (no `.dart_tool`) | 731.31 ms | 709.79 ms |             baseline |
-| `flux get` (no `.dart_tool`)        |   4.14 ms |   3.41 ms |          177x faster |
-| `flux get --offline`                |   2.88 ms |   2.57 ms |          253x faster |
+| `flutter pub get`                   | 773.89 ms | 718.65 ms |             baseline |
+| `flux get`                          |   4.07 ms |   3.34 ms |          190x faster |
+| `flutter pub get` (no `.dart_tool`) | 769.74 ms | 726.31 ms |             baseline |
+| `flux get` (no `.dart_tool`)        |   5.29 ms |   4.56 ms |          145x faster |
+| `flux get --offline`                |   3.05 ms |   2.80 ms |          254x faster |
 
 The `get` gap comes from doing less work, not from a cache trick:
 
@@ -51,12 +51,12 @@ The `get` gap comes from doing less work, not from a cache trick:
 The benchmark uses a small calculator suite in two temporary projects. It
 resolves dependencies before timing and alternates which runner goes first.
 
-| Project         | Command                 |     Median |       Best |
-| --------------- | ----------------------- | ---------: | ---------: |
-| Standalone Dart | `dart test`             |  302.96 ms |  298.98 ms |
-| Standalone Dart | `flux test`             |    2.77 ms |    2.25 ms |
-| Flutter         | `flutter test --no-pub` | 1274.38 ms | 1250.79 ms |
-| Flutter         | `flux test`             | 1279.69 ms | 1262.93 ms |
+| Project         | Command                 |     Median |       Best |   vs SDK runner |
+| --------------- | ----------------------- | ---------: | ---------: | --------------: |
+| Standalone Dart | `dart test`             |  295.08 ms |  292.58 ms |        baseline |
+| Standalone Dart | `flux test`             |    2.72 ms |    2.26 ms |  108.5× as fast |
+| Flutter         | `flutter test --no-pub` | 1282.94 ms | 1243.27 ms |        baseline |
+| Flutter         | `flux test`             | 1277.32 ms | 1260.31 ms | 0.44% less time |
 
 The Dart comparison includes runner startup; it does not predict speed on
 larger suites. The Flutter comparison measures delegation overhead, not a

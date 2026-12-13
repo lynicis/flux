@@ -760,7 +760,7 @@ mod tests {
 
     fn run_source(text: &str) -> Result<bool> {
         let path = PathBuf::from("suite.dart");
-        let source = syntax::parse(&path, text)?;
+        let source = Rc::new(syntax::parse(&path, text)?);
         Program {
             modules: vec![Module {
                 path,
