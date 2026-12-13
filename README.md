@@ -1,139 +1,95 @@
 <p align="center">
-  <img src="assets/logo.png" width="240" alt="flux logo: an orange crab in a mechanic apron running a package conveyor belt">
+  <img src="assets/logo.png" width="240" alt="Flux mascot: an orange crab running a package conveyor belt">
 </p>
 
-A Flutter/Dart package manager and script runner in a single Rust binary.
+# Flux
 
-flux talks to pub.dev directly (no `flutter pub` subprocess), writes a
-pub-compatible `pubspec.lock` and `.dart_tool/package_config.json`, and runs
-named scripts from `flux.yaml` or `pubspec.yaml`.
+A package manager and script runner for Flutter and Dart, in a single native binary.
 
-> **Status: early.** Version 0.1.3, pre-1.0, expect breaking changes between
-> releases. The dependency path is exercised against real Flutter apps; the
-> corners listed under [Limitations](#limitations) are not implemented yet.
+Flux resolves dependencies directly against pub.dev without running `flutter pub`.
+It shares the pub cache and writes a pub-compatible `pubspec.lock` and
+`.dart_tool/package_config.json`. It also runs named project scripts and tests.
 
-**Use `flutter pub` instead if** you need workspaces (`workspace:` pubspecs) or
-`publish`. flux supports neither yet.
-
-## Benchmark
-
-![Terminal recording of the flux get and flux test benchmarks](assets/benchmark.gif)
-
-Local results on Apple Silicon with Flux 0.2.0, Flutter 3.50.3, and Dart 3.14.3.
-Each command was measured five times after warmup.
-
-### Benchmarking `flux get`
-
-Both commands use the same app with 77 dependencies and a warm pub cache.
-
-| Command                             |    Median |      Best | vs `flutter pub get` |
-| ----------------------------------- | --------: | --------: | -------------------: |
-| `flutter pub get`                   | 773.89 ms | 718.65 ms |             baseline |
-| `flux get`                          |   4.07 ms |   3.34 ms |          190x faster |
-| `flutter pub get` (no `.dart_tool`) | 769.74 ms | 726.31 ms |             baseline |
-| `flux get` (no `.dart_tool`)        |   5.29 ms |   4.56 ms |          145x faster |
-| `flux get --offline`                |   3.05 ms |   2.80 ms |          254x faster |
-
-The `get` gap comes from doing less work, not from a cache trick:
-
-- `flux` is one native binary, so there is no Dart VM start-up.
-- An up-to-date `pubspec.lock` is hydrated from the local cache without
-  resolving or contacting pub.dev.
-- A warm-resolution cache keyed by the exact `pubspec.yaml` + `pubspec.lock`
-  bytes skips re-parsing every cached package pubspec on repeat runs.
-- `.dart_tool/package_config.json` is only rewritten when its package list
-  changes, so file watchers stay quiet.
-- SDK package discovery is lazy, and pub.dev metadata is served from disk while
-  the server's `cache-control: max-age` is still valid.
-
-### Benchmarking `flux test`
-
-The benchmark uses a small calculator suite in two temporary projects. It
-resolves dependencies before timing and alternates which runner goes first.
-
-| Project         | Command                 |     Median |       Best |   vs SDK runner |
-| --------------- | ----------------------- | ---------: | ---------: | --------------: |
-| Standalone Dart | `dart test`             |  295.08 ms |  292.58 ms |        baseline |
-| Standalone Dart | `flux test`             |    2.72 ms |    2.26 ms |  108.5× as fast |
-| Flutter         | `flutter test --no-pub` | 1282.94 ms | 1243.27 ms |        baseline |
-| Flutter         | `flux test`             | 1277.32 ms | 1260.31 ms | 0.44% less time |
-
-The Dart comparison includes runner startup; it does not predict speed on
-larger suites. The Flutter comparison measures delegation overhead, not a
-different test runner. Neither comparison has a pass/fail timing threshold.
-
-### Recording and reproduction
-
-Recorded with asciinema ([download the cast](assets/benchmark.cast)). With
-Flutter and access to pub.dev, run both benchmarks:
-
-```sh
-cargo test --locked --release --test benchmark --test test_benchmark -- --ignored --nocapture
-```
-
-Set `FLUX_BENCHMARK_RUNS=20` for more samples. Numbers vary with hardware, SDK,
-and cache state.
+> Flux is pre-1.0; releases may introduce breaking changes. See the
+> [changelog](CHANGELOG.md). Use `flutter pub` or `dart pub` for
+> [workspaces and publishing](#limitations).
 
 ## Install
 
-| Platform           | Command                                                                                  |
-| ------------------ | ---------------------------------------------------------------------------------------- |
-| Homebrew           | `brew install lynicis/tap/flux-cli`                                                      |
-| Scoop              | `scoop bucket add lynicis https://github.com/lynicis/scoop-bucket && scoop install flux` |
-| Chocolatey         | `choco install flux-cli`                                                                 |
-| Ubuntu (PPA)       | `sudo add-apt-repository ppa:lynicis/flux && sudo apt install flux`                      |
-| Cargo (Rust 1.92+) | `cargo install flux-pm`                                                                  |
+| Package manager | Command |
+| --- | --- |
+| Homebrew | `brew install lynicis/tap/flux-cli` |
+| Scoop | `scoop bucket add lynicis https://github.com/lynicis/scoop-bucket && scoop install flux` |
+| Chocolatey | `choco install flux-cli` |
+| Ubuntu (PPA) | `sudo add-apt-repository ppa:lynicis/flux && sudo apt install flux` |
+| Cargo (Rust 1.92+) | `cargo install flux-pm` |
 
-Check it works, from a Flutter project directory:
+### Quick start
+
+From an existing Flutter or Dart project, check the installation and install the project's dependencies:
 
 ```sh
 flux --version
-flux get --dry-run
+flux get
 ```
 
-flux finds the Flutter SDK via `FLUTTER_ROOT` or `flutter` on `PATH`, and uses
-`$PUB_CACHE` (default `~/.pub-cache`), so caches are shared with the Dart SDK
-tooling.
+Flux looks for Flutter via `FLUTTER_ROOT` or `flutter` on `PATH`. For Dart-only
+projects, it can fall back to `dart` on `PATH`. Set `PUB_CACHE` to use a specific
+pub cache; Flux defaults to `~/.pub-cache`. For SDK-free Dart projects, see
+[how to resolve dependencies and run tests](#standalone-dart-tests).
 
-## Agent Skills
-
-flux ships an [agent skill](skills/flux-cli/) that teaches AI coding agents how
-to use the CLI. Install it with [skills.sh](https://skills.sh):
-
-```sh
-npx skills add lynicis/flux
-```
-
-Works with Claude Code, Codex, Cursor, Qoder, and [75+ other
-agents](https://github.com/vercel-labs/skills/blob/main/docs/agents.md).
+To preview dependency changes, run `flux get --dry-run`. Dry runs skip project
+writes and hosted archive downloads, but can still contact registries and update
+caches.
 
 ## Commands
 
-```text
-flux init [--name NAME]            create flux.yaml with default scripts (optional if scripts are in pubspec.yaml)
-flux get [--offline] [--dry-run] [--dart-version VERSION]
-flux add <pkg[@constraint]>... [--dev] [--dry-run]
-flux remove <pkg>... [--dry-run]
-flux upgrade [pkg]... [--dry-run]  upgrade to compatible versions
-flux outdated [--json]
-flux deps [--dev] [--json]
-flux search <query> [--limit N] [--json]
-flux info <package> [--json]
-flux test [FILE]                  run Flutter tests or interpret standalone Dart tests
-flux run [--list] <script> [args...]
-flux clean [--all]             remove build artifacts and generated files
-```
+| Command | What it does |
+| --- | --- |
+| `flux get [--offline] [--dry-run] [--dart-version VERSION]` | Resolve and install project dependencies. |
+| `flux add <pkg[@constraint]>... [--dev] [--dry-run]` | Add dependencies to `pubspec.yaml`. |
+| `flux remove <pkg>... [--dry-run]` | Remove direct dependencies. |
+| `flux upgrade [pkg]... [--dry-run]` | Upgrade dependencies, optionally targeting named packages. |
+| `flux outdated [--json]` | Check direct dependencies for newer versions. |
+| `flux deps [--dev] [--json]` | Show the resolved dependency tree. |
+| `flux search <query> [--limit N] [--json]` | Search pub.dev. |
+| `flux info <package> [--json]` | Show package details. |
+| `flux test [FILE]` | Run [Flutter or standalone Dart tests](#running-tests). |
+| `flux init [--name NAME]` | Create `flux.yaml` with default scripts. |
+| `flux run --list` | List available [scripts](#scripts). |
+| `flux run <script> [args...]` | Run a named script and forward its arguments. |
+| `flux clean [--all]` | Remove build artifacts and generated files. |
 
-Global options: `-C/--directory <PATH>`, `-v/--verbose`.
+Use `-C <PATH>` (`--directory`) to start in another directory or `-v` (`--verbose`)
+for extra diagnostics. Run `flux <command> --help` for command-specific options.
 
-`get` keeps versions already in `pubspec.lock` when they still satisfy the
-constraints; `upgrade` unlocks all dependencies, or only the named ones, and
-skips versions that would downgrade a locked package from the same package
-registry. Use `flux get` if a manifest or SDK change requires a downgrade.
-`--dry-run` resolves and prints changes without writing or downloading anything.
-`clean` removes `build/`, `.dart_tool/`, `.flutter-plugins`,
-`.flutter-plugins-dependencies`, and `.packages`; pass `--all` to also remove
+`flux clean` removes `build/`, `.dart_tool/`, `.flutter-plugins`,
+`.flutter-plugins-dependencies`, and `.packages`. Add `--all` to also delete
 `pubspec.lock`.
+
+## Dependency sources
+
+- Hosted packages from pub.dev or a custom `hosted:` registry that implements the pub API.
+- Local `path:` dependencies, including transitive ones.
+- `git:` dependencies with a `url` and optional `ref` or `path`, cloned into the pub cache. These require `git`.
+- `sdk:` packages bundled with Flutter, such as `flutter_test`.
+- `dependency_overrides` for any of these sources.
+
+`flux get` prefers compatible versions already in `pubspec.lock`. `flux upgrade`
+unlocks all packages by default, or just those you name. It won't downgrade a
+locked hosted package from the same registry. Use `flux get` if a manifest or SDK
+change requires a downgrade.
+
+Flux resolves versions with PubGrub. It accepts `<3.0.0` as a Dart 3-compatible
+upper bound for null-safe packages and ignores Flutter upper bounds on
+dependencies. When a registry supplies a SHA-256 checksum, Flux verifies the
+archive before installing it into the cache.
+
+## Offline
+
+Run `flux get --offline` to regenerate the project's `.dart_tool/` package files
+without network access. The existing lockfile must still match the project and
+SDK, and the required packages must already be available locally.
 
 ## Running tests
 
@@ -229,10 +185,9 @@ analyzer; in particular, it checks late initialization at runtime.
 
 ## Scripts
 
-Scripts can be defined in `flux.yaml` or directly in `pubspec.yaml` under a
-`flux:` key. `flux.yaml` takes precedence when both exist.
-
-**`flux.yaml`:**
+Put named commands under `scripts:` in `flux.yaml`. Use a string for a simple
+command, or set `run:` and add a `description:` or `env:` as needed. `flux init`
+can create a starter file.
 
 ```yaml
 name: my_app
@@ -245,58 +200,96 @@ scripts:
       CI: "1"
 ```
 
-**`pubspec.yaml`:**
+Or add this block to your existing `pubspec.yaml`:
 
 ```yaml
-name: my_app
-dependencies:
-  flutter:
-    sdk: flutter
-
 flux:
   scripts:
     test: flutter test
-    analyze:
-      run: dart analyze
-      description: Static analysis
-      env:
-        CI: "1"
 ```
 
 ```sh
+flux run --list
 flux run test --coverage
 ```
 
-Scripts run through `sh -c` in the project root. `FLUX_ROOT`, `FLUX_SCRIPT`, and
-any declared `env` values are set. Arguments are available as `$@`/`$1…$9`; if
-the command does not reference positional parameters, arguments are appended to
-the command.
+Flux searches the current directory and its parents for `flux.yaml` before
+checking `pubspec.yaml` for `flux.scripts`. It runs the command in the directory
+containing the chosen config, sets `FLUX_ROOT` and `FLUX_SCRIPT`, and applies the
+script's `env` values. It returns the script's exit status.
 
-## Dependency sources
+On Unix, Flux uses `sh -c`. Use `"$@"` or positional parameters like `"$1"` to
+control where arguments go. If the command doesn't reference positional
+arguments, Flux appends them. On Windows, Flux passes the command and arguments
+to `cmd /C`.
 
-- Hosted packages from pub.dev (and custom `hosted:` URLs using the pub API).
-- `path:` dependencies, including transitive ones.
-- `git:` dependencies (`url`, optional `ref`, optional `path`), cloned into the
-  standard pub cache.
-- `sdk:` packages from the Flutter SDK (`flutter`, `flutter_test`, …).
-- `dependency_overrides` for all of the above.
+## Benchmark
 
-Resolution uses the PubGrub algorithm with pub's SDK rules: null-safe packages
-with `<3.0.0` bounds are compatible with Dart 3, and Flutter upper bounds are
-ignored for dependencies. Archive downloads are verified against pub.dev's
-SHA-256 and extracted under `hosted/pub.dev/<name>-<version>`.
+![Terminal recording of the flux get and flux test benchmarks](assets/benchmark.gif)
 
-## Offline
+Local results on Apple Silicon with Flux 0.2.0, Flutter 3.50.3, and Dart 3.14.3.
+Each command was measured five times after warmup.
 
-`flux get --offline` rebuilds `.dart_tool/package_config.json` from the existing
-`pubspec.lock` using only packages already present in the pub cache. It fails if
-the lockfile is missing or stale relative to `pubspec.yaml`.
+### Benchmarking `flux get`
+
+All runs used the same app with 77 dependencies and a warm pub cache. For the
+rows marked “no `.dart_tool`”, the directory was removed before each run.
+
+| Command                             |    Median |      Best | vs `flutter pub get` |
+| ----------------------------------- | --------: | --------: | -------------------: |
+| `flutter pub get`                   | 773.89 ms | 718.65 ms |             baseline |
+| `flux get`                          |   4.07 ms |   3.34 ms |          190x faster |
+| `flutter pub get` (no `.dart_tool`) | 769.74 ms | 726.31 ms |             baseline |
+| `flux get` (no `.dart_tool`)        |   5.29 ms |   4.56 ms |          145x faster |
+| `flux get --offline`                |   3.05 ms |   2.80 ms |          254x faster |
+
+On repeat runs, Flux can reuse the lockfile and cached packages instead of
+solving again. Its warm cache also lets it skip re-parsing package manifests
+when the inputs haven't changed. Flux leaves `.dart_tool/package_config.json`
+alone when the package list is unchanged.
+
+### Benchmarking `flux test`
+
+The benchmark uses a small calculator suite in two temporary projects. It
+resolves dependencies before timing and alternates which runner goes first.
+
+| Project         | Command                 |     Median |       Best |   vs SDK runner |
+| --------------- | ----------------------- | ---------: | ---------: | --------------: |
+| Standalone Dart | `dart test`             |  295.08 ms |  292.58 ms |        baseline |
+| Standalone Dart | `flux test`             |    2.72 ms |    2.26 ms |  108.5× as fast |
+| Flutter         | `flutter test --no-pub` | 1282.94 ms | 1243.27 ms |        baseline |
+| Flutter         | `flux test`             | 1277.32 ms | 1260.31 ms | 0.44% less time |
+
+The Dart comparison includes runner startup; it does not predict speed on
+larger suites. The Flutter comparison measures delegation overhead, not a
+different test runner. Neither comparison has a pass/fail timing threshold.
+
+### Recording and reproduction
+
+With Flutter on `PATH` and access to pub.dev, run the [dependency benchmark](tests/benchmark.rs)
+and [test-runner benchmark](tests/test_benchmark.rs) from this repository:
+
+```sh
+cargo test --locked --release --test benchmark --test test_benchmark -- --ignored --nocapture
+```
+
+Set `FLUX_BENCHMARK_RUNS=20` for more samples. Results vary with the hardware, SDK,
+and cache state. See the original [asciinema recording](assets/benchmark.cast).
 
 ## Limitations
 
-- Workspace/monorepo pubspecs (`workspace:`) are not supported.
-- `flux publish` is not implemented.
-- `outdated` reports hosted direct dependencies only.
+- Pub workspaces (`workspace:` pubspecs) aren't supported.
+- Flux doesn't publish packages.
+- `flux outdated` only reports direct hosted dependencies.
+
+## Agent Skills
+
+The [Flux agent skill](skills/flux-cli/) teaches coding agents how to use the
+CLI. Install it with [skills.sh](https://skills.sh):
+
+```sh
+npx skills add lynicis/flux
+```
 
 ## License
 
