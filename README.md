@@ -17,30 +17,24 @@ named scripts from `flux.yaml` or `pubspec.yaml`.
 
 ## Benchmark
 
-`flutter pub get` vs `flux get` on the same app: 77 dependencies, Flutter
-3.50.2 / Dart 3.14.2 on Apple Silicon, warm pub cache, median of 5 runs.
+![Terminal recording of the flux get and flux test benchmarks](assets/benchmark.gif)
 
-| Command | Median | vs `flutter pub get` |
-| --- | ---: | ---: |
-| `flutter pub get` | 793 ms | baseline |
-| `flux get` | 4.0 ms | 198x faster |
-| `flutter pub get` (no `.dart_tool`) | 794 ms | baseline |
-| `flux get` (no `.dart_tool`) | 4.8 ms | 164x faster |
-| `flux get --offline` | 2.7 ms | 293x faster |
+Local results on Apple Silicon with Flux 0.2.0, Flutter 3.50.3, and Dart 3.14.3.
+Each command was measured five times after warmup.
 
-![flutter pub get vs flux get](assets/benchmark.gif)
+### Benchmarking `flux get`
 
-Recorded with asciinema ([`assets/benchmark.cast`](assets/benchmark.cast)).
-Reproduce it with the [Rust benchmark test](tests/benchmark.rs):
+Both commands use the same app with 77 dependencies and a warm pub cache.
 
-```sh
-cargo test --release --test benchmark -- --ignored --nocapture
-```
+| Command                             |    Median |      Best | vs `flutter pub get` |
+| ----------------------------------- | --------: | --------: | -------------------: |
+| `flutter pub get`                   | 730.39 ms | 709.98 ms |             baseline |
+| `flux get`                          |   3.54 ms |   2.96 ms |          206x faster |
+| `flutter pub get` (no `.dart_tool`) | 731.31 ms | 709.79 ms |             baseline |
+| `flux get` (no `.dart_tool`)        |   4.14 ms |   3.41 ms |          177x faster |
+| `flux get --offline`                |   2.88 ms |   2.57 ms |          253x faster |
 
-Set `FLUX_BENCHMARK_RUNS=20` for more samples. Numbers vary with hardware, SDK,
-and cache state.
-
-The gap comes from doing less work, not from a cache trick:
+The `get` gap comes from doing less work, not from a cache trick:
 
 - `flux` is one native binary, so there is no Dart VM start-up.
 - An up-to-date `pubspec.lock` is hydrated from the local cache without
@@ -52,15 +46,43 @@ The gap comes from doing less work, not from a cache trick:
 - SDK package discovery is lazy, and pub.dev metadata is served from disk while
   the server's `cache-control: max-age` is still valid.
 
+### Benchmarking `flux test`
+
+The benchmark uses a small calculator suite in two temporary projects. It
+resolves dependencies before timing and alternates which runner goes first.
+
+| Project         | Command                 |     Median |       Best |
+| --------------- | ----------------------- | ---------: | ---------: |
+| Standalone Dart | `dart test`             |  302.96 ms |  298.98 ms |
+| Standalone Dart | `flux test`             |    2.77 ms |    2.25 ms |
+| Flutter         | `flutter test --no-pub` | 1274.38 ms | 1250.79 ms |
+| Flutter         | `flux test`             | 1279.69 ms | 1262.93 ms |
+
+The Dart comparison includes runner startup; it does not predict speed on
+larger suites. The Flutter comparison measures delegation overhead, not a
+different test runner. Neither comparison has a pass/fail timing threshold.
+
+### Recording and reproduction
+
+Recorded with asciinema ([download the cast](assets/benchmark.cast)). With
+Flutter and access to pub.dev, run both benchmarks:
+
+```sh
+cargo test --locked --release --test benchmark --test test_benchmark -- --ignored --nocapture
+```
+
+Set `FLUX_BENCHMARK_RUNS=20` for more samples. Numbers vary with hardware, SDK,
+and cache state.
+
 ## Install
 
-| Platform | Command |
-| --- | --- |
-| Homebrew | `brew install lynicis/tap/flux-cli` |
-| Scoop | `scoop bucket add lynicis https://github.com/lynicis/scoop-bucket && scoop install flux` |
-| Chocolatey | `choco install flux-cli` |
-| Ubuntu (PPA) | `sudo add-apt-repository ppa:lynicis/flux && sudo apt install flux` |
-| Cargo (Rust 1.92+) | `cargo install flux-pm` |
+| Platform           | Command                                                                                  |
+| ------------------ | ---------------------------------------------------------------------------------------- |
+| Homebrew           | `brew install lynicis/tap/flux-cli`                                                      |
+| Scoop              | `scoop bucket add lynicis https://github.com/lynicis/scoop-bucket && scoop install flux` |
+| Chocolatey         | `choco install flux-cli`                                                                 |
+| Ubuntu (PPA)       | `sudo add-apt-repository ppa:lynicis/flux && sudo apt install flux`                      |
+| Cargo (Rust 1.92+) | `cargo install flux-pm`                                                                  |
 
 Check it works, from a Flutter project directory:
 

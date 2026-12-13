@@ -180,7 +180,7 @@ jobs:
             exit 0
           fi
           if git diff --name-only "$BASE_SHA" "$HEAD_SHA" -- \
-               src tests Cargo.toml Cargo.lock .github/workflows/ci.yml | grep -q .; then
+               src tests Cargo.toml Cargo.lock .github/workflows/ci.yml | grep . >/dev/null; then
             { echo "run=true";  echo "reason=relevant paths changed"; } >> "$GITHUB_OUTPUT"
           else
             { echo "run=false"; echo "reason=no relevant paths changed"; } >> "$GITHUB_OUTPUT"
@@ -202,21 +202,20 @@ jobs:
           set -euo pipefail
           BASE="${{ steps.gate.outputs.base }}"
           git worktree add --detach "$RUNNER_TEMP/flux-base" "$BASE"
+          benchmark_files=(tests/{benchmark,test_benchmark}.rs tests/fixtures/{benchmark,standalone_test})
           {
             echo "### Benchmark integrity"
             echo
             echo '```'
-            git diff --stat "$BASE" "${{ github.sha }}" -- \
-              tests/benchmark.rs tests/fixtures/benchmark Cargo.toml
+            git diff --stat "$BASE" "${{ github.sha }}" -- "${benchmark_files[@]}" Cargo.toml
             echo '```'
-            if git diff --quiet "$BASE" "${{ github.sha }}" -- \
-                 tests/benchmark.rs tests/fixtures/benchmark; then
-              echo "- \`tests/benchmark.rs\` + fixtures: **unchanged**"
+            if git diff --quiet "$BASE" "${{ github.sha }}" -- "${benchmark_files[@]}"; then
+              echo "- Benchmark sources and fixtures: **unchanged**"
             else
-              echo "- \`tests/benchmark.rs\` + fixtures: **CHANGED** — expected only if this PR edits the benchmark on purpose"
+              echo "- Benchmark sources and fixtures: **CHANGED** — expected only if this PR edits the benchmark on purpose"
             fi
             if git diff "$BASE" "${{ github.sha }}" -- Cargo.toml \
-                 | grep -qE '^\+.*(profile|lto|codegen-units|opt-level|panic|debug|instrument|strip)'; then
+                 | grep -E '^\+.*(profile|lto|codegen-units|opt-level|panic|debug|instrument|strip)' >/dev/null; then
               echo "- \`[profile.release]\`: **TOUCHED**"
             else
               echo "- \`[profile.release]\`: **untouched**"
@@ -234,24 +233,27 @@ jobs:
           mkdir -p "$SHARED_XDG"
 
           measure() {
-            local label="$1" tree="$2" tgt="$3" rc=0
-            if [ ! -f "$tree/tests/benchmark.rs" ]; then
-              echo "SKIP: no tests/benchmark.rs at this commit" > "$RUNNER_TEMP/$label.out"
-              echo 99 > "$RUNNER_TEMP/$label.rc"; return 0
+            local target="$1" label="$2" tree="$3" tgt="$4" rc=0
+            local log="$RUNNER_TEMP/$target-$label"
+            if [ ! -f "$tree/tests/$target.rs" ]; then
+              echo "SKIP: no tests/$target.rs at this commit" > "$log.out"
+              echo 99 > "$log.rc"; return 0
             fi
             ( cd "$tree" \
               && CARGO_TARGET_DIR="$tgt" XDG_CACHE_HOME="$SHARED_XDG" CARGO_INCREMENTAL=0 \
-                 cargo test --release --test benchmark -- --ignored --nocapture
-            ) > "$RUNNER_TEMP/$label.out" 2>&1 || rc=$?
-            echo "$rc" > "$RUNNER_TEMP/$label.rc"
-            echo "== $label (exit $rc) =="; tail -n 15 "$RUNNER_TEMP/$label.out"
+                 cargo test --release --test "$target" -- --ignored --nocapture
+            ) > "$log.out" 2>&1 || rc=$?
+            echo "$rc" > "$log.rc"
+            echo "== $target $label (exit $rc) =="; tail -n 30 "$log.out"
           }
 
-          measure warm  "$HEAD_TREE" "$RUNNER_TEMP/target-head"
-          measure base1 "$BASE_TREE" "$RUNNER_TEMP/target-base"
-          measure head1 "$HEAD_TREE" "$RUNNER_TEMP/target-head"
-          measure base2 "$BASE_TREE" "$RUNNER_TEMP/target-base"
-          measure head2 "$HEAD_TREE" "$RUNNER_TEMP/target-head"
+          for target in benchmark test_benchmark; do
+            measure "$target" warm  "$HEAD_TREE" "$RUNNER_TEMP/target-head"
+            measure "$target" base1 "$BASE_TREE" "$RUNNER_TEMP/target-base"
+            measure "$target" head1 "$HEAD_TREE" "$RUNNER_TEMP/target-head"
+            measure "$target" base2 "$BASE_TREE" "$RUNNER_TEMP/target-base"
+            measure "$target" head2 "$HEAD_TREE" "$RUNNER_TEMP/target-head"
+          done
           exit 0
 
       - name: Summarise (advisory — never fails)
@@ -267,7 +269,7 @@ jobs:
             echo "- Flutter: \`$(flutter --version 2>/dev/null | head -1)\`"
             echo "- Runner: \`$RUNNER_OS/$RUNNER_ARCH\`, \`$(nproc)\` cores — absolute numbers are **not** comparable to the README's Apple Silicon table"
             echo "- Base: \`${{ steps.gate.outputs.base }}\` · Head: \`${{ github.sha }}\`"
-            echo "- \`FLUX_BENCHMARK_RUNS=$FLUX_BENCHMARK_RUNS\`, median of N, 2 warmups per pass, 1 discarded warmup pass + ABAB"
+            echo "- \`FLUX_BENCHMARK_RUNS=$FLUX_BENCHMARK_RUNS\` samples per command, 1 discarded warmup pass + ABAB per target"
             echo
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -275,8 +277,28 @@ jobs:
             echo "_Skipped: ${{ steps.gate.outputs.reason }}._" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
+          echo "### \`flux get\`" >> "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
           bash "$GITHUB_WORKSPACE/.github/scripts/bench-compare.sh" \
-            "$RUNNER_TEMP/base1.out" "$RUNNER_TEMP/base2.out" \
-            "$RUNNER_TEMP/head1.out" "$RUNNER_TEMP/head2.out" \
+            "$RUNNER_TEMP/benchmark-base1.out" "$RUNNER_TEMP/benchmark-base2.out" \
+            "$RUNNER_TEMP/benchmark-head1.out" "$RUNNER_TEMP/benchmark-head2.out" \
             >> "$GITHUB_STEP_SUMMARY" || true
+
+          {
+            echo
+            echo "### \`flux test\` (Dart and Flutter)"
+            for pass in base1 head1 base2 head2; do
+              log="$RUNNER_TEMP/test_benchmark-$pass"
+              printf '\n#### %s\n\n' "$pass"
+              if [ ! -f "$log.out" ]; then
+                echo "_No benchmark output._"
+              elif [ "$(cat "$log.rc" 2>/dev/null)" = 0 ]; then
+                awk '/^\| Command / { print "" } /^\|/ { print }' "$log.out"
+              else
+                echo '```text'
+                tail -n 15 "$log.out"
+                echo '```'
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
           exit 0
