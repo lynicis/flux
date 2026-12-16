@@ -24,6 +24,15 @@ It shares the pub cache and writes a pub-compatible `pubspec.lock` and
 | Ubuntu (PPA) | `sudo add-apt-repository ppa:lynicis/flux && sudo apt install flux` |
 | Cargo (Rust 1.92+) | `cargo install flux-pm` |
 
+### Agent Skills
+
+The [Flux agent skill](skills/flux-cli/) teaches coding agents how to use the
+CLI. Install it with [skills.sh](https://skills.sh):
+
+```sh
+npx skills add lynicis/flux
+```
+
 ## Benchmark
 
 ![Terminal replay of dependency and dashboard widget test benchmarks on garage-app](assets/benchmark.gif)
@@ -296,15 +305,6 @@ measurements from the tables above.
 - Pub workspaces (`workspace:` pubspecs) aren't supported.
 - Flux doesn't publish packages.
 - `flux outdated` only reports direct hosted dependencies.
-
-## Agent Skills
-
-The [Flux agent skill](skills/flux-cli/) teaches coding agents how to use the
-CLI. Install it with [skills.sh](https://skills.sh):
-
-```sh
-npx skills add lynicis/flux
-```
 
 ## License
 
