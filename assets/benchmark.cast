@@ -1,11 +1,4 @@
-{"version":3,"term":{"cols":100,"rows":40},"timestamp":1797160801,"idle_time_limit":2.0,"command":"printf '%s\\n' '$ cargo test -q --locked --release --test benchmark --test test_benchmark -- --ignored --nocapture'; cargo test -q --locked --release --test benchmark --test test_benchmark -- --ignored --nocapture","title":"Flux get and test benchmarks"}
-[0.008, "o", "$ cargo test -q --locked --release --test benchmark --test test_benchmark -- --ignored --nocapture\r\n"]
-[2.324, "o", "\r\nrunning 1 test\r\n"]
-[14.815, "o", "\r\nFlutter 3.50.3, flux 0.2.0\r\nRuns per command: 5 (median shown)\r\n\r\n| Command | Median | Best | vs flutter pub get |\r\n| --- | ---: | ---: | ---: |\r\n| flutter pub get | 773.89 ms | 718.65 ms | baseline |\r\n| flux get | 4.07 ms | 3.34 ms | 190x faster |\r\n| flutter pub get (no .dart_tool) | 769.74 ms | 726.31 ms | baseline |\r\n| flux get (no .dart_tool) | 5.29 ms | 4.56 ms | 145x faster |\r\n| flux get --offline | 3.05 ms | 2.80 ms | 254x faster |\r\n"]
-[0.000, "o", ".\r\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 14.81s\r\n\r\n"]
-[0.002, "o", "\r\nrunning 1 test\r\n"]
-[0.000, "o", "\r\nFlutter 3.50.3, Dart 3.14.3, flux 0.2.0\r\nRuns per command: 5 (after one warmup each)\r\n"]
-[4.705, "o", "\r\n| Command | Median | Best |\r\n| --- | ---: | ---: |\r\n| dart test | 295.08 ms | 292.58 ms |\r\n| flux test | 2.72 ms | 2.26 ms |\r\nFlux median minus baseline: -292.35 ms\r\n"]
-[18.227, "o", "\r\n| Command | Median | Best |\r\n| --- | ---: | ---: |\r\n| flutter test --no-pub | 1282.94 ms | 1243.27 ms |\r\n| flux test | 1277.32 ms | 1260.31 ms |\r\nFlux median minus baseline: -5.63 ms\r\n"]
-[0.004, "o", ".\r\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 22.94s\r\n\r\n"]
-[0.005, "x", "0"]
+{"version": 3, "term": {"cols": 76, "rows": 23}, "title": "Flux benchmark on garage-app (saved results)"}
+[0.0, "o", "\u001b[?25l\u001b[1;36mgarage-app benchmark  |  bcb58941007  |  saved results\u001b[0m\r\nApple M5 · Flux 0.2.1 · Flutter 3.50.3 · Dart 3.14.3\r\n5 timed runs per command after warmup\r\n\r\n\u001b[1;36mDEPENDENCIES  |  210 locked packages, warm pub cache\u001b[0m\r\nCommand                                  Median       Best  Flutter/Flux\r\nflutter pub get                      1032.46 ms  941.86 ms      baseline\r\nflux get                                6.74 ms    6.45 ms          153x\r\nflutter pub get (no .dart_tool)       993.09 ms  938.07 ms      baseline\r\nflux get (no .dart_tool)                5.90 ms    5.58 ms          168x\r\nflutter pub get --offline            1444.07 ms 1404.48 ms      baseline\r\nflux get --offline                      6.59 ms    5.53 ms          219x\r\n"]
+[2.5, "o", "\r\n\u001b[1;36mTESTS  |  test/ui/features/dashboard/widgets/\u001b[0m\r\nCommand                                  Median       Best\r\nflutter test --no-pub                   12.86 s     9.62 s\r\nflux test                               15.93 s    10.51 s\r\n\r\n67 passed per run. Both commands use the same Flutter runner.\r\n"]
+[10.5, "x", "0"]
