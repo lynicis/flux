@@ -35,9 +35,12 @@ on alternating rounds.
 
 ### Benchmarking `flux get`
 
-Both tools used the same lockfile (210 packages) and a populated pub cache.
-For the “no `.dart_tool`” rows, the directory was removed before timing each
-run; the lockfile and pub cache were kept.
+The app's lockfile contains 210 direct and transitive dependencies: 202 from
+pub.dev and 8 bundled with the Flutter SDK. An empty pub cache would mean
+downloading about 200 packages. These benchmarks used a populated pub cache,
+so they don't measure that download. For the “no `.dart_tool`” rows, the
+directory was removed before timing each run; the lockfile and pub cache
+were kept.
 
 | Command                             |     Median |       Best | Flutter / Flux median |
 | ----------------------------------- | ---------: | ---------: | --------------------: |
