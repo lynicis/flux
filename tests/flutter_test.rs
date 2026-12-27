@@ -123,7 +123,8 @@ fn direct_live_flutter_executes_a_widget_suite() {
 #[test]
 #[ignore = "requires the installed Flutter SDK and populated pub cache; build with FLUX_DEV_FLUTTER_RUNNER=1"]
 fn direct_live_kernel_reuse_runs_tests_and_observes_dependency_and_config_edits() {
-    let (dir, sdk) = direct_live_project();
+    let _fixture = KERNEL_DEPENDENCY_FIXTURES.lock().unwrap();
+    let (dir, sdk) = direct_live_project_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
     let root = dir.path();
     let lib = root.join("lib");
     fs::create_dir(&lib).unwrap();
@@ -769,10 +770,14 @@ void main() {
 }
 
 fn direct_live_project() -> (tempfile::TempDir, std::path::PathBuf) {
+    direct_live_project_in(&std::env::temp_dir())
+}
+
+fn direct_live_project_in(parent: &Path) -> (tempfile::TempDir, std::path::PathBuf) {
     let sdk = std::path::PathBuf::from(std::env::var_os("FLUTTER_ROOT").expect("set FLUTTER_ROOT"));
     let dir = tempfile::Builder::new()
         .prefix("flux live suite ")
-        .tempdir()
+        .tempdir_in(parent)
         .unwrap();
     let root = dir.path();
     fs::create_dir(root.join("test")).unwrap();
@@ -1039,15 +1044,19 @@ fn direct_bundle_and_kernel_prepare_concurrently_and_workers_wait_for_both() {
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
     }
-    let sdk = DirectSdk::new();
+    let _fixture = KERNEL_DEPENDENCY_FIXTURES.lock().unwrap();
+    let sdk = DirectSdk::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
+    let dependency = url::Url::from_file_path(sdk.root.join("test/widget_test.dart")).unwrap();
     let capture = sdk.root.join("bundle-capture");
     let command = || {
         let mut command = sdk.command();
-        command.env("FAKE_SDK_BUNDLE_CAPTURE", &capture);
+        command
+            .env("FAKE_SDK_BUNDLE_CAPTURE", &capture)
+            .env("FAKE_SDK_DEPENDENCY", dependency.as_str());
         command
     };
-    let warm = command().output().unwrap();
-    assert!(warm.status.success(), "{warm:?}");
+    let cold = command().output().unwrap();
+    assert!(cold.status.success(), "{cold:?}");
     let first = std::path::PathBuf::from(fs::read_to_string(&capture).unwrap());
     let generation = first.parent().unwrap();
     let cache = generation.parent().unwrap();
@@ -1106,6 +1115,19 @@ fn direct_bundle_and_kernel_prepare_concurrently_and_workers_wait_for_both() {
     let bundle = std::path::PathBuf::from(fs::read_to_string(&capture).unwrap());
     assert_eq!(fs::read(bundle.join("fresh")).unwrap(), b"ready");
 
+    let warm = command().output().unwrap();
+    assert!(warm.status.success(), "{warm:?}");
+    let stderr = String::from_utf8_lossy(&warm.stderr);
+    assert!(
+        stderr.contains("Flutter kernel cache hit")
+            && stderr.contains("Flutter Test Bundle cache hit"),
+        "overlapping preparation: {output:?}\nwarm run: {warm:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&capture).unwrap(),
+        bundle.to_str().unwrap()
+    );
+
     let lock = fs::File::options()
         .read(true)
         .write(true)
@@ -1141,7 +1163,7 @@ fn direct_bundle_and_kernel_prepare_concurrently_and_workers_wait_for_both() {
             .lines()
             .filter(|line| *line == "suite-worker")
             .count(),
-        2
+        3
     );
 }
 
@@ -1914,11 +1936,13 @@ fn direct_kernel_cache_serializes_concurrent_misses_and_rechecks_after_waiting()
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
     }
-    use std::io::{BufRead as _, BufReader, Read as _};
+    use std::io::Read as _;
     use std::net::TcpListener;
     use std::process::Stdio;
 
     let sdk = DirectSdk::new();
+    let second_stderr = sdk.root.join("second-stderr");
+    let capture = fs::File::create(&second_stderr).unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let mut first = sdk
         .command()
@@ -1936,24 +1960,28 @@ fn direct_kernel_cache_serializes_concurrent_misses_and_rechecks_after_waiting()
         .unwrap();
     compiler.read_exact(&mut [0]).unwrap();
 
-    let mut second = sdk
+    let second = sdk
         .command()
         .env("FAKE_SDK_MODE", "compile-error")
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(capture)
         .spawn()
         .unwrap();
-    let mut stderr = BufReader::new(second.stderr.take().unwrap());
-    assert!(
-        (&mut stderr)
-            .lines()
-            .any(|line| line.unwrap().contains("direct Flutter execution"))
-    );
+    // The direct-execution marker is deferred until both branches finish.
+    let bundle_ready = wait_runner_condition(|| {
+        fs::read_to_string(&second_stderr).is_ok_and(|stderr| {
+            stderr.contains("prepared Flutter Test Bundle")
+                || stderr.contains("Flutter Test Bundle cache hit")
+        })
+    });
     drop(compiler);
-    for child in [first, second] {
-        let result = child.wait_with_output().unwrap();
-        assert!(result.status.success(), "{result:?}");
-    }
+
+    let first = first.wait_with_output().unwrap();
+    assert!(first.status.success(), "{first:?}");
+    let second = second.wait_with_output().unwrap();
+    let stderr = fs::read_to_string(&second_stderr).unwrap();
+    assert!(bundle_ready, "second preparation did not start: {stderr}");
+    assert!(second.status.success(), "{second:?}\n{stderr}");
     assert_eq!(sdk.launches().matches("suite-compiler\n").count(), 1);
     assert_eq!(sdk.launches().matches("suite-worker\n").count(), 2);
 }
