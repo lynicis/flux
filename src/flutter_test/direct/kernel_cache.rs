@@ -92,6 +92,7 @@ pub(super) fn prepare(
             &compiled.kernel,
             &bootstrap,
             started,
+            verbose,
         )?
         .context("compiler dependencies could not be validated for publication")
         .and_then(|manifest| cache.publish(workspace, &compiled.kernel, &manifest))
@@ -416,7 +417,7 @@ fn inactive(dir: &Path) -> bool {
     let open = |name: &str| File::options().read(true).write(true).open(dir.join(name));
     open("pin.lock")
         .or_else(|error| match error.kind() {
-            // An older generation only has the original pin. Never recreate a lost lock.
+            // Either hard link can preserve the inode. Never recreate a lost lock.
             io::ErrorKind::NotFound => open("pin"),
             _ => Err(error),
         })
@@ -563,6 +564,7 @@ impl Manifest {
         kernel: &Path,
         bootstrap: &Path,
         started: SystemTime,
+        verbose: bool,
     ) -> Result<Option<Self>> {
         let mut digester = Digester::default();
         let mut dependencies = BTreeMap::new();
@@ -588,10 +590,16 @@ impl Manifest {
         }
         let kernel = digester.file(kernel)?;
         // Check after all fingerprints so a later dependency cannot use an earlier directory check.
-        if parents
+        if let Some(dir) = parents
             .iter()
-            .any(|dir| !changed_at(dir).is_ok_and(|changed| changed < started))
+            .find(|dir| !changed_at(dir).is_ok_and(|changed| changed < started))
         {
+            if verbose {
+                eprintln!(
+                    "flux: could not verify unchanged compiler dependency directory: {}",
+                    dir.display()
+                );
+            }
             return Ok(None);
         }
         Ok(Some(Self {

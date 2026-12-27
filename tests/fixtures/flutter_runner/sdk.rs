@@ -3,7 +3,7 @@ use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 fn main() {
@@ -154,6 +154,28 @@ fn option<'a>(args: &'a [String], name: &str) -> &'a str {
     &args[index + 1]
 }
 
+fn bootstrap_path(entry: &str) -> PathBuf {
+    let (path, absolute) = match entry.strip_prefix("///") {
+        Some(path) => (path, !cfg!(windows)),
+        None => (entry, false),
+    };
+    let mut bytes = Vec::new();
+    if absolute {
+        bytes.push(b'/');
+    }
+    let mut input = path.bytes();
+    while let Some(byte) = input.next() {
+        bytes.push(if byte == b'%' {
+            let high = char::from(input.next().unwrap()).to_digit(16).unwrap();
+            let low = char::from(input.next().unwrap()).to_digit(16).unwrap();
+            (high * 16 + low) as u8
+        } else {
+            byte
+        });
+    }
+    PathBuf::from(String::from_utf8(bytes).unwrap())
+}
+
 fn compile(args: &[String], probe: bool, mode: &str) {
     assert!(args.iter().any(|arg| arg == "--target=flutter"));
     assert!(args.iter().any(|arg| arg == "--enable-asserts"));
@@ -197,8 +219,7 @@ fn compile(args: &[String], probe: bool, mode: &str) {
         return;
     }
     let compiled = if !probe && mode == "shared-helper-error" {
-        let source =
-            fs::read_to_string(Path::new(kernel).with_file_name("bootstrap.dart")).unwrap();
+        let source = fs::read_to_string(bootstrap_path(entry)).unwrap();
         if source.contains("_broken_test.dart") {
             println!(
                 "result fake\ntest/helper.dart:1:5: Error: fixture shared helper diagnostic\nfake\nfake {kernel} 1"
@@ -221,6 +242,14 @@ fn compile(args: &[String], probe: bool, mode: &str) {
         hold_connection(&address, b'C');
     }
     fs::write(kernel, magic).unwrap();
+    if let Some(source) = compiled {
+        OpenOptions::new()
+            .append(true)
+            .open(kernel)
+            .unwrap()
+            .write_all(source.as_bytes())
+            .unwrap();
+    }
     if !probe && let Ok(bytes) = env::var("FAKE_SDK_KERNEL_BYTES") {
         OpenOptions::new()
             .write(true)

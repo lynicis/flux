@@ -1,4 +1,5 @@
 mod compiler;
+mod isolation;
 mod kernel_cache;
 mod probe;
 mod process;
@@ -447,15 +448,40 @@ impl Direct {
             .context("creating private Flutter test workspace")
     }
 
-    pub(super) fn execute(self, refresh: bool, verbose: bool) -> Result<()> {
+    pub(super) fn execute(mut self, refresh: bool, verbose: bool) -> Result<()> {
         let start = Instant::now();
         if verbose {
             eprintln!("flux: direct Flutter execution (stateless)");
         }
         let workspace = self.workspace()?;
         let bundle = Bundle::create(workspace.path(), &self.sdk)?;
-        let kernel = self.compile_selection(&self.suites, workspace.path(), refresh, verbose)?;
-        self.run_suites(&self.suites, kernel.path(), &bundle, start, verbose)
+        let reporter = reporter::Reporter::new(self.request.expanded, self.suites.len());
+        let suites = std::mem::take(&mut self.suites);
+        let filtered = self.request.filters()?;
+        let deadline = start + Duration::from_secs(120);
+        if let Some((suites, kernel)) = self.compile_runnable(
+            suites,
+            workspace.path(),
+            deadline,
+            refresh,
+            verbose,
+            &reporter,
+        )? {
+            self.run_suites(
+                &suites,
+                kernel.path(),
+                &bundle,
+                filtered.as_deref(),
+                &reporter,
+                verbose,
+            )?;
+        }
+        process::check(None)?;
+        let status = reporter.summary(start.elapsed(), filtered.is_some());
+        if status != 0 {
+            return Err(ScriptExit(status).into());
+        }
+        Ok(())
     }
 
     fn run_suites(
@@ -501,6 +527,7 @@ impl Direct {
         &self,
         suites: &[Suite],
         workspace: &Path,
+        deadline: Instant,
         refresh: bool,
         verbose: bool,
     ) -> Result<kernel_cache::Kernel> {
@@ -554,7 +581,7 @@ impl Direct {
             refresh,
             verbose,
             |bootstrap| {
-                compiler::compile(
+                let mut result = compiler::compile(
                     &self.sdk,
                     &self.root,
                     compiler::Job {
@@ -562,10 +589,32 @@ impl Direct {
                         workspace,
                         packages: &self.packages,
                         defines: &self.request.defines,
-                        deadline: Instant::now() + Duration::from_secs(120),
+                        deadline,
                         probe: false,
                     },
-                )
+                );
+                if let Err(error) = &mut result
+                    && let Some(diagnostics) = error.downcast_mut::<compiler::Diagnostics>()
+                {
+                    let body_start = source.len() - body.len() - 1;
+                    let mut line = 1;
+                    let mut previous = 0;
+                    for offset in &mut call_sites {
+                        let next = body_start + *offset;
+                        line += source.as_bytes()[previous..next]
+                            .iter()
+                            .filter(|&&byte| byte == b'\n')
+                            .count();
+                        previous = next;
+                        *offset = line;
+                    }
+                    diagnostics.test_sources =
+                        diagnostics.find_test_sources(&self.root, bootstrap, |line| {
+                            let index = call_sites.binary_search(&line).ok()?;
+                            Some(suites[index].path.as_path())
+                        });
+                }
+                result
             },
         )
     }

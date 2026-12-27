@@ -170,6 +170,10 @@ fn direct_live_kernel_reuse_runs_tests_and_observes_dependency_and_config_edits(
             stderr.contains("direct Flutter execution"),
             "step {step}: {output:?}"
         );
+        assert!(
+            !stderr.contains("private Flutter kernel"),
+            "step {step}: {output:?}"
+        );
         assert_eq!(
             stderr.contains("Flutter kernel cache hit"),
             matches!(step, 1 | 4),

@@ -116,7 +116,7 @@ pub(super) const OPTIONS: &[&str] = &[
 
 pub(super) struct Compiled {
     pub kernel: PathBuf,
-    pub dependencies: BTreeSet<url::Url>,
+    pub dependencies: BTreeSet<Url>,
 }
 
 pub(super) struct Job<'a> {
@@ -138,7 +138,7 @@ pub(super) fn compile(sdk: &SdkArtifacts, cwd: &Path, job: Job<'_>) -> Result<Co
         probe,
     } = job;
     let entry = crate::package_config::file_uri(bootstrap)?;
-    let entry = url::Url::parse(&entry)?;
+    let entry = Url::parse(&entry)?;
     let kernel = workspace.join("bootstrap.dill");
     let stdout_path = workspace.join("compiler.out");
     let stderr_path = workspace.join("compiler.err");
@@ -193,7 +193,7 @@ pub(super) fn compile(sdk: &SdkArtifacts, cwd: &Path, job: Job<'_>) -> Result<Co
             )?;
             let output = result(&mut lines, &mut dependencies)?;
             ensure!(
-                dependencies.contains(&url::Url::parse(&ready_uri)?),
+                dependencies.contains(&Url::parse(&ready_uri)?),
                 "frontend_server did not report the recompiled dependency"
             );
             output
@@ -261,7 +261,7 @@ impl Read for Output<'_> {
 
 fn result(
     lines: &mut impl Iterator<Item = std::io::Result<String>>,
-    dependencies: &mut BTreeSet<url::Url>,
+    dependencies: &mut BTreeSet<Url>,
 ) -> Result<PathBuf> {
     let mut preamble = String::new();
     let boundary = loop {
@@ -298,16 +298,20 @@ fn result(
             let errors: usize = errors
                 .parse()
                 .context("invalid frontend_server error count")?;
-            ensure!(
-                errors == 0,
-                "frontend_server reported {errors} compilation error(s)\n{diagnostics}"
-            );
+            if errors != 0 {
+                return Err(Diagnostics {
+                    errors,
+                    text: diagnostics,
+                    test_sources: None,
+                }
+                .into());
+            }
             return Ok(PathBuf::from(path));
         }
         let uri = line
             .strip_prefix(['+', '-'])
             .context("invalid frontend_server dependency delta")?;
-        let uri = url::Url::parse(uri).context("invalid frontend_server dependency URI")?;
+        let uri = Url::parse(uri).context("invalid frontend_server dependency URI")?;
         if line.starts_with('+') {
             dependencies.insert(uri);
         } else {
