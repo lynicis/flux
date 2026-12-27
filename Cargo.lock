@@ -374,6 +374,7 @@ dependencies = [
  "anyhow",
  "clap",
  "flate2",
+ "libc",
  "pubgrub",
  "reqwest",
  "serde",
@@ -384,6 +385,7 @@ dependencies = [
  "tempfile",
  "time",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

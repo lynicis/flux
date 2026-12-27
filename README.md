@@ -110,18 +110,19 @@ caches.
 | `flux deps [--dev] [--json]` | Show the resolved dependency tree. |
 | `flux search <query> [--limit N] [--json]` | Search pub.dev. |
 | `flux info <package> [--json]` | Show package details. |
-| `flux test [FILE]` | Run [Flutter or standalone Dart tests](#running-tests). |
+| `flux test [OPTIONS] [FILE\|DIRECTORY ...]` | Run [Flutter or standalone Dart tests](#running-tests). |
 | `flux init [--name NAME]` | Create `flux.yaml` with default scripts. |
 | `flux run --list` | List available [scripts](#scripts). |
 | `flux run <script> [args...]` | Run a named script and forward its arguments. |
 | `flux clean [--all]` | Remove build artifacts and generated files. |
 
 Use `-C <PATH>` (`--directory`) to start in another directory or `-v` (`--verbose`)
-for extra diagnostics. Run `flux <command> --help` for command-specific options.
+for extra diagnostics. Run `flux help <command>` for Flux's command help.
 
 `flux clean` removes `build/`, `.dart_tool/`, `.flutter-plugins`,
 `.flutter-plugins-dependencies`, and `.packages`. Add `--all` to also delete
-`pubspec.lock`.
+`pubspec.lock`. It refuses to delete anything while Flutter tests are active
+and leaves the root `.flux-test.lock` in place. Add that file to your ignore rules.
 
 ## Dependency sources
 
@@ -153,9 +154,16 @@ Flux recognizes Flutter projects by their Flutter SDK dependencies, Flutter
 environment constraint, or `flutter:` section in `pubspec.yaml`. It also
 checks transitive Flutter requirements in `pubspec.lock` and local path
 dependencies. It runs `flutter test --no-pub` from the project root using
-`FLUTTER_ROOT` or `flutter` on `PATH`. Run `flux get` first if dependencies
-are not ready. An optional `FILE` is resolved from the project root and
-passed to Flutter. Flutter's output and exit status pass through unchanged.
+`FLUTTER_ROOT` or `flutter` on `PATH`. It accepts valid package metadata from
+Flux or the SDK. If the metadata is missing or outdated, run `flux get` to
+repair it; testing never rewrites the package graph or configuration.
+Flutter receives options and targets in order, relative to the project root.
+Flux controls (`--flutter`, `--no-cache`, `--no-daemon`, `-v`/`--verbose`,
+and `-C`/`--directory`) are not forwarded. `--flutter` explicitly selects
+the default Flutter runner; the cache and daemon controls have no effect
+on delegated runs. Use `--option=value` for a Flutter value that looks like a
+Flux control. Dependency installation stays off even if `--pub` is supplied.
+Flutter's output and exit status pass through unchanged. Press Ctrl+C to cancel.
 
 ### Standalone Dart tests
 

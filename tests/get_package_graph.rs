@@ -293,7 +293,7 @@ fn offline_get_rebuilds_a_warm_entry_missing_a_package_config_row() {
 
 #[test]
 #[ignore = "requires FLUTTER_ROOT and a pub cache with flutter_test, hooks and code_assets dependencies"]
-fn flutter_test_loads_the_asset_and_native_hook_from_a_warm_restored_graph() {
+fn flux_test_loads_the_asset_and_native_hook_with_sdk_and_warm_metadata() {
     let project = Project::new();
     let sdk = PathBuf::from(std::env::var_os("FLUTTER_ROOT").expect("set FLUTTER_ROOT"));
     let flutter = sdk.join(if cfg!(windows) {
@@ -337,11 +337,39 @@ fn flutter_test_loads_the_asset_and_native_hook_from_a_warm_restored_graph() {
             .arg(package.join(format!("native{}", std::env::consts::DLL_SUFFIX))),
     );
 
-    // Let the SDK seed a lock offline, then have Flux produce and restore its own graph.
+    let run = |args: &[&str]| {
+        succeeds(
+            Command::new(env!("CARGO_BIN_EXE_flux"))
+                .arg("-C")
+                .arg(&app)
+                .env("FLUTTER_ROOT", &sdk)
+                .arg("test")
+                .args(args)
+                .args(["--reporter", "expanded", "test/graph_test.dart"]),
+        )
+    };
+
+    // Start from genuine SDK output, with no Flux repair or earlier Test Suite run.
     succeeds(
         Command::new(&flutter)
             .current_dir(&app)
             .args(["pub", "get", "--offline"]),
+    );
+    let graph = project.graph_path();
+    let config = app.join(".dart_tool/package_config.json");
+    let sdk_graph = fs::read(&graph).unwrap();
+    let sdk_config = fs::read(&config).unwrap();
+    let results = run(&["--flutter", "--pub"]);
+    assert!(results.contains("All tests passed!"), "{results}");
+    assert_eq!(fs::read(&graph).unwrap(), sdk_graph);
+    assert_eq!(fs::read(&config).unwrap(), sdk_config);
+
+    // Do not let a prior delegated run's built assets or hooks mask a missed dependency.
+    succeeds(
+        Command::new(env!("CARGO_BIN_EXE_flux"))
+            .arg("-C")
+            .arg(&app)
+            .arg("clean"),
     );
     let installed = succeeds(project.flux_get().arg("--offline"));
     assert!(
@@ -349,19 +377,13 @@ fn flutter_test_loads_the_asset_and_native_hook_from_a_warm_restored_graph() {
         "{installed}"
     );
 
-    let graph = project.graph_path();
     let installed = fs::read(&graph).unwrap();
     fs::remove_file(&graph).unwrap();
     succeeds(&mut project.flux_get());
     assert_eq!(fs::read(&graph).unwrap(), installed);
-
-    // The fixture is disposable and no SDK test has run here before now.
-    let results = succeeds(Command::new(flutter).current_dir(app).args([
-        "test",
-        "--no-pub",
-        "--reporter",
-        "expanded",
-        "test/graph_test.dart",
-    ]));
-    eprint!("{results}");
+    let restored = fs::read(&config).unwrap();
+    let results = run(&[]);
+    assert!(results.contains("All tests passed!"), "{results}");
+    assert_eq!(fs::read(&graph).unwrap(), installed);
+    assert_eq!(fs::read(&config).unwrap(), restored);
 }
