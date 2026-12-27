@@ -63,6 +63,8 @@ impl Cancellation {
         let mut child = command
             .spawn()
             .with_context(|| format!("running flutter test via {}", launcher.display()))?;
+        #[cfg(unix)]
+        _foreground.join(&child);
         let status = wait(&mut child).context("waiting for flutter test")?;
         Self::check()?;
         Ok(status)
@@ -118,6 +120,7 @@ fn wait(child: &mut Child) -> io::Result<ExitStatus> {
                 Ok(status) => status.map(Ok),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => None,
                 Err(error) => {
+                    leave_child_group();
                     signal_group(libc::SIGKILL);
                     let _ = child.wait();
                     Some(Err(error))
@@ -128,7 +131,8 @@ fn wait(child: &mut Child) -> io::Result<ExitStatus> {
             #[cfg(target_os = "linux")]
             // SAFETY: the launcher was already reaped; only adopted children in this group match.
             while unsafe { libc::waitpid(-group, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
-            if signal_group(0) == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            if signal_group(0) == -1
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
             {
                 return status;
             }
@@ -136,6 +140,7 @@ fn wait(child: &mut Child) -> io::Result<ExitStatus> {
         }
         if result.is_some() || INTERRUPTED.load(Ordering::Relaxed) {
             let deadline = deadline.get_or_insert_with(|| {
+                leave_child_group();
                 signal_group(libc::SIGINT);
                 Instant::now() + Duration::from_secs(1)
             });
@@ -144,6 +149,16 @@ fn wait(child: &mut Child) -> io::Result<ExitStatus> {
             }
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Moves Flux out of the delegated group so group-wide SIGKILL cannot kill it.
+#[cfg(unix)]
+fn leave_child_group() {
+    // SAFETY: setpgid(0, 0) makes Flux its own group leader; joining a group
+    // first is not required, and failure only repeats an earlier exit.
+    unsafe {
+        let _ = libc::setpgid(0, 0);
     }
 }
 
@@ -166,6 +181,19 @@ impl TerminalForeground {
             command.pre_exec(|| Self::set(libc::getpgrp()));
         }
         Self(Some(own))
+    }
+
+    /// Joins the delegated group once it exists, so the terminal's Ctrl+C
+    /// reaches Flux as well as the launcher it already gave the foreground.
+    fn join(&self, child: &Child) {
+        if self.0.is_none() {
+            return;
+        }
+        // SAFETY: setpgid(0, group) joins a live group of this session; if the
+        // launcher already exited, Flux keeps draining without the terminal.
+        unsafe {
+            let _ = libc::setpgid(0, child.id() as libc::pid_t);
+        }
     }
 
     fn set(group: libc::pid_t) -> io::Result<()> {

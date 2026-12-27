@@ -246,6 +246,176 @@ fn ctrl_c_drains_the_flutter_launcher_and_its_descendant_before_releasing_the_gu
     assert!(cleaned.status.success(), "{cleaned:?}");
 }
 
+#[cfg(unix)]
+#[test]
+fn tty_ctrl_c_cancels_a_launcher_that_ignores_sigint() {
+    tty_cancellation("trap '' INT", false);
+}
+
+#[cfg(unix)]
+#[test]
+fn tty_ctrl_c_returns_130_even_when_the_launcher_exits_successfully() {
+    tty_cancellation("trap 'echo graceful-exit >&2; exit 0' INT", true);
+}
+
+#[cfg(unix)]
+fn tty_cancellation(launcher_trap: &str, graceful: bool) {
+    use std::fs::File;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sdk = root.join("flutter-sdk");
+    launcher(
+        &sdk.join("bin"),
+        &format!(
+            "#!/bin/sh\n\
+             {launcher_trap}\n\
+             echo 'flutter stdin ready'\n\
+             read -r reply || exit 94\n\
+             printf 'flutter read: %s\\n' \"$reply\" >&2\n\
+             /bin/sh -c 'trap \"\" INT; echo \"$$\" > descendant; \
+               echo \"descendant ready\"; exec /bin/sleep 30' &\n\
+             wait\n"
+        ),
+        "",
+    );
+    fs::write(root.join("pubspec.yaml"), "name: example\nflutter: {}\n").unwrap();
+    sdk_metadata(root, &[], &[], &[]);
+
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty fills two owned fds; null optional pointers request defaults.
+    unsafe {
+        assert_eq!(
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ),
+            0,
+            "{}",
+            std::io::Error::last_os_error()
+        );
+    }
+    // SAFETY: both descriptors came from this successful openpty call.
+    let (mut terminal, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+    // SAFETY: the exec callback only calls async-signal-safe operations to set up the PTY.
+    let mut shell = unsafe {
+        Command::new("/bin/bash")
+            .args([
+                "--noprofile",
+                "--norc",
+                "-i",
+                "-c",
+                "\"$@\"; printf 'flux status: %s\\n' \"$?\"; \
+                 read -r reply && printf 'shell read: %s\\n' \"$reply\"",
+                "pty-shell",
+                env!("CARGO_BIN_EXE_flux"),
+            ])
+            .args(flux(root).get_args())
+            .env_clear()
+            .env("FLUTTER_ROOT", sdk)
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave)
+            .pre_exec(|| {
+                if libc::setsid() == -1
+                    || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) == -1
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            })
+            .spawn()
+            .unwrap()
+    };
+
+    let mut transcript = Vec::new();
+    let result = (|| {
+        expect_terminal_output(&mut terminal, &mut transcript, "flutter stdin ready")?;
+        terminal.write_all(b"test input\n")?;
+        expect_terminal_output(&mut terminal, &mut transcript, "flutter read: test input")?;
+        expect_terminal_output(&mut terminal, &mut transcript, "descendant ready")?;
+        terminal.write_all(b"\x03")?;
+        expect_terminal_output(&mut terminal, &mut transcript, "flux status: ")?;
+        terminal.write_all(b"back at the shell\n")?;
+        expect_terminal_output(
+            &mut terminal,
+            &mut transcript,
+            "shell read: back at the shell",
+        )
+    })();
+    if result.is_err() {
+        // In a failing case, hang up the foreground job and stop the test shell.
+        drop(terminal);
+        let _ = shell.kill();
+    }
+    let status = shell.wait().unwrap();
+    let transcript = String::from_utf8_lossy(&transcript);
+    assert!(result.is_ok(), "{result:?}\n{transcript}");
+    assert!(status.success(), "{status:?}\n{transcript}");
+    assert!(transcript.contains("flux status: 130\r\n"), "{transcript}");
+    if graceful {
+        assert!(transcript.contains("graceful-exit"), "{transcript}");
+    }
+
+    let descendant: libc::pid_t = fs::read_to_string(root.join("descendant"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: signal zero tests whether the descendant still exists without signaling it.
+    assert_eq!(unsafe { libc::kill(descendant, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    let cleaned = Command::new(env!("CARGO_BIN_EXE_flux"))
+        .arg("-C")
+        .arg(root)
+        .arg("clean")
+        .output()
+        .unwrap();
+    assert!(cleaned.status.success(), "{cleaned:?}");
+}
+
+#[cfg(unix)]
+fn expect_terminal_output(
+    terminal: &mut std::fs::File,
+    transcript: &mut Vec<u8>,
+    marker: &str,
+) -> std::io::Result<()> {
+    use std::io::{self, Read};
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    let limit = Instant::now() + Duration::from_secs(4);
+    while !String::from_utf8_lossy(transcript).contains(marker) {
+        let remaining = limit.saturating_duration_since(Instant::now());
+        let mut poll = libc::pollfd {
+            fd: terminal.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll receives one live pollfd.
+        match unsafe { libc::poll(&mut poll, 1, remaining.as_millis() as i32) } {
+            0 => return Err(io::Error::new(io::ErrorKind::TimedOut, marker)),
+            -1 => return Err(io::Error::last_os_error()),
+            _ => {}
+        }
+        let mut buf = [0; 512];
+        let count = terminal.read(&mut buf)?;
+        if count == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, marker));
+        }
+        transcript.extend_from_slice(&buf[..count]);
+    }
+    Ok(())
+}
+
 #[test]
 fn forwards_original_arguments_including_the_separator_and_omits_only_flux_controls() {
     let dir = tempfile::tempdir().unwrap();
