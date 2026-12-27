@@ -78,6 +78,507 @@ fn sdk_metadata(root: &Path, main: &[&str], dev: &[&str], dependencies: &[(&str,
 }
 
 #[test]
+#[ignore = "requires the installed Flutter SDK and populated pub cache; build with FLUX_DEV_FLUTTER_RUNNER=1"]
+fn direct_live_flutter_executes_a_widget_suite() {
+    let (dir, sdk) = direct_live_project();
+    let root = dir.path();
+    fs::write(
+        root.join("test/widget_test.dart"),
+        "import 'package:flutter/widgets.dart';\n\
+         import 'package:flutter_test/flutter_test.dart';\n\
+         void main() {\n\
+           testWidgets('Flux widget', (tester) async {\n\
+             await tester.pumpWidget(const SizedBox());\n\
+             expect(find.byType(SizedBox), findsOneWidget);\n\
+           });\n\
+         }\n",
+    )
+    .unwrap();
+
+    let output = direct_live_command(root, &sdk).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("direct Flutter execution (stateless)"),
+        "{output:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+    assert!(
+        !root.join("build").exists(),
+        "used Flutter-owned build outputs"
+    );
+}
+
+#[test]
+#[ignore = "requires the installed Flutter SDK and populated pub cache; build with FLUX_DEV_FLUTTER_RUNNER=1"]
+fn direct_live_flutter_reports_failure_without_replaying_registration() {
+    let (dir, sdk) = direct_live_project();
+    let root = dir.path();
+    fs::write(
+        root.join("test/widget_test.dart"),
+        "import 'dart:io';\n\
+         import 'package:flutter_test/flutter_test.dart';\n\
+         void main() {\n\
+           File('registrations').writeAsStringSync('registered\\n', mode: FileMode.append);\n\
+           test('Flux intentional failure', () => expect(1, 2));\n\
+         }\n",
+    )
+    .unwrap();
+
+    let output = direct_live_command(root, &sdk).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        stderr.contains("direct Flutter execution (stateless)"),
+        "{output:?}"
+    );
+    assert!(
+        stderr.contains("test/widget_test.dart: Flux intentional failure:"),
+        "{output:?}"
+    );
+    assert!(stderr.contains("Expected: <2>"), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(root.join("registrations")).unwrap(),
+        "registered\n"
+    );
+}
+
+fn direct_live_project() -> (tempfile::TempDir, std::path::PathBuf) {
+    let sdk = std::path::PathBuf::from(std::env::var_os("FLUTTER_ROOT").expect("set FLUTTER_ROOT"));
+    let dir = tempfile::Builder::new()
+        .prefix("flux live suite ")
+        .tempdir()
+        .unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("test")).unwrap();
+    fs::write(
+        root.join("pubspec.yaml"),
+        "name: example\nenvironment:\n  sdk: '>=3.4.0 <4.0.0'\n\
+         dependencies:\n  flutter:\n    sdk: flutter\n\
+         dev_dependencies:\n  flutter_test:\n    sdk: flutter\n\
+         flutter: {}\n",
+    )
+    .unwrap();
+    let setup = Command::new(sdk.join(if cfg!(windows) {
+        "bin/flutter.bat"
+    } else {
+        "bin/flutter"
+    }))
+    .current_dir(root)
+    .args(["pub", "get", "--offline"])
+    .output()
+    .unwrap();
+    assert!(setup.status.success(), "{setup:?}");
+    (dir, sdk)
+}
+
+fn direct_live_command(root: &Path, sdk: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_flux"));
+    command
+        .env("FLUTTER_ROOT", sdk)
+        .env("XDG_CACHE_HOME", root.join("flux-cache"))
+        .env("CI", "true")
+        .arg("-C")
+        .arg(root)
+        .args(["-v", "test", "test/widget_test.dart"]);
+    command
+}
+
+struct DirectSdk {
+    _dir: tempfile::TempDir,
+    sdk: std::path::PathBuf,
+    icu: std::path::PathBuf,
+    root: std::path::PathBuf,
+    record: std::path::PathBuf,
+}
+
+impl DirectSdk {
+    fn new() -> Self {
+        let dir = tempfile::Builder::new()
+            .prefix("flux fake sdk ")
+            .tempdir()
+            .unwrap();
+        let executable = dir
+            .path()
+            .join(format!("fake-sdk{}", std::env::consts::EXE_SUFFIX));
+        let result = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .arg("--edition=2024")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/flutter_runner/sdk.rs"
+            ))
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let sdk = dir.path().join("sdk");
+        let root = dir.path().join("app");
+        let record = dir.path().join("launches");
+        fs::create_dir_all(root.join("test")).unwrap();
+        fs::write(root.join("test/widget_test.dart"), "void main() {}\n").unwrap();
+        fs::write(
+            root.join("pubspec.yaml"),
+            "name: example\nflutter: {}\ndev_dependencies:\n  flutter_test:\n    sdk: flutter\n",
+        )
+        .unwrap();
+        let flutter_test = sdk.join("packages/flutter_test");
+        fs::create_dir_all(&flutter_test).unwrap();
+        fs::write(flutter_test.join("pubspec.yaml"),
+            "name: flutter_test\ndependencies:\n  stack_trace: any\n  stream_channel: any\n  test_api: any\n").unwrap();
+        let protocol = ["stack_trace", "stream_channel", "test_api"];
+        sdk_metadata(
+            &root,
+            &[],
+            &["flutter_test"],
+            &[
+                ("flutter_test", "../sdk/packages/flutter_test", &protocol),
+                ("stack_trace", "../sdk/packages/stack_trace", &[]),
+                ("stream_channel", "../sdk/packages/stream_channel", &[]),
+                ("test_api", "../sdk/packages/test_api", &[]),
+            ],
+        );
+        let tools_config = sdk.join("packages/flutter_tools/.dart_tool");
+        fs::create_dir_all(&tools_config).unwrap();
+        let locations: Vec<_> = protocol.map(|name| {
+            let lib = sdk.join("packages").join(name).join("lib");
+            fs::create_dir_all(&lib).unwrap();
+            fs::write(lib.join("fixture.dart"), "// a protocol package fixture").unwrap();
+            json!({"name":name, "rootUri":format!("../../{name}/"), "packageUri":"lib/", "languageVersion":"3.4"})
+        }).into_iter().collect();
+        fs::write(
+            tools_config.join("package_config.json"),
+            json!({"configVersion":2,"packages":locations}).to_string(),
+        )
+        .unwrap();
+
+        let host = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("macos", _) => "darwin-x64",
+            ("linux", "x86_64") => "linux-x64",
+            ("linux", "aarch64") => "linux-arm64",
+            ("linux", "riscv64") => "linux-riscv64",
+            ("windows", "x86_64") => "windows-x64",
+            ("windows", "aarch64") => "windows-arm64",
+            host => panic!("unsupported fake SDK host: {host:?}"),
+        };
+        let cache = sdk.join("bin/cache");
+        let dart = cache.join("dart-sdk");
+        let engine = cache.join("artifacts/engine");
+        let patched = engine.join("common/flutter_patched_sdk");
+        let platform = engine.join(host);
+        for path in [
+            dart.join("bin/snapshots"),
+            patched.clone(),
+            platform.clone(),
+        ] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let tester = platform.join(format!("flutter_tester{suffix}"));
+        fs::copy(&executable, &tester).unwrap();
+        fs::copy(
+            &executable,
+            dart.join(format!("bin/dartaotruntime{suffix}")),
+        )
+        .unwrap();
+        fs::write(dart.join(format!("bin/dart{suffix}")), "bundled Dart").unwrap();
+        fs::write(dart.join("version"), "3.4.0").unwrap();
+        fs::write(
+            dart.join("bin/snapshots/frontend_server_aot.dart.snapshot"),
+            "snapshot",
+        )
+        .unwrap();
+        fs::write(patched.join("platform_strong.dill"), "patched SDK").unwrap();
+        fs::write(patched.join("vm_outline_strong.dill"), "outline").unwrap();
+        let icu = platform.join("icudtl.dat");
+        fs::write(&icu, "ICU data").unwrap();
+        fs::write(cache.join("flutter.version.json"), json!({
+            "frameworkVersion":"3.50.4","channel":"stable","repositoryUrl":"https://example.invalid/flutter",
+            "frameworkRevision":"abcdefabcdef","engineRevision":"123456123456","dartSdkVersion":"3.4.0"
+        }).to_string()).unwrap();
+        fake_flutter(&sdk.join("bin"));
+        Self {
+            _dir: dir,
+            sdk,
+            icu,
+            root,
+            record,
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = flux(&self.root);
+        command
+            .env("FLUTTER_ROOT", &self.sdk)
+            .env("FAKE_SDK_RECORD", &self.record)
+            .arg("test/widget_test.dart")
+            .arg("-v");
+        command
+    }
+
+    fn launches(&self) -> String {
+        fs::read_to_string(&self.record).unwrap_or_default()
+    }
+}
+
+#[test]
+fn direct_rejects_a_corrupt_compiler_output_before_launching_a_suite() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let fixture = DirectSdk::new();
+    let output = fixture
+        .command()
+        .env("FAKE_SDK_MODE", "corrupt-kernel")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("invalid kernel header"),
+        "{output:?}"
+    );
+    assert_eq!(
+        fixture.launches(),
+        "probe-compiler\nprobe-worker\nsuite-compiler\n"
+    );
+}
+
+#[test]
+fn direct_delegates_once_if_incremental_dependency_reporting_is_missing() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let fixture = DirectSdk::new();
+    let output = fixture
+        .command()
+        .env("FAKE_SDK_MODE", "missing-delta")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["test", "--no-pub", "test/widget_test.dart",]
+    );
+    assert_eq!(fixture.launches(), "probe-compiler\n");
+    assert!(
+        !fixture
+            .root
+            .join(".dart_tool/flux_test/probes.json")
+            .exists()
+    );
+}
+
+#[test]
+fn direct_probe_reuses_only_success_for_unchanged_artifact_contents() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let fixture = DirectSdk::new();
+    for _ in 0..2 {
+        let output = fixture.command().output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    assert_eq!(
+        fixture.launches(),
+        "probe-compiler\nprobe-worker\nsuite-compiler\nsuite-worker\nsuite-compiler\nsuite-worker\n"
+    );
+    let artifact = fs::File::options().write(true).open(&fixture.icu).unwrap();
+    let modified = artifact.metadata().unwrap().modified().unwrap();
+    (&artifact).write_all(b"icu DATA").unwrap();
+    artifact
+        .set_times(fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    for _ in 0..2 {
+        let output = fixture
+            .command()
+            .env("FAKE_SDK_MODE", "reject-probe")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(7), "{output:?}");
+    }
+    assert!(
+        fixture
+            .launches()
+            .ends_with("probe-compiler\nprobe-worker\nprobe-compiler\nprobe-worker\n")
+    );
+    assert_eq!(fixture.launches().matches("suite-worker").count(), 2);
+    assert_eq!(
+        fs::read_dir(fixture.root.join(".dart_tool/flux_test/tmp"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn direct_worker_crash_never_delegates_after_launch() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let fixture = DirectSdk::new();
+    let output = fixture
+        .command()
+        .env("FAKE_SDK_MODE", "crash-worker")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("flutter_tester exited before connecting"),
+        "{output:?}"
+    );
+    assert!(
+        stderr.contains("new `flux test --flutter` invocation"),
+        "{output:?}"
+    );
+    assert_eq!(
+        fixture.launches(),
+        "probe-compiler\nprobe-worker\nsuite-compiler\nsuite-worker\n"
+    );
+}
+
+#[test]
+fn direct_does_not_delegate_compiler_diagnostics_or_start_a_worker() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let fixture = DirectSdk::new();
+    let output = fixture
+        .command()
+        .env("FAKE_SDK_MODE", "compile-error")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("fixture compilation diagnostic"),
+        "{output:?}"
+    );
+    assert_eq!(
+        fixture.launches(),
+        "probe-compiler\nprobe-worker\nsuite-compiler\n"
+    );
+}
+
+#[test]
+fn direct_unsupported_request_and_forced_flutter_never_probe_the_sdk() {
+    let fixture = DirectSdk::new();
+    for flag in ["--coverage", "--flutter"] {
+        let output = fixture.command().arg(flag).output().unwrap();
+        assert_eq!(output.status.code(), Some(7), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut expected = vec!["test", "--no-pub", "test/widget_test.dart"];
+        if flag == "--coverage" {
+            expected.push(flag);
+        }
+        assert_eq!(stdout.lines().collect::<Vec<_>>(), expected);
+    }
+    assert!(fixture.launches().is_empty());
+}
+
+#[test]
+fn direct_delegates_before_start_when_a_dependency_requires_plugin_preparation() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let fixture = DirectSdk::new();
+    let plugin = fixture.sdk.join("packages/flutter_test/pubspec.yaml");
+    let mut manifest = fs::OpenOptions::new().append(true).open(plugin).unwrap();
+    writeln!(
+        manifest,
+        "flutter:\n  plugin:\n    platforms:\n      linux:\n        dartPluginClass: Fixture"
+    )
+    .unwrap();
+    let output = fixture.command().output().unwrap();
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    assert!(fixture.launches().is_empty());
+}
+
+#[test]
+fn a_production_build_ignores_runtime_requests_to_enable_the_dev_runner() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") == Some("1") {
+        return;
+    }
+    let fixture = DirectSdk::new();
+    let output = fixture
+        .command()
+        .env("FLUX_DEV_FLUTTER_RUNNER", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    assert!(fixture.launches().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_ctrl_c_drains_the_probe_or_suite_before_clean_can_proceed() {
+    use std::time::{Duration, Instant};
+
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    for phase in ["stall-probe", "stall-worker"] {
+        let fixture = DirectSdk::new();
+        let mut flux = fixture
+            .command()
+            .env("FAKE_SDK_MODE", phase)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let marker = fixture.record.with_extension("pid");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Ok(contents) = fs::read_to_string(&marker)
+                && let Ok(pid) = contents.parse::<libc::pid_t>()
+            {
+                break pid;
+            }
+            if Instant::now() >= deadline || flux.try_wait().unwrap().is_some() {
+                let _ = flux.kill();
+                panic!(
+                    "SDK phase did not start: {:?}",
+                    flux.wait_with_output().unwrap()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let clean = || {
+            Command::new(env!("CARGO_BIN_EXE_flux"))
+                .arg("-C")
+                .arg(&fixture.root)
+                .arg("clean")
+                .output()
+                .unwrap()
+        };
+        let blocked = clean();
+        // SAFETY: signal only the positive child PID just returned by spawn.
+        assert_eq!(
+            unsafe { libc::kill(flux.id() as libc::pid_t, libc::SIGINT) },
+            0
+        );
+        let stopped = flux.wait_with_output().unwrap();
+        assert!(!blocked.status.success(), "{blocked:?}");
+        assert_eq!(stopped.status.code(), Some(130), "{stopped:?}");
+        assert!(!String::from_utf8_lossy(&stopped.stderr).contains("using flutter test"));
+        // SAFETY: signal zero checks existence without signalling the recorded SDK PID.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        assert!(fixture.root.join(".dart_tool/package_config.json").exists());
+        let cleaned = clean();
+        assert!(cleaned.status.success(), "{cleaned:?}");
+        assert!(!fixture.root.join(".dart_tool").exists());
+        assert!(fixture.root.join(".flux-test.lock").exists());
+    }
+}
+
+#[test]
 fn clean_refuses_during_delegation_and_preserves_the_root_guard_afterward() {
     use std::io::{BufRead, BufReader};
 

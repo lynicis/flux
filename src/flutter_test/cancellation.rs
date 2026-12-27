@@ -70,7 +70,7 @@ impl Cancellation {
         Ok(status)
     }
 
-    fn check() -> Result<()> {
+    pub(super) fn check() -> Result<()> {
         if INTERRUPTED.load(Ordering::Relaxed) {
             return Err(ScriptExit(130).into());
         }
@@ -230,11 +230,11 @@ impl Drop for TerminalForeground {
 // Without a subreaper, a Linux container's PID 1 may leave orphaned zombies
 // in the group indefinitely, preventing Flux from confirming that it drained.
 #[cfg(target_os = "linux")]
-struct Subreaper(libc::c_int);
+pub(super) struct Subreaper(libc::c_int);
 
 #[cfg(target_os = "linux")]
 impl Subreaper {
-    fn install() -> io::Result<Self> {
+    pub(super) fn install() -> io::Result<Self> {
         let mut previous: libc::c_int = 0;
         // SAFETY: PR_GET_CHILD_SUBREAPER writes one int; PR_SET takes an unsigned long.
         unsafe {

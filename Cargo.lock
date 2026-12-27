@@ -372,11 +372,13 @@ name = "flux-pm"
 version = "0.2.1"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "flate2",
  "libc",
  "pubgrub",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "serde_norway",

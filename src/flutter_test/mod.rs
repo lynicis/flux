@@ -2,6 +2,7 @@
 
 mod arguments;
 mod cancellation;
+mod direct;
 pub(crate) mod lifecycle;
 
 pub use arguments::flutter_option_takes_value;
@@ -15,16 +16,17 @@ use std::process::Command;
 pub(crate) fn run(root: &Path, args: &[OsString], verbose: bool) -> Result<()> {
     let _guard = lifecycle::project_guard(root, false)?;
     let cancellation = cancellation::Cancellation::install().context("handling Ctrl+C")?;
-    let _packages = package_config::test_package_roots(root).map_err(|_| {
+    let packages = package_config::test_package_roots(root).map_err(|_| {
         anyhow::anyhow!("Package graph is outdated. Run `flux get` before testing.")
     })?;
 
     let flutter = sdk::find_flutter_executable()
         .context("could not find Flutter; set FLUTTER_ROOT or add flutter to PATH")?;
-    let mut command =
-        Command::new(std::path::absolute(&flutter).context("resolving Flutter launcher")?);
+    let flutter = std::path::absolute(&flutter).context("resolving Flutter launcher")?;
+    let mut command = Command::new(&flutter);
     command.current_dir(root).args(["test", "--no-pub"]);
     let mut forced = false;
+    let mut no_cache = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if flutter_option_takes_value(arg) {
@@ -37,19 +39,32 @@ pub(crate) fn run(root: &Path, args: &[OsString], verbose: bool) -> Result<()> {
                 break;
             }
             Some("--flutter") => forced = true,
-            Some("--no-cache" | "--no-daemon") => {}
+            Some("--no-cache") => no_cache = true,
+            Some("--no-daemon") => {}
             _ => {
                 command.arg(arg);
             }
         }
     }
     arguments::protect_project_graph(command.get_args().skip(2))?;
+    // Only explicitly opted-in developer builds include this route, regardless of optimization.
+    let reason = if forced {
+        "--flutter requested".into()
+    } else if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        "direct execution is not enabled".into()
+    } else {
+        match direct::admit(root, &flutter, command.get_args().skip(2), &packages) {
+            Ok(run) => match run.probe(no_cache, verbose) {
+                Ok(()) => return run.execute(verbose),
+                Err(error) => {
+                    cancellation::Cancellation::check()?;
+                    format!("SDK probe did not establish compatibility: {error:#}")
+                }
+            },
+            Err(reason) => reason.to_string(),
+        }
+    };
     if verbose {
-        let reason = if forced {
-            "--flutter requested"
-        } else {
-            "direct execution is not enabled"
-        };
         eprintln!("flux: using flutter test --no-pub ({reason})");
     }
     let status = cancellation.run(&mut command, &flutter)?;

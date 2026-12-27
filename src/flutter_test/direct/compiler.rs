@@ -1,0 +1,200 @@
+use super::{
+    SdkArtifacts,
+    process::{self, Process},
+};
+use anyhow::{Context, Result, bail, ensure};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+pub(super) fn compile(
+    sdk: &SdkArtifacts,
+    cwd: &Path,
+    workspace: &Path,
+    packages: &Path,
+    deadline: Instant,
+    probe: bool,
+) -> Result<PathBuf> {
+    let entry = crate::package_config::file_uri(&workspace.join("bootstrap.dart"))?;
+    let kernel = workspace.join("bootstrap.dill");
+    let stdout_path = workspace.join("compiler.out");
+    let stderr_path = workspace.join("compiler.err");
+
+    let mut command = Command::new(&sdk.runtime);
+    command
+        .current_dir(cwd)
+        .arg(&sdk.snapshot)
+        .arg("--sdk-root")
+        .arg(sdk.patched.join(""))
+        .arg("--output-dill")
+        .arg(&kernel)
+        .arg("--packages")
+        .arg(packages)
+        .args([
+            "--incremental",
+            "--target=flutter",
+            "--experimental-emit-debug-metadata",
+            "--track-creation-locations",
+            "--enable-asserts",
+            "--verbosity=error",
+            "--enable-experiment=alternative-invalidation-strategy",
+            "-Ddart.vm.profile=false",
+            "-Ddart.vm.product=false",
+        ])
+        .args(&sdk.defines)
+        .stdin(Stdio::piped())
+        .stdout(File::create(&stdout_path)?)
+        .stderr(File::create(&stderr_path)?);
+    let mut child = Process::spawn(&mut command)?;
+    let mut commands = child
+        .child
+        .stdin
+        .take()
+        .context("opening frontend_server stdin")?;
+    let parsed = (|| {
+        let mut lines = BufReader::new(Output {
+            file: File::open(stdout_path)?,
+            child: &mut child,
+            deadline,
+        })
+        .lines();
+        writeln!(commands, "compile {entry}")?;
+        let (output, found_entry) = result(&mut lines, &entry)?;
+        ensure!(
+            output == kernel && found_entry,
+            "frontend_server did not report the requested kernel and bootstrap dependency"
+        );
+        let output = if probe {
+            let changed = workspace.join("probe_marker.dart");
+            let added = workspace.join("probe_ready.dart");
+            fs::write(&added, "const probeReady = true;\n")?;
+            fs::write(&changed, "export 'probe_ready.dart';\n")?;
+            let change_uri = crate::package_config::file_uri(&changed)?;
+            let ready_uri = crate::package_config::file_uri(&added)?;
+            // Reset forces a standalone kernel rather than a hot-reload delta.
+            writeln!(
+                commands,
+                "accept\nreset\nrecompile {entry} FLUX_RECOMPILE_END\n{change_uri}\nFLUX_RECOMPILE_END"
+            )?;
+            let (output, new_dependency) = result(&mut lines, &ready_uri)?;
+            ensure!(
+                new_dependency,
+                "frontend_server did not report the recompiled dependency"
+            );
+            output
+        } else {
+            output
+        };
+        // Incremental frontend_server may suffix its second output with `.incremental.dill`.
+        ensure!(
+            output == kernel
+                || (probe && output == workspace.join("bootstrap.dill.incremental.dill")),
+            "frontend_server reported an unexpected kernel path"
+        );
+        writeln!(commands, "quit")?;
+        let status = child.wait(deadline)?;
+        ensure!(status.success(), "frontend_server exited with {status}");
+        ensure!(
+            fs::symlink_metadata(&output).is_ok_and(|meta| meta.is_file()),
+            "frontend_server did not produce a kernel file"
+        );
+        let mut magic = [0; 4];
+        File::open(&output)?
+            .read_exact(&mut magic)
+            .context("truncated kernel header")?;
+        ensure!(magic == [0x90, 0xab, 0xcd, 0xef], "invalid kernel header");
+        Ok(output)
+    })();
+    drop(commands);
+    drop(child);
+    parsed.with_context(|| {
+        let stderr = fs::read_to_string(stderr_path).unwrap_or_default();
+        if stderr.trim().is_empty() {
+            "compiling Test Bootstrap".into()
+        } else {
+            format!("compiling Test Bootstrap: {}", stderr.trim())
+        }
+    })
+}
+
+// Read the private log as the SDK writes it, without a blocking pipe reader on cancellation.
+struct Output<'a> {
+    file: File,
+    child: &'a mut Process,
+    deadline: Instant,
+}
+
+impl Read for Output<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        loop {
+            process::check(Some(self.deadline)).map_err(io::Error::other)?;
+            if self.child.child.try_wait()?.is_some() {
+                return self.file.read(bytes);
+            }
+            let len = self.file.read(bytes)?;
+            if len != 0 {
+                return Ok(len);
+            }
+            std::thread::sleep(process::POLL);
+        }
+    }
+}
+
+fn result(
+    lines: &mut impl Iterator<Item = std::io::Result<String>>,
+    required_uri: &str,
+) -> Result<(PathBuf, bool)> {
+    let mut preamble = String::new();
+    let boundary = loop {
+        let line = lines.next().transpose()?.with_context(|| {
+            format!("frontend_server exited before reporting a result\n{preamble}")
+        })?;
+        if let Some(boundary) = line.strip_prefix("result ").filter(|key| !key.is_empty()) {
+            break boundary.to_owned();
+        }
+        preamble.push_str(&line);
+        preamble.push('\n');
+    };
+    let mut diagnostics = String::new();
+    loop {
+        let line = lines
+            .next()
+            .transpose()?
+            .context("frontend_server truncated its diagnoses")?;
+        if line == boundary {
+            break;
+        }
+        diagnostics.push_str(&line);
+        diagnostics.push('\n');
+    }
+    let mut found_entry = false;
+    for line in lines {
+        let line = line?;
+        if let Some(footer) = line
+            .strip_prefix(&boundary)
+            .and_then(|s| s.strip_prefix(' '))
+        {
+            let (path, errors) = footer
+                .rsplit_once(' ')
+                .context("invalid frontend_server result footer")?;
+            let errors: usize = errors
+                .parse()
+                .context("invalid frontend_server error count")?;
+            ensure!(
+                errors == 0,
+                "frontend_server reported {errors} compilation error(s)\n{diagnostics}"
+            );
+            return Ok((PathBuf::from(path), found_entry));
+        }
+        let uri = line
+            .strip_prefix(['+', '-'])
+            .context("invalid frontend_server dependency delta")?;
+        url::Url::parse(uri).context("invalid frontend_server dependency URI")?;
+        if uri == required_uri {
+            found_entry = line.starts_with('+');
+        }
+    }
+    bail!("frontend_server truncated its result\n{diagnostics}")
+}
