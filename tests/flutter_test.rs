@@ -84,9 +84,11 @@ fn direct_live_flutter_executes_a_widget_suite() {
     let root = dir.path();
     fs::write(
         root.join("test/widget_test.dart"),
-        "import 'package:flutter/widgets.dart';\n\
+        "// A comment mentioning @Skip() is not metadata.\n\
+         import 'package:flutter/widgets.dart';\n\
          import 'package:flutter_test/flutter_test.dart';\n\
          void main() {\n\
+           test('Skipped case', () => fail('a skipped case ran'), skip: true);\n\
            testWidgets('Flux widget', (tester) async {\n\
              await tester.pumpWidget(const SizedBox());\n\
              expect(find.byType(SizedBox), findsOneWidget);\n\
@@ -103,6 +105,10 @@ fn direct_live_flutter_executes_a_widget_suite() {
     );
     assert!(
         String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 skipped"),
         "{output:?}"
     );
     assert!(
@@ -480,6 +486,34 @@ fn direct_unsupported_request_and_forced_flutter_never_probe_the_sdk() {
 }
 
 #[test]
+fn direct_delegates_suite_annotations_without_probing() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let fixture = DirectSdk::new();
+    let suite = fixture.root.join("test/widget_test.dart");
+    for source in [
+        "\u{feff}#!/usr/bin/env dart\r\n/* outer /* nested */ comment */\r\n\
+         @Skip('suite skipped')\nlibrary;\n\
+         import 'package:flutter_test/flutter_test.dart';\nvoid main() {}\n",
+        "// @Tags is just a comment\r@test /* comment */ . TestOn('browser')\n\
+         import 'package:flutter_test/flutter_test.dart' as test;\nvoid main() {}\n",
+        "@Timeout.none\nimport 'package:flutter_test/flutter_test.dart';\nvoid main() {}\n",
+    ] {
+        fs::write(&suite, source).unwrap();
+        let output = fixture.command().output().unwrap();
+        assert_eq!(output.status.code(), Some(7), "{source}\n{output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .collect::<Vec<_>>(),
+            ["test", "--no-pub", "test/widget_test.dart"]
+        );
+        assert!(fixture.launches().is_empty());
+    }
+}
+
+#[test]
 fn direct_delegates_before_start_when_a_dependency_requires_plugin_preparation() {
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
@@ -510,6 +544,91 @@ fn a_production_build_ignores_runtime_requests_to_enable_the_dev_runner() {
         .unwrap();
     assert_eq!(output.status.code(), Some(7), "{output:?}");
     assert!(fixture.launches().is_empty());
+}
+
+#[test]
+fn direct_worker_descendant_does_not_outlive_flux() {
+    use std::io::{ErrorKind, Read};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let fixture = DirectSdk::new();
+    let cases: &[bool] = if cfg!(windows) {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    for &kill_runner in cases {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut flux = fixture
+            .command()
+            .env(
+                "FAKE_SDK_JOB_ADDRESS",
+                listener.local_addr().unwrap().to_string(),
+            )
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut connections = Vec::new();
+        while connections.len() < 2 && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((socket, _)) => connections.push(socket),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+        if connections.len() < 2 {
+            let _ = flux.kill();
+            let _ = flux.wait();
+            panic!("worker and its descendant did not start");
+        }
+        let (mut worker, mut descendant) = (None, None);
+        for mut socket in connections {
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut ready = [0];
+            socket.read_exact(&mut ready).unwrap();
+            match ready[0] {
+                b'W' => worker = Some(socket),
+                b'D' => descendant = Some(socket),
+                _ => panic!("unexpected SDK process marker"),
+            }
+        }
+        let mut worker = worker.unwrap();
+        if kill_runner {
+            flux.kill().unwrap();
+        } else {
+            worker.write_all(b"x").unwrap();
+        }
+        let status = flux.wait().unwrap();
+        if !kill_runner {
+            assert_eq!(status.code(), Some(1), "{status:?}");
+        }
+        for mut socket in [worker, descendant.unwrap()] {
+            match socket.read(&mut [0]) {
+                Ok(0) => {}
+                Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
+                result => panic!("SDK process survived Flux exit: {result:?}"),
+            }
+        }
+        let cleaned = Command::new(env!("CARGO_BIN_EXE_flux"))
+            .arg("-C")
+            .arg(&fixture.root)
+            .arg("clean")
+            .output()
+            .unwrap();
+        assert!(cleaned.status.success(), "{cleaned:?}");
+    }
 }
 
 #[cfg(unix)]

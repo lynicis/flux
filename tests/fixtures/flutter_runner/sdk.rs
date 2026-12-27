@@ -8,6 +8,10 @@ use std::time::Duration;
 
 fn main() {
     let args: Vec<_> = env::args().collect();
+    if args.get(1).is_some_and(|arg| arg == "--job-descendant") {
+        hold_connection(&args[2], b'D');
+        return;
+    }
     let mode = env::var("FAKE_SDK_MODE").unwrap_or_default();
     let compiler = args.iter().any(|arg| arg == "--incremental");
     let probe = if compiler {
@@ -32,6 +36,16 @@ fn main() {
         "{phase}"
     )
     .unwrap();
+    if phase == "suite-worker"
+        && let Ok(addr) = env::var("FAKE_SDK_JOB_ADDRESS")
+    {
+        std::process::Command::new(env::current_exe().unwrap())
+            .args(["--job-descendant", &addr])
+            .spawn()
+            .unwrap();
+        hold_connection(&addr, b'W');
+        std::process::exit(41);
+    }
     if (mode == "stall-worker" && phase == "suite-worker")
         || (mode == "stall-probe" && phase == "probe-compiler")
     {
@@ -53,6 +67,12 @@ fn main() {
     } else {
         tester(&args)
     }
+}
+
+fn hold_connection(addr: &str, ready: u8) {
+    let mut socket = TcpStream::connect(addr).unwrap();
+    socket.write_all(&[ready]).unwrap();
+    let _ = socket.read(&mut [0]);
 }
 
 fn option<'a>(args: &'a [String], name: &str) -> &'a str {

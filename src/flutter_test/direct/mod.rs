@@ -63,6 +63,11 @@ pub(super) fn admit<'a>(
             }),
         "Test Suite configuration requires Flutter"
     );
+    let source = fs::read_to_string(&suite).context("reading Test Suite metadata")?;
+    ensure!(
+        !has_leading_annotation(&source),
+        "Test Suite library annotations require Flutter"
+    );
     for package in closure.values() {
         let manifest: serde_norway::Value =
             serde_norway::from_slice(&fs::read(package.join("pubspec.yaml"))?)?;
@@ -100,6 +105,40 @@ pub(super) fn admit<'a>(
         packages,
         app,
     })
+}
+
+fn has_leading_annotation(source: &str) -> bool {
+    // package:test reads suite metadata from the first directive, before loading main.
+    let mut source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    if source.starts_with("#!") {
+        source = &source[source.find(['\r', '\n']).unwrap_or(source.len())..];
+    }
+    loop {
+        source = source.trim_start();
+        if source.starts_with("//") {
+            source = &source[source.find(['\r', '\n']).unwrap_or(source.len())..];
+        } else if let Some(rest) = source.strip_prefix("/*") {
+            source = rest;
+            let mut depth = 1;
+            while depth != 0 {
+                let Some(delimiter) = source
+                    .as_bytes()
+                    .windows(2)
+                    .position(|pair| matches!(pair, b"/*" | b"*/"))
+                else {
+                    return false;
+                };
+                if source.as_bytes()[delimiter] == b'/' {
+                    depth += 1;
+                } else {
+                    depth -= 1;
+                }
+                source = &source[delimiter + 2..];
+            }
+        } else {
+            return source.starts_with('@');
+        }
+    }
 }
 
 impl Direct {
