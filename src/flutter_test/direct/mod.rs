@@ -1,5 +1,6 @@
 mod bundle;
 mod compiler;
+mod isolation;
 mod probe;
 mod process;
 mod reporter;
@@ -462,7 +463,7 @@ impl Direct {
             .context("creating private Flutter test workspace")
     }
 
-    pub(super) fn execute(self, no_cache: bool, verbose: bool) -> Result<()> {
+    pub(super) fn execute(mut self, verbose: bool) -> Result<()> {
         let start = Instant::now();
         let workspace = self.workspace()?;
         let (kernel, bundle) = process::prepare(
@@ -482,7 +483,29 @@ impl Direct {
         if verbose {
             eprintln!("flux: direct Flutter execution (stateless)");
         }
-        self.run_suites(&self.suites, &kernel, &bundle, start, verbose)
+        let workspace = self.workspace()?;
+        let bundle = Bundle::create(workspace.path(), &self.sdk)?;
+        let reporter = reporter::Reporter::new(self.request.expanded, self.suites.len());
+        let suites = std::mem::take(&mut self.suites);
+        let filtered = self.request.filters()?;
+        if let Some((suites, kernel)) =
+            self.compile_runnable(suites, workspace.path(), start, &reporter)?
+        {
+            self.run_suites(
+                &suites,
+                &kernel,
+                &bundle,
+                filtered.as_deref(),
+                &reporter,
+                verbose,
+            )?;
+        }
+        process::check(None)?;
+        let status = reporter.summary(start.elapsed(), filtered.is_some());
+        if status != 0 {
+            return Err(ScriptExit(status).into());
+        }
+        Ok(())
     }
 
     fn run_suites(
@@ -490,11 +513,10 @@ impl Direct {
         suites: &[Suite],
         kernel: &Path,
         bundle: &Bundle,
-        start: Instant,
+        filters: Option<&str>,
+        reporter: &reporter::Reporter,
         verbose: bool,
     ) -> Result<()> {
-        let filtered = self.request.filters()?;
-        let reporter = reporter::Reporter::new(self.request.expanded, suites.len());
         // The real launch is the point of no return: this function cannot delegate.
         scheduler::run(
             suites,
@@ -514,21 +536,15 @@ impl Direct {
                     packages: &self.packages,
                     suite: &suite.path,
                     app: &self.app,
-                    filters: filtered.as_deref(),
+                    filters,
                 }
-                .run(worker::Mode::Suite(&reporter, path), &mut cases);
+                .run(worker::Mode::Suite(reporter, path), &mut cases);
                 let elapsed = now.elapsed();
                 reporter.finish(path, elapsed, &cases, result.as_ref().err());
                 (result.is_ok() && cases.failed == 0 && cases.passed + cases.skipped != 0)
                     .then_some(elapsed)
             },
-        )?;
-        process::check(None)?;
-        let status = reporter.summary(start.elapsed(), filtered.is_some());
-        if status != 0 {
-            return Err(ScriptExit(status).into());
-        }
-        Ok(())
+        )
     }
 
     fn compile_selection(
@@ -545,12 +561,13 @@ impl Direct {
             self.request.update_goldens
         );
         let mut configs = BTreeMap::new();
+        let mut call_sites = Vec::with_capacity(suites.len());
         for (index, suite) in suites.iter().enumerate() {
             let uri = dart_string(&package_config::file_uri(&suite.path)?)?;
             let path = dart_string(suite.path.to_str().context("non-UTF-8 Test Suite path")?)?;
             writeln!(imports, "import {uri} as suite{index};")?;
-            write!(body, "    case {path}: ")?;
-            if let Some(config) = &suite.config {
+            writeln!(body, "    case {path}:")?;
+            let indent = if let Some(config) = &suite.config {
                 let next = configs.len();
                 let config_id = match configs.entry(config) {
                     std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
@@ -562,15 +579,23 @@ impl Direct {
                 };
                 writeln!(
                     body,
-                    "await config{config_id}.testExecutable(() async {{ await Future(suite{index}.main); }}); return;"
+                    "      await config{config_id}.testExecutable(() async {{"
                 )?;
+                "        "
             } else {
-                writeln!(body, "await Future(suite{index}.main); return;")?;
+                "      "
+            };
+            // Keep configuration and dispatch errors off the suite-owned line.
+            call_sites.push(body.len());
+            writeln!(body, "{indent}await Future(suite{index}.main);")?;
+            if suite.config.is_some() {
+                body.push_str("      });\n");
             }
+            body.push_str("      return;\n");
         }
         body.push_str("    default: throw StateError('Unknown Test Suite: $path');\n  }\n}");
-        write_bootstrap(workspace, &self.packages, &imports, &body)?;
-        compiler::compile(
+        let first_body_line = write_bootstrap(workspace, &self.packages, &imports, &body)?;
+        let mut result = compiler::compile(
             &self.sdk,
             &self.root,
             workspace,
@@ -578,7 +603,30 @@ impl Direct {
             &self.request.defines,
             start + Duration::from_secs(120),
             false,
-        )
+        );
+        if let Err(error) = &mut result
+            && let Some(diagnostics) = error.downcast_mut::<compiler::Diagnostics>()
+        {
+            let mut line = first_body_line;
+            let mut previous = 0;
+            for offset in &mut call_sites {
+                line += body.as_bytes()[previous..*offset]
+                    .iter()
+                    .filter(|&&byte| byte == b'\n')
+                    .count();
+                previous = *offset;
+                *offset = line;
+            }
+            diagnostics.test_sources = diagnostics.find_test_sources(
+                &self.root,
+                &workspace.join("bootstrap.dart"),
+                |line| {
+                    let index = call_sites.binary_search(&line).ok()?;
+                    Some(suites[index].path.as_path())
+                },
+            );
+        }
+        result
     }
 }
 
@@ -672,7 +720,40 @@ impl SdkArtifacts {
     }
 }
 
-fn write_bootstrap(dir: &Path, config: &Path, imports: &str, body: &str) -> Result<()> {
+struct Bundle {
+    assets: PathBuf,
+    font_config: PathBuf,
+}
+
+impl Bundle {
+    fn create(dir: &Path, sdk: &SdkArtifacts) -> Result<Self> {
+        let assets = dir.join("bundle");
+        fs::create_dir(&assets)?;
+        // StandardMessageCodec map tag, then zero entries.
+        fs::write(assets.join("AssetManifest.bin"), [13, 0])?;
+        fs::write(assets.join("FontManifest.json"), b"[]")?;
+        let font_config = dir.join("fonts.conf");
+        let font_dir = sdk.root.join("bin/cache/artifacts");
+        let font_dir = font_dir
+            .to_str()
+            .context("non-UTF-8 SDK path")?
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        fs::write(
+            &font_config,
+            format!(
+                "<fontconfig><dir>{font_dir}</dir><cachedir>/var/cache/fontconfig</cachedir></fontconfig>\n"
+            ),
+        )?;
+        Ok(Self {
+            assets,
+            font_config,
+        })
+    }
+}
+
+fn write_bootstrap(dir: &Path, config: &Path, imports: &str, body: &str) -> Result<usize> {
     let source = include_str!("bootstrap.dart")
         .replace(
             "FLUX_PACKAGE_CONFIG",
@@ -680,7 +761,8 @@ fn write_bootstrap(dir: &Path, config: &Path, imports: &str, body: &str) -> Resu
         )
         .replace("// FLUX_IMPORTS", imports);
     fs::write(dir.join("bootstrap.dart"), format!("{source}\n{body}\n"))?;
-    Ok(())
+    // Count from line one and include the newline before the body.
+    Ok(source.bytes().filter(|&byte| byte == b'\n').count() + 2)
 }
 
 fn dart_string(value: &str) -> Result<String> {

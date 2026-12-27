@@ -67,6 +67,17 @@ fn main() {
         }
         compile(&args, probe, &mode)
     } else {
+        if !probe && mode == "shared-helper-error" {
+            let kernel = fs::read(args.last().unwrap()).unwrap();
+            let compiled = std::str::from_utf8(&kernel[4..]).unwrap();
+            let suite = env::var_os("FLUX_TEST_SUITE").unwrap();
+            let name = Path::new(&suite).file_name().unwrap().to_str().unwrap();
+            assert!(
+                compiled.contains(name),
+                "suite is absent from the compiled kernel"
+            );
+            assert!(!compiled.contains("_broken_test.dart"));
+        }
         let mut lose_protocol = false;
         if phase == "suite-worker" && mode == "parallel-loss" {
             let suite = env::var_os("FLUX_TEST_SUITE").unwrap();
@@ -130,6 +141,20 @@ fn compile(args: &[String], probe: bool, mode: &str) {
     );
     assert!(Path::new(option(args, "--packages")).exists());
     let kernel = option(args, "--output-dill");
+    let _lease = (!probe && matches!(mode, "shared-helper-error" | "application-compile-error"))
+        .then(|| {
+            let record = env::var_os("FAKE_SDK_RECORD").unwrap();
+            let lease = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(Path::new(&record).with_extension("compiler-lock"))
+                .unwrap();
+            lease
+                .try_lock()
+                .expect("previous frontend_server is still alive");
+            lease
+        });
     let mut lines = io::stdin().lock().lines().map(Result::unwrap);
     let first = lines.next().unwrap();
     let entry = first.strip_prefix("compile file:").unwrap();
@@ -140,12 +165,44 @@ fn compile(args: &[String], probe: bool, mode: &str) {
         io::stdout().flush().unwrap();
         return;
     }
+    if !probe && mode == "application-compile-error" {
+        println!(
+            "result fake\ntest/widget_test.dart:5:1: Error: fixture Test Suite diagnostic\npackage:example/bad.dart:1:1: Error: fixture application diagnostic\nfake\nfake {kernel} 2"
+        );
+        io::stdout().flush().unwrap();
+        std::thread::sleep(Duration::from_secs(60));
+        return;
+    }
+    let compiled = if !probe && mode == "shared-helper-error" {
+        let source =
+            fs::read_to_string(Path::new(kernel).with_file_name("bootstrap.dart")).unwrap();
+        if source.contains("_broken_test.dart") {
+            println!(
+                "result fake\ntest/helper.dart:1:5: Error: fixture shared helper diagnostic\nfake\nfake {kernel} 1"
+            );
+            io::stdout().flush().unwrap();
+            // A new attempt must not start before the old compiler has been retired.
+            std::thread::sleep(Duration::from_secs(60));
+            return;
+        }
+        Some(source)
+    } else {
+        None
+    };
     let magic = if !probe && mode == "corrupt-kernel" {
         b"junk"
     } else {
         b"\x90\xab\xcd\xef"
     };
     fs::write(kernel, magic).unwrap();
+    if let Some(source) = compiled {
+        OpenOptions::new()
+            .append(true)
+            .open(kernel)
+            .unwrap()
+            .write_all(source.as_bytes())
+            .unwrap();
+    }
     println!("result fake\nfake\n+file:{entry}\nfake {kernel} 0");
     io::stdout().flush().unwrap();
     if probe {
