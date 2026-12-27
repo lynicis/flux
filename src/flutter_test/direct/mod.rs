@@ -1,3 +1,4 @@
+mod bundle;
 mod compiler;
 mod isolation;
 mod kernel_cache;
@@ -10,6 +11,8 @@ mod worker;
 
 use crate::{package_config, pubspec::Pubspec, scripts::ScriptExit};
 use anyhow::{Context, Result, ensure};
+use bundle::Bundle;
+pub(super) use bundle::Unsupported as UnsupportedBundle;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
@@ -20,6 +23,17 @@ use tempfile::TempDir;
 
 #[derive(Debug)]
 pub(super) struct EmptySelection(&'static str);
+
+#[derive(Debug)]
+pub(super) struct InvalidBundleInput(&'static str);
+
+impl std::fmt::Display for InvalidBundleInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for InvalidBundleInput {}
 
 impl std::fmt::Display for EmptySelection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -36,6 +50,7 @@ pub(super) struct Direct {
     packages: PathBuf,
     app: String,
     request: Request,
+    closure: BTreeMap<String, PathBuf>,
 }
 
 struct Suite {
@@ -205,7 +220,7 @@ pub(super) fn admit<'a>(
     root: &Path,
     launcher: &Path,
     args: impl Iterator<Item = &'a OsStr>,
-    closure: &BTreeMap<String, PathBuf>,
+    closure: BTreeMap<String, PathBuf>,
 ) -> Result<Direct> {
     let root = root.canonicalize()?;
     let (mut request, targets) = Request::parse(args)?;
@@ -246,22 +261,22 @@ pub(super) fn admit<'a>(
         let manifest: serde_norway::Value =
             serde_norway::from_slice(&fs::read(package.join("pubspec.yaml"))?)?;
         let flutter = &manifest["flutter"];
+        if !flutter.is_null() && !flutter.is_mapping() {
+            return Err(InvalidBundleInput("expected a flutter map").into());
+        }
+        if !flutter["generate"].is_null() && !flutter["generate"].is_bool() {
+            return Err(InvalidBundleInput("flutter generate must be a boolean").into());
+        }
         ensure!(
-            ["assets", "fonts", "shaders"]
-                .into_iter()
-                .all(|key| flutter[key].is_null()
-                    || flutter[key].as_sequence().is_some_and(Vec::is_empty))
-                && ["generate", "uses-material-design"]
-                    .into_iter()
-                    .all(|key| flutter[key].is_null() || flutter[key].as_bool() == Some(false))
+            flutter["generate"].as_bool() != Some(true)
                 && flutter["plugin"].is_null()
                 && !package.join("hook/build.dart").exists(),
-            "asset, generation, plugin or build hook requirements need Flutter"
+            "generation, plugin or build hook requirements need Flutter"
         );
         if package == &root && !flutter["default-flavor"].is_null() {
             let default_flavor = flutter["default-flavor"]
                 .as_str()
-                .context("invalid default Flutter flavor")?;
+                .ok_or(InvalidBundleInput("invalid default Flutter flavor"))?;
             if request.flavor.is_none() {
                 request.flavor = Some(default_flavor.to_owned());
             }
@@ -302,6 +317,7 @@ pub(super) fn admit<'a>(
         packages,
         app,
         request,
+        closure,
     })
 }
 
@@ -448,25 +464,43 @@ impl Direct {
             .context("creating private Flutter test workspace")
     }
 
-    pub(super) fn execute(mut self, refresh: bool, verbose: bool) -> Result<()> {
+    pub(super) fn execute(mut self, no_cache: bool, verbose: bool) -> Result<()> {
         let start = Instant::now();
-        if verbose {
-            eprintln!("flux: direct Flutter execution (stateless)");
-        }
         let workspace = self.workspace()?;
-        let bundle = Bundle::create(workspace.path(), &self.sdk)?;
         let reporter = reporter::Reporter::new(self.request.expanded, self.suites.len());
         let suites = std::mem::take(&mut self.suites);
         let filtered = self.request.filters()?;
         let deadline = start + Duration::from_secs(120);
-        if let Some((suites, kernel)) = self.compile_runnable(
-            suites,
-            workspace.path(),
-            deadline,
-            refresh,
-            verbose,
-            &reporter,
-        )? {
+        let mut failures = isolation::CompileFailures::default();
+        let prepared = process::prepare(
+            || {
+                self.compile_runnable(
+                    suites,
+                    workspace.path(),
+                    deadline,
+                    no_cache,
+                    verbose,
+                    &mut failures,
+                )
+            },
+            || {
+                Bundle::prepare(
+                    &self.root,
+                    &self.sdk,
+                    &self.closure,
+                    self.request.flavor.as_deref(),
+                    no_cache,
+                    verbose,
+                )
+                .context("preparing Flutter Test Bundle")
+            },
+        );
+        if verbose && !matches!(&prepared, Err(error) if error.is::<UnsupportedBundle>()) {
+            eprintln!("flux: direct Flutter execution (stateless)");
+        }
+        let (compiled, bundle) = prepared?;
+        failures.report(&reporter);
+        if let Some((suites, kernel)) = compiled {
             self.run_suites(
                 &suites,
                 kernel.path(),
@@ -706,39 +740,6 @@ impl SdkArtifacts {
             icu: platform.join("icudtl.dat"),
             versions,
             defines,
-        })
-    }
-}
-
-struct Bundle {
-    assets: PathBuf,
-    font_config: PathBuf,
-}
-
-impl Bundle {
-    fn create(dir: &Path, sdk: &SdkArtifacts) -> Result<Self> {
-        let assets = dir.join("bundle");
-        fs::create_dir(&assets)?;
-        // StandardMessageCodec map tag, then zero entries.
-        fs::write(assets.join("AssetManifest.bin"), [13, 0])?;
-        fs::write(assets.join("FontManifest.json"), b"[]")?;
-        let font_config = dir.join("fonts.conf");
-        let font_dir = sdk.root.join("bin/cache/artifacts");
-        let font_dir = font_dir
-            .to_str()
-            .context("non-UTF-8 SDK path")?
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
-        fs::write(
-            &font_config,
-            format!(
-                "<fontconfig><dir>{font_dir}</dir><cachedir>/var/cache/fontconfig</cachedir></fontconfig>\n"
-            ),
-        )?;
-        Ok(Self {
-            assets,
-            font_config,
         })
     }
 }

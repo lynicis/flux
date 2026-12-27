@@ -510,6 +510,264 @@ void main() {
     assert!(!stdout.contains("browser case"), "{stdout}");
 }
 
+#[test]
+#[ignore = "requires the installed Flutter SDK and populated pub cache; build with FLUX_DEV_FLUTTER_RUNNER=1"]
+fn direct_live_bundle_matches_flutter_assets_and_fonts() {
+    let (dir, sdk) = direct_live_project();
+    let root = dir.path();
+    let manifest = fs::read_to_string(root.join("pubspec.yaml")).unwrap();
+    fs::create_dir_all(root.join("assets/2x")).unwrap();
+    fs::create_dir_all(root.join("assets/wide2x")).unwrap();
+    fs::create_dir_all(root.join("assets/deep")).unwrap();
+    fs::create_dir_all(root.join("assets/literal!/2x")).unwrap();
+    fs::create_dir_all(root.join("font_package/lib/public")).unwrap();
+    fs::create_dir_all(root.join("font_package/fonts")).unwrap();
+    fs::write(
+        root.join("font_package/pubspec.yaml"),
+        r#"name: font_package
+environment:
+  sdk: '>=3.4.0 <4.0.0'
+flutter:
+  assets:
+    - package-asset
+  fonts:
+    - family: Packaged
+      fonts:
+        - asset: fonts/regular.otf
+        - asset: packages/font_package/public/bold.otf
+          weight: 900
+    - family: EmptyPackageFamily
+      fonts: []
+  licenses: [extra]
+"#,
+    )
+    .unwrap();
+    let material = sdk.join("bin/cache/artifacts/material_fonts/MaterialIcons-Regular.otf");
+    for file in [
+        "font file.otf",
+        "font_package/fonts/regular.otf",
+        "font_package/lib/public/bold.otf",
+    ] {
+        fs::copy(&material, root.join(file)).unwrap();
+    }
+    for (path, bytes) in [
+        ("assets/#bar.txt", "escaped"),
+        ("assets/2x/x", "variant"),
+        ("assets/wide2x/x", "same scale"),
+        ("assets/deep/excluded.txt", "not immediate"),
+        ("assets/literal!/asset!", "base spelling"),
+        ("assets/literal!/2x/asset!", "variant spelling"),
+        ("explicit%name", "map uses literal percent"),
+        ("red.txt", "red"),
+        ("blue.txt", "blue"),
+        ("font_package/package-asset", "dev dependency asset"),
+        ("font_package/lib/public/data", "explicit package wildcard"),
+        ("font_package/extra", "package additional license"),
+        ("LICENSE", "base license"),
+        ("NOTICES", "preferred notice"),
+        ("extra-license", "additional license text"),
+    ] {
+        fs::write(root.join(path), bytes).unwrap();
+    }
+    let mut colon_assets = String::new();
+    if !cfg!(windows) {
+        fs::create_dir(root.join("font_package/lib/2x")).unwrap();
+        for (name, declaration) in [
+            ("icon:dark.png", "icon:dark.png"),
+            ("32:dark.png", "32:dark.png"),
+            ("a_b:dark.png", "a_b:dark.png"),
+            ("a+b.2-c:dark:more.png", "a+b.2-c:dark:more.png"),
+            ("escaped:dark.png", "escaped%3Adark.png"),
+        ] {
+            fs::write(root.join("font_package/lib").join(name), "colon asset").unwrap();
+            fs::write(root.join("font_package/lib/2x").join(name), "colon variant").unwrap();
+            colon_assets.push_str(&format!("    - packages/font_package/{declaration}\n"));
+        }
+    }
+    fs::write(
+        root.join("pubspec.yaml"),
+        manifest
+            .replace(
+                "dev_dependencies:\n",
+                "dev_dependencies:\n  font_package:\n    path: font_package\n",
+            )
+            .replace(
+                "flutter: {}\n",
+                &format!(
+                    r#"flutter:
+  default-flavor: red
+  uses-material-design: true
+  licenses: [extra-license]
+  assets:
+    - assets/
+    - assets/x
+    - assets/literal%21/asset%21
+    - path: explicit%name
+    - packages/font_package/public/
+    - path: red.txt
+      flavors: [red]
+      platforms: [web]
+    - path: blue.txt
+      flavors: [blue]
+    - font file.otf
+{colon_assets}  fonts:
+    - family: Custom
+      fonts:
+        - asset: font file.otf
+          weight: 700
+          style: italic
+    - family: EmptyAppFamily
+      fonts:
+        - weight: 400
+  deferred-components:
+    - name: deferred_fonts
+      assets:
+        - path: font file.otf
+          transformers: [{{package: never_run}}]
+"#
+                ),
+            ),
+    )
+    .unwrap();
+    let flutter = sdk.join(if cfg!(windows) {
+        "bin/flutter.bat"
+    } else {
+        "bin/flutter"
+    });
+    let setup = Command::new(&flutter)
+        .current_dir(root)
+        .args(["pub", "get", "--offline"])
+        .output()
+        .unwrap();
+    assert!(setup.status.success(), "{setup:?}");
+    fs::write(
+        root.join("test/widget_test.dart"),
+        r#"
+import 'dart:io';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  test('loads Test Bundle', () async {
+    expect(await rootBundle.loadString('assets/#bar.txt'), 'escaped');
+    expect(await rootBundle.loadString('assets/2x/x'), 'variant');
+    expect(await rootBundle.loadString('assets/literal!/asset!'), 'base spelling');
+    expect(await rootBundle.loadString('assets/literal!/2x/asset!'), 'variant spelling');
+    expect(await rootBundle.loadString('explicit%name'), 'map uses literal percent');
+    const flavor = String.fromEnvironment('FLUTTER_APP_FLAVOR');
+    expect(await rootBundle.loadString('$flavor.txt'), flavor);
+    expect(await rootBundle.loadString('packages/font_package/package-asset'), 'dev dependency asset');
+    expect(await rootBundle.loadString('packages/font_package/public/data'), 'explicit package wildcard');
+    if (!Platform.isWindows) {
+      expect(await rootBundle.loadString('packages/font_package/icon:dark.png'), 'colon asset');
+      const variants = {
+        'packages/font_package/icon:dark.png': '2x/icon:dark.png',
+        'packages/font_package/32:dark.png': 'packages/font_package/2x/32:dark.png',
+        'packages/font_package/a_b:dark.png': 'packages/font_package/2x/a_b:dark.png',
+        'packages/font_package/a+b.2-c:dark:more.png': '2x/a+b.2-c:dark:more.png',
+        'packages/font_package/escaped:dark.png': 'packages/font_package/2x/escaped:dark.png',
+      };
+      final manifest = await AssetManifest.loadFromAssetBundle(rootBundle);
+      for (final entry in variants.entries) {
+        expect(manifest.getAssetVariants(entry.key)!.map((variant) => variant.key), contains(entry.value));
+        expect(await rootBundle.loadString(entry.value), 'colon variant');
+      }
+    }
+    final custom = FontLoader('Custom')..addFont(rootBundle.load('font file.otf'));
+    final packaged = FontLoader('packages/font_package/Packaged')
+        ..addFont(rootBundle.load('packages/font_package/fonts/regular.otf'))
+        ..addFont(rootBundle.load('packages/font_package/public/bold.otf'));
+    await custom.load();
+    await packaged.load();
+    final dir = Platform.environment['UNIT_TEST_ASSETS']!;
+    for (final key in ['AssetManifest.bin', 'FontManifest.json', 'NOTICES.Z']) {
+      File('$dir/$key').copySync('${Platform.environment['BUNDLE_CAPTURE']!}/$key');
+    }
+    if (!Platform.isWindows) {
+      expect(File('$dir/2x/icon:dark.png').readAsStringSync(), 'colon variant');
+    }
+    expect(File('$dir/assets/%23bar.txt').existsSync(), true);
+    expect(File('$dir/assets/deep/excluded.txt').existsSync(), false);
+    expect(File('$dir/${flavor == 'blue' ? 'red' : 'blue'}.txt').existsSync(), false);
+    expect(File('$dir/fonts/MaterialIcons-Regular.otf').lengthSync(), greaterThan(0));
+  });
+}
+"#,
+    )
+    .unwrap();
+    let stock = root.join("stock");
+    let direct = root.join("direct");
+    fs::create_dir(&stock).unwrap();
+    fs::create_dir(&direct).unwrap();
+    let run = direct_live_command(root, &sdk)
+        .env("BUNDLE_CAPTURE", &direct)
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains("direct Flutter execution (stateless)"),
+        "{run:?}"
+    );
+    assert!(!root.join("build").exists());
+    let reference = Command::new(&flutter)
+        .current_dir(root)
+        .args(["test", "--no-pub", "test/widget_test.dart"])
+        .env("BUNDLE_CAPTURE", &stock)
+        .output()
+        .unwrap();
+    assert!(reference.status.success(), "{reference:?}");
+    for key in ["AssetManifest.bin", "FontManifest.json"] {
+        assert_eq!(
+            fs::read(direct.join(key)).unwrap(),
+            fs::read(stock.join(key)).unwrap(),
+            "{key}"
+        );
+    }
+    let notices = |dir: &Path| {
+        let mut text = String::new();
+        std::io::Read::read_to_string(
+            &mut flate2::read::GzDecoder::new(fs::File::open(dir.join("NOTICES.Z")).unwrap()),
+            &mut text,
+        )
+        .unwrap();
+        text
+    };
+    let text = notices(&direct);
+    assert_eq!(text, notices(&stock));
+    assert!(text.contains("example\n\npreferred notice"));
+    assert!(text.ends_with("additional license text\n--------------------------------------------------------------------------------\npackage additional license"));
+    assert!(!text.contains("base license"));
+
+    let blue = direct_live_command(root, &sdk)
+        .args(["--flavor", "blue"])
+        .env("BUNDLE_CAPTURE", &direct)
+        .output()
+        .unwrap();
+    assert!(blue.status.success(), "{blue:?}");
+    assert!(
+        String::from_utf8_lossy(&blue.stderr).contains("direct Flutter execution"),
+        "{blue:?}"
+    );
+    let reference = Command::new(&flutter)
+        .current_dir(root)
+        .args([
+            "test",
+            "--no-pub",
+            "test/widget_test.dart",
+            "--flavor",
+            "blue",
+        ])
+        .env("BUNDLE_CAPTURE", &stock)
+        .output()
+        .unwrap();
+    assert!(reference.status.success(), "{reference:?}");
+    assert_eq!(
+        fs::read(direct.join("AssetManifest.bin")).unwrap(),
+        fs::read(stock.join("AssetManifest.bin")).unwrap()
+    );
+}
+
 fn direct_live_project() -> (tempfile::TempDir, std::path::PathBuf) {
     let sdk = std::path::PathBuf::from(std::env::var_os("FLUTTER_ROOT").expect("set FLUTTER_ROOT"));
     let dir = tempfile::Builder::new()
@@ -693,6 +951,648 @@ impl DirectSdk {
     fn launches(&self) -> String {
         fs::read_to_string(&self.record).unwrap_or_default()
     }
+}
+
+#[test]
+fn direct_bundle_cache_refreshes_membership_and_repairs_corruption() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = DirectSdk::new();
+    fs::create_dir(sdk.root.join("assets")).unwrap();
+    let declaration = |value| {
+        fs::write(
+            sdk.root.join("pubspec.yaml"),
+            format!("name: example\ndev_dependencies:\n  flutter_test:\n    sdk: flutter\nflutter:\n  assets: [{value}]\n"),
+        )
+        .unwrap();
+    };
+    declaration("assets/");
+    let source = sdk.root.join("assets/a");
+    fs::write(&source, "aaa").unwrap();
+    fs::write(sdk.root.join("assets/unchanged"), "same").unwrap();
+    let capture = sdk.root.join("bundle-capture");
+    let invoke = |args: &[&str]| {
+        sdk.command()
+            .env("FAKE_SDK_BUNDLE_CAPTURE", &capture)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let run = |args: &[&str]| {
+        let output = invoke(args);
+        assert!(output.status.success(), "{output:?}");
+        std::path::PathBuf::from(fs::read_to_string(&capture).unwrap())
+    };
+    let first = run(&[]);
+    assert_eq!(fs::read(first.join("assets/a")).unwrap(), b"aaa");
+    let stable_time = fs::metadata(first.join("assets/unchanged"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(run(&[]), first);
+
+    let modified = fs::metadata(&source).unwrap().modified().unwrap();
+    fs::write(&source, "bbb").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&source)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    fs::write(sdk.root.join("assets/b"), "new").unwrap();
+    let changed = run(&[]);
+    assert_ne!(changed, first);
+    assert_eq!(fs::read(changed.join("assets/a")).unwrap(), b"bbb");
+    assert_eq!(fs::read(changed.join("assets/b")).unwrap(), b"new");
+    assert_eq!(
+        fs::metadata(changed.join("assets/unchanged"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        stable_time
+    );
+    assert!(!first.exists(), "retired unpinned bundle was retained");
+
+    fs::remove_file(&source).unwrap();
+    fs::write(changed.join("assets/b"), "bad").unwrap();
+    let repaired = run(&[]);
+    assert!(!repaired.join("assets/a").exists());
+    assert_eq!(fs::read(repaired.join("assets/b")).unwrap(), b"new");
+    fs::remove_file(repaired.join("AssetManifest.bin")).unwrap();
+    let repaired = run(&[]);
+    assert!(repaired.join("AssetManifest.bin").is_file());
+
+    declaration("missing");
+    let failed = invoke(&["--no-cache"]);
+    assert!(!failed.status.success(), "{failed:?}");
+    assert_eq!(fs::read(repaired.join("assets/b")).unwrap(), b"new");
+    declaration("assets/");
+    assert_eq!(run(&[]), repaired);
+    let rebuilt = run(&["--no-cache"]);
+    assert_ne!(rebuilt, repaired);
+    assert_eq!(run(&[]), rebuilt);
+}
+
+#[test]
+fn direct_bundle_and_kernel_prepare_concurrently_and_workers_wait_for_both() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = DirectSdk::new();
+    let capture = sdk.root.join("bundle-capture");
+    let command = || {
+        let mut command = sdk.command();
+        command.env("FAKE_SDK_BUNDLE_CAPTURE", &capture);
+        command
+    };
+    let warm = command().output().unwrap();
+    assert!(warm.status.success(), "{warm:?}");
+    let first = std::path::PathBuf::from(fs::read_to_string(&capture).unwrap());
+    let generation = first.parent().unwrap();
+    let cache = generation.parent().unwrap();
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(cache.join("writer.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    fs::write(
+        sdk.root.join("pubspec.yaml"),
+        "name: example\ndev_dependencies:\n  flutter_test:\n    sdk: flutter\nflutter:\n  assets: [fresh]\n",
+    )
+    .unwrap();
+    fs::write(sdk.root.join("fresh"), "ready").unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let child = command()
+        .env(
+            "FAKE_SDK_COMPILER_BARRIER",
+            listener.local_addr().unwrap().to_string(),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let connection = accept_runner_barrier(&listener);
+    drop(lock);
+    let Some(connection) = connection else {
+        drop(listener);
+        let output = child.wait_with_output().unwrap();
+        panic!("compiler did not start while bundle publication was blocked: {output:?}");
+    };
+    let published = wait_runner_condition(|| {
+        fs::read_to_string(cache.join("current"))
+            .ok()
+            .is_some_and(|name| {
+                Some(name.as_str()) != generation.file_name().and_then(|name| name.to_str())
+            })
+    });
+    let workers_before_kernel = sdk
+        .launches()
+        .lines()
+        .filter(|line| *line == "suite-worker")
+        .count();
+    drop(connection);
+    drop(listener);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        published,
+        "bundle did not finish while compilation was blocked"
+    );
+    assert_eq!(workers_before_kernel, 1, "worker started without a kernel");
+    assert!(output.status.success(), "{output:?}");
+    let bundle = std::path::PathBuf::from(fs::read_to_string(&capture).unwrap());
+    assert_eq!(fs::read(bundle.join("fresh")).unwrap(), b"ready");
+
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(cache.join("writer.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    // Change the pubspec so this failure exercises a real compile even with kernel reuse.
+    let mut pubspec = fs::OpenOptions::new()
+        .append(true)
+        .open(sdk.root.join("pubspec.yaml"))
+        .unwrap();
+    writeln!(pubspec, "# force a new Test Bootstrap input").unwrap();
+    let mut failed = command()
+        .env("FAKE_SDK_MODE", "application-compile-error")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let cancelled = wait_runner_condition(|| failed.try_wait().unwrap().is_some());
+    drop(lock);
+    let output = failed.wait_with_output().unwrap();
+    assert!(
+        cancelled,
+        "fatal compile did not interrupt the bundle lock wait"
+    );
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("fixture application diagnostic"),
+        "{output:?}"
+    );
+    assert_eq!(
+        sdk.launches()
+            .lines()
+            .filter(|line| *line == "suite-worker")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn direct_bundle_fallback_does_not_emit_isolated_compile_failures() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = DirectSdk::new();
+    let capture = sdk.root.join("bundle");
+    let warm = sdk
+        .command()
+        .env("FAKE_SDK_BUNDLE_CAPTURE", &capture)
+        .output()
+        .unwrap();
+    assert!(warm.status.success(), "{warm:?}");
+    let bundle = std::path::PathBuf::from(fs::read_to_string(capture).unwrap());
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(
+            bundle.parent().unwrap().parent().unwrap().join("writer.lock"),
+        )
+        .unwrap();
+    lock.lock().unwrap();
+
+    fs::write(
+        sdk.root.join("pubspec.yaml"),
+        "name: example\ndev_dependencies:\n  flutter_test:\n    sdk: flutter\n\
+         flutter:\n  assets:\n    - path: asset\n      transformers: [{package: fixture}]\n",
+    )
+    .unwrap();
+    for file in ["asset", "test/b_broken_test.dart", "test/helper.dart"] {
+        fs::write(sdk.root.join(file), "void main() {}").unwrap();
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let child = flux(&sdk.root)
+        .arg("-v")
+        .env("FLUTTER_ROOT", &sdk.sdk)
+        .env("FAKE_SDK_RECORD", &sdk.record)
+        .env("FAKE_SDK_MODE", "shared-helper-error")
+        .env(
+            "FAKE_SDK_COMPILER_BARRIER",
+            listener.local_addr().unwrap().to_string(),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // By the healthy-only compilation, the broken suite has been isolated.
+    let accept = || accept_runner_barrier(&listener);
+    let healthy = accept()
+        .and_then(|all| {
+            drop(all);
+            accept()
+        })
+        .and_then(|broken| {
+            drop(broken);
+            accept()
+        });
+    let did_isolate = healthy.is_some();
+    drop(lock);
+    drop(healthy);
+    drop(listener);
+    let output = child.wait_with_output().unwrap();
+    assert!(did_isolate, "compiler did not isolate the suite: {output:?}");
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).lines().collect::<Vec<_>>(),
+        ["test", "--no-pub"]
+    );
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("fixture shared helper diagnostic"));
+    assert_eq!(
+        sdk.launches()
+            .lines()
+            .filter(|line| *line == "suite-worker")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn direct_bundle_failure_drains_a_started_compiler_before_returning() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = DirectSdk::new();
+    let capture = sdk.root.join("warm-bundle");
+    let warm = sdk
+        .command()
+        .env("FAKE_SDK_BUNDLE_CAPTURE", &capture)
+        .output()
+        .unwrap();
+    assert!(warm.status.success(), "{warm:?}");
+    let active = std::path::PathBuf::from(fs::read_to_string(capture).unwrap());
+    let cache = active.parent().unwrap().parent().unwrap();
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(cache.join("writer.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    fs::write(sdk.root.join("pubspec.yaml"),
+        "name: example\ndev_dependencies:\n  flutter_test:\n    sdk: flutter\nflutter:\n  assets: [missing]\n").unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut child = sdk
+        .command()
+        .env(
+            "FAKE_SDK_COMPILER_BARRIER",
+            listener.local_addr().unwrap().to_string(),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let connection = accept_runner_barrier(&listener);
+    drop(lock);
+    let finished = wait_runner_condition(|| child.try_wait().unwrap().is_some());
+    let was_started = connection.is_some();
+    let compiler_drained = connection.as_ref().is_some_and(|mut socket| {
+        use std::io::Read as _;
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_millis(100)))
+            .unwrap();
+        let mut marker = [0];
+        socket.read_exact(&mut marker).is_ok()
+            && marker == *b"C"
+            && socket.read(&mut marker).is_ok_and(|count| count == 0)
+    });
+    drop(connection);
+    drop(listener);
+    let output = child.wait_with_output().unwrap();
+    assert!(was_started && finished && compiler_drained, "{output:?}");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("no file or variants"),
+        "{output:?}"
+    );
+    assert_eq!(
+        sdk.launches()
+            .lines()
+            .filter(|line| *line == "suite-worker")
+            .count(),
+        1
+    );
+    assert!(active.join("AssetManifest.bin").is_file());
+}
+
+#[test]
+fn direct_bundle_keeps_an_old_generation_readable_through_worker_exit() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = DirectSdk::new();
+    fs::write(sdk.root.join("pubspec.yaml"),
+        "name: example\ndev_dependencies:\n  flutter_test:\n    sdk: flutter\nflutter:\n  assets: [asset]\n").unwrap();
+    let source = sdk.root.join("asset");
+    fs::write(&source, "original").unwrap();
+    let old_capture = sdk.root.join("old-bundle");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let reader = sdk
+        .command()
+        .env("FAKE_SDK_BUNDLE_CAPTURE", &old_capture)
+        .env(
+            "FAKE_SDK_BUNDLE_READER",
+            listener.local_addr().unwrap().to_string(),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let connection = accept_runner_barrier(&listener);
+    let Some(connection) = connection else {
+        drop(listener);
+        let output = reader.wait_with_output().unwrap();
+        panic!("worker did not observe its bundle: {output:?}");
+    };
+    let old = std::path::PathBuf::from(fs::read_to_string(&old_capture).unwrap());
+    fs::write(&source, "new").unwrap();
+    let new_capture = sdk.root.join("new-bundle");
+    let result = sdk
+        .command()
+        .env("FAKE_SDK_BUNDLE_CAPTURE", &new_capture)
+        .arg("--no-cache")
+        .output()
+        .unwrap();
+    let old_bytes = fs::read(old.join("asset"));
+    drop(connection);
+    let reader = reader.wait_with_output().unwrap();
+    assert!(reader.status.success(), "{reader:?}");
+    assert!(result.status.success(), "{result:?}");
+    let new = std::path::PathBuf::from(fs::read_to_string(&new_capture).unwrap());
+    assert_ne!(old, new);
+    assert_eq!(old_bytes.unwrap(), b"original");
+    assert_eq!(fs::read(new.join("asset")).unwrap(), b"new");
+    assert!(!old.exists(), "retired bundle survived the last reader");
+}
+
+#[test]
+fn direct_bundle_delegates_only_effective_transformers_and_rejects_invalid_assets() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = DirectSdk::new();
+    fs::create_dir(sdk.root.join("assets")).unwrap();
+    let manifest = |assets: &str| {
+        fs::write(sdk.root.join("pubspec.yaml"), format!(
+        "name: example\ndev_dependencies:\n  flutter_test:\n    sdk: flutter\nflutter:\n  default-flavor: red\n  assets:\n{assets}"
+    )).unwrap()
+    };
+    manifest(
+        "    - path: missing\n      flavors: [blue]\n      transformers: [{package: fixture}]\n\
+         \x20   - path: assets/\n      transformers: [{package: fixture}]\n",
+    );
+    let empty = sdk.command().output().unwrap();
+    assert!(empty.status.success(), "{empty:?}");
+    fs::write(sdk.root.join("assets/new"), "transform me").unwrap();
+    let transformed = sdk.command().output().unwrap();
+    assert_eq!(transformed.status.code(), Some(7), "{transformed:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&transformed.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["test", "--no-pub", "test/widget_test.dart"]
+    );
+    assert!(
+        String::from_utf8_lossy(&transformed.stderr).contains("effective asset transformers"),
+        "{transformed:?}"
+    );
+
+    for (entry, diagnostic) in [
+        ("    - missing\n", "no file or variants"),
+        (
+            "    - path: missing\n      flavors: [blue]\n      transformers: [{}]\n",
+            "asset transformer requires a package name",
+        ),
+        ("    - ../secret\n", "asset path escapes"),
+        (
+            "    - assets/\n    - path: assets/new\n      flavors: [blue]\n",
+            "with different flavors",
+        ),
+    ] {
+        manifest(entry);
+        let invalid = sdk.command().output().unwrap();
+        assert_eq!(invalid.status.code(), Some(1), "{invalid:?}");
+        assert!(
+            String::from_utf8_lossy(&invalid.stderr).contains(diagnostic),
+            "{invalid:?}"
+        );
+        assert!(invalid.stdout.is_empty(), "{invalid:?}");
+    }
+    fs::write(sdk.root.join("pubspec.yaml"), "name: example\ndev_dependencies:\n  flutter_test:\n    sdk: flutter\nflutter:\n  default-flavor: [red]\n").unwrap();
+    let invalid = sdk.command().args(["--flavor", "red"]).output().unwrap();
+    assert_eq!(invalid.status.code(), Some(1), "{invalid:?}");
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr).contains("invalid default Flutter flavor"),
+        "{invalid:?}"
+    );
+    assert_eq!(
+        sdk.launches()
+            .lines()
+            .filter(|line| *line == "suite-worker")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn direct_bundle_rejects_invalid_font_metadata_before_launch() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = DirectSdk::new();
+    fs::write(sdk.root.join("font.otf"), "font bytes").unwrap();
+    let prefix = "name: example\ndev_dependencies:\n  flutter_test:\n    sdk: flutter\nflutter:\n";
+    for (fonts, diagnostic) in [
+        ("  fonts: null\n", "font families"),
+        (
+            "  fonts:\n    - family: 100\n",
+            "font family must be a string",
+        ),
+        (
+            "  fonts:\n    - familly: App\n      fonts:\n        - asset: font.otf\n",
+            "familly",
+        ),
+        (
+            "  fonts:\n    - family: App\n      fonts:\n        - asset: null\n",
+            "font asset must be a string",
+        ),
+        (
+            "  fonts:\n    - family: App\n      fonts:\n        - asset: font.otf\n          weight: null\n",
+            "invalid font weight",
+        ),
+        (
+            "  fonts:\n    - family: App\n      fonts:\n        - asset: font.otf\n          style: null\n",
+            "invalid font style",
+        ),
+        (
+            "  fonts:\n    - family: App\n      fonts:\n        - asset: font.otf\n          weigth: 400\n",
+            "weigth",
+        ),
+    ] {
+        fs::write(sdk.root.join("pubspec.yaml"), format!("{prefix}{fonts}")).unwrap();
+        let invalid = sdk.command().output().unwrap();
+        assert_eq!(invalid.status.code(), Some(1), "{fonts}\n{invalid:?}");
+        assert!(
+            String::from_utf8_lossy(&invalid.stderr).contains(diagnostic),
+            "{fonts}\n{invalid:?}"
+        );
+    }
+    assert!(!sdk.launches().lines().any(|line| line == "suite-worker"));
+}
+
+#[test]
+fn direct_bundle_preserves_deferred_asset_precedence_over_fonts() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = DirectSdk::new();
+    fs::write(sdk.root.join("font.otf"), "font bytes").unwrap();
+    let manifest = |assets| {
+        fs::write(
+            sdk.root.join("pubspec.yaml"),
+            format!(
+                "name: example\ndev_dependencies:\n  flutter_test:\n    sdk: flutter\nflutter:\n{assets}\
+                 \x20 fonts:\n    - family: App\n      fonts:\n        - asset: font.otf\n\
+                 \x20 deferred-components:\n    - name: fonts\n      assets:\n\
+                 \x20       - path: font.otf\n          transformers: [{{package: never_run}}]\n"
+            ),
+        )
+        .unwrap();
+    };
+    manifest("  assets: [font.otf]\n");
+    let capture = sdk.root.join("bundle");
+    let direct = sdk
+        .command()
+        .env("FAKE_SDK_BUNDLE_CAPTURE", &capture)
+        .output()
+        .unwrap();
+    assert!(direct.status.success(), "{direct:?}");
+    let bundle = std::path::PathBuf::from(fs::read_to_string(&capture).unwrap());
+    assert_eq!(fs::read(bundle.join("font.otf")).unwrap(), b"font bytes");
+
+    // With no ordinary declaration to replace, the deferred asset follows the font.
+    manifest("");
+    let fallback = sdk.command().output().unwrap();
+    assert_eq!(fallback.status.code(), Some(7), "{fallback:?}");
+    assert!(
+        String::from_utf8_lossy(&fallback.stderr).contains("effective asset transformers"),
+        "{fallback:?}"
+    );
+    assert_eq!(
+        sdk.launches()
+            .lines()
+            .filter(|line| *line == "suite-worker")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn direct_bundle_does_not_replace_a_declared_font_with_implicit_material_icons() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = DirectSdk::new();
+    let prefix = "name: example\ndev_dependencies:\n  flutter_test:\n    sdk: flutter\n";
+    let material = sdk.sdk.join("bin/cache/artifacts/material_fonts");
+    fs::create_dir_all(&material).unwrap();
+    fs::write(material.join("MaterialIcons-Regular.otf"), "SDK").unwrap();
+    fs::create_dir(sdk.root.join("fonts")).unwrap();
+    fs::write(sdk.root.join("fonts/MaterialIcons-Regular.otf"), "app").unwrap();
+    fs::write(
+        sdk.root.join("pubspec.yaml"),
+        format!(
+            "{prefix}flutter:
+  uses-material-design: true
+  fonts:
+    - family: App
+      fonts:
+        - asset: fonts/MaterialIcons-Regular.otf
+"
+        ),
+    )
+    .unwrap();
+    let capture = sdk.root.join("bundle");
+    let command = || {
+        sdk.command()
+            .env("FAKE_SDK_BUNDLE_CAPTURE", &capture)
+            .output()
+            .unwrap()
+    };
+    let first = command();
+    assert!(first.status.success(), "{first:?}");
+    let bundle = std::path::PathBuf::from(fs::read_to_string(&capture).unwrap());
+    let key = "fonts/MaterialIcons-Regular.otf";
+    assert_eq!(fs::read(bundle.join(key)).unwrap(), b"app");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(bundle.join("FontManifest.json")).unwrap())
+            .unwrap(),
+        json!([
+            {"family":"MaterialIcons","fonts":[{"asset":key}]},
+            {"family":"App","fonts":[{"asset":key}]}
+        ])
+    );
+
+    fs::write(
+        sdk.root.join("pubspec.yaml"),
+        format!("{prefix}flutter: {{}}\n"),
+    )
+    .unwrap();
+    let mut dep = fs::OpenOptions::new()
+        .append(true)
+        .open(sdk.sdk.join("packages/flutter_test/pubspec.yaml"))
+        .unwrap();
+    writeln!(dep, "flutter:\n  uses-material-design: true").unwrap();
+    let second = command();
+    assert!(second.status.success(), "{second:?}");
+    let bundle = std::path::PathBuf::from(fs::read_to_string(&capture).unwrap());
+    assert!(!bundle.join(key).exists());
+}
+
+fn wait_runner_condition(mut ready: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    loop {
+        if ready() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn accept_runner_barrier(listener: &std::net::TcpListener) -> Option<std::net::TcpStream> {
+    let mut connection = None;
+    wait_runner_condition(|| match listener.accept() {
+        Ok((socket, _)) => {
+            connection = Some(socket);
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+        Err(error) => panic!("waiting for SDK barrier: {error}"),
+    });
+    connection
 }
 
 #[test]

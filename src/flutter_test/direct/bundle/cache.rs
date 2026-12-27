@@ -1,0 +1,279 @@
+use super::{Bundle, Output, process};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, TryLockError};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const VERSION: u32 = 1;
+const GENERATION: &str = "generation-";
+type Fingerprint = [u8; 32];
+
+#[derive(Deserialize, Serialize)]
+struct Manifest {
+    version: u32,
+    entries: BTreeMap<String, Entry>,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+struct Entry {
+    input: Fingerprint,
+    content: Fingerprint,
+}
+
+pub(super) struct Pin {
+    lock: Option<File>,
+    cache: PathBuf,
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        drop(self.lock.take());
+        if let Ok(writer) = lock_file(&self.cache.join("writer.lock"))
+            && writer.try_lock().is_ok()
+        {
+            reap(&self.cache);
+        }
+    }
+}
+
+pub(super) fn prepare(
+    cache: &Path,
+    refresh: bool,
+    verbose: bool,
+    discover: impl FnOnce() -> Result<BTreeMap<String, Output>>,
+) -> Result<Bundle> {
+    fs::create_dir_all(cache)?;
+    let writer = lock_file(&cache.join("writer.lock"))?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        process::check(Some(deadline))?;
+        match writer.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(process::POLL),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+    // Discover under the writer lock so queued runs cannot publish stale membership.
+    let outputs = discover()?;
+    let mut inputs = BTreeMap::new();
+    for (key, output) in &outputs {
+        let input = match output {
+            Output::File(path) => hash_file(path)
+                .with_context(|| format!("fingerprinting asset {}", path.display()))?,
+            Output::Bytes(bytes) => Sha256::digest(bytes).into(),
+            Output::Notices(text) => Sha256::digest(text.as_bytes()).into(),
+        };
+        inputs.insert(key.as_str(), input);
+    }
+    let current = (!refresh).then(|| current_path(cache)).flatten();
+    let mut reusable = BTreeMap::<String, Entry>::new();
+    if let Some(dir) = &current
+        && let Ok(bytes) = fs::read(dir.join("manifest.json"))
+        && let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes)
+        && manifest.version == VERSION
+    {
+        let Some(files) = output_files(dir) else {
+            return rebuild(cache, &outputs, inputs, None, &reusable, verbose);
+        };
+        let exact_tree = files.len() == inputs.len() && manifest.entries.len() == inputs.len();
+        for (key, record) in manifest.entries {
+            process::check(None)?;
+            let path = dir.join(&key);
+            if inputs.get(key.as_str()) == Some(&record.input)
+                && (record.content == record.input || matches!(outputs[&key], Output::Notices(_)))
+                && files.contains(&path)
+                && hash_file(&path).is_ok_and(|digest| digest == record.content)
+            {
+                reusable.insert(key, record);
+            }
+        }
+        if exact_tree
+            && reusable.len() == inputs.len()
+            && let Ok(bundle) = pinned(cache, dir)
+        {
+            if verbose {
+                eprintln!("flux: Flutter Test Bundle cache hit");
+            }
+            reap(cache);
+            return Ok(bundle);
+        }
+    }
+    rebuild(
+        cache,
+        &outputs,
+        inputs,
+        current.as_deref(),
+        &reusable,
+        verbose,
+    )
+}
+
+fn rebuild(
+    cache: &Path,
+    outputs: &BTreeMap<String, Output>,
+    inputs: BTreeMap<&str, Fingerprint>,
+    current: Option<&Path>,
+    reusable: &BTreeMap<String, Entry>,
+    verbose: bool,
+) -> Result<Bundle> {
+    let generation = tempfile::Builder::new()
+        .prefix(GENERATION)
+        .tempdir_in(cache)?;
+    let dir = generation.path();
+    let mut entries = BTreeMap::new();
+    for (key, input) in inputs {
+        process::check(None)?;
+        let destination = dir.join(key);
+        fs::create_dir_all(destination.parent().context("asset output has no parent")?)?;
+        ensure!(
+            !destination.try_exists()?,
+            "conflicting Test Bundle output {key:?}"
+        );
+        if let Some(previous) = current
+            && let Some(record) = reusable.get(key)
+        {
+            let source = previous.join(key);
+            if fs::hard_link(&source, &destination).is_err() {
+                fs::copy(&source, &destination)?;
+            }
+            entries.insert(key.to_owned(), record.clone());
+        } else {
+            outputs[key].write(&destination)?;
+            let content = hash_file(&destination)?;
+            ensure!(
+                matches!(outputs[key], Output::Notices(_)) || content == input,
+                "asset changed while building {key:?}"
+            );
+            entries.insert(key.to_owned(), Entry { input, content });
+        }
+    }
+    fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_vec(&Manifest {
+            version: VERSION,
+            entries,
+        })?,
+    )?;
+    File::create(dir.join("pin.lock"))?;
+    let bundle = pinned(cache, dir)?;
+    let name = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("invalid bundle generation name")?;
+    process::check(None)?;
+    crate::cache::atomic_write(&cache.join("current"), name)?;
+    let _ = generation.keep();
+    reap(cache);
+    if verbose {
+        eprintln!("flux: prepared Flutter Test Bundle");
+    }
+    Ok(bundle)
+}
+
+fn pinned(cache: &Path, dir: &Path) -> Result<Bundle> {
+    let lock = lock_file(&dir.join("pin.lock"))?;
+    lock.try_lock_shared().map_err(|error| match error {
+        TryLockError::WouldBlock => anyhow::anyhow!("bundle generation pin is busy"),
+        TryLockError::Error(error) => error.into(),
+    })?;
+    Ok(Bundle {
+        assets: dir.join("bundle"),
+        font_config: dir.join("fonts.conf"),
+        _pin: Some(Pin {
+            lock: Some(lock),
+            cache: cache.to_owned(),
+        }),
+    })
+}
+
+fn hash_file(path: &Path) -> Result<Fingerprint> {
+    let mut file = File::open(path)?;
+    let mut sha = Sha256::new();
+    let mut buf = [0; 64 * 1024];
+    loop {
+        process::check(None)?;
+        let count = file.read(&mut buf)?;
+        if count == 0 {
+            break;
+        }
+        sha.update(&buf[..count]);
+    }
+    Ok(sha.finalize().into())
+}
+
+fn output_files(dir: &Path) -> Option<BTreeSet<PathBuf>> {
+    let mut result = BTreeSet::new();
+    let mut pending = vec![dir.join("bundle")];
+    let fonts = dir.join("fonts.conf");
+    if fs::symlink_metadata(&fonts).is_ok_and(|meta| meta.is_file()) {
+        result.insert(fonts);
+    }
+    while let Some(path) = pending.pop() {
+        if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        for entry in fs::read_dir(path).ok()? {
+            let entry = entry.ok()?;
+            let kind = entry.file_type().ok()?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else {
+                // Include unexpected entries in the count, but never open them.
+                result.insert(entry.path());
+                if !kind.is_file() {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(result)
+}
+
+fn lock_file(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+fn is_generation(name: &str) -> bool {
+    name.strip_prefix(GENERATION).is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
+}
+
+fn current_path(cache: &Path) -> Option<PathBuf> {
+    let name = fs::read_to_string(cache.join("current")).ok()?;
+    if !is_generation(&name) {
+        return None;
+    }
+    let dir = cache.join(name);
+    fs::symlink_metadata(&dir)
+        .is_ok_and(|meta| meta.is_dir())
+        .then_some(dir)
+}
+
+fn reap(cache: &Path) {
+    let current = current_path(cache);
+    if let Ok(entries) = fs::read_dir(cache) {
+        for entry in entries.flatten() {
+            if !entry.file_name().to_str().is_some_and(is_generation) {
+                continue;
+            }
+            let path = entry.path();
+            if Some(&path) != current.as_ref()
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && let Ok(pin) = lock_file(&path.join("pin.lock"))
+                && pin.try_lock().is_ok()
+            {
+                let _ = fs::remove_dir_all(path);
+            }
+        }
+    }
+}

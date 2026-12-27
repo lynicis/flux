@@ -53,13 +53,19 @@ pub(crate) fn run(root: &Path, args: &[OsString], verbose: bool) -> Result<()> {
     } else if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         "direct execution is not enabled".into()
     } else {
-        match direct::admit(root, &flutter, command.get_args().skip(2), &packages) {
+        match direct::admit(root, &flutter, command.get_args().skip(2), packages) {
             Ok(run) => {
                 #[cfg(target_os = "linux")]
                 let _subreaper = cancellation::Subreaper::install()
                     .context("adopting orphaned Flutter SDK processes")?;
                 match run.probe(no_cache, verbose) {
-                    Ok(()) => return run.execute(no_cache, verbose),
+                    Ok(()) => match run.execute(no_cache, verbose) {
+                        Err(error) if error.is::<direct::UnsupportedBundle>() => {
+                            cancellation::Cancellation::check()?;
+                            format!("{error:#}")
+                        }
+                        result => return result,
+                    },
                     Err(error) => {
                         cancellation::Cancellation::check()?;
                         format!("SDK probe did not establish compatibility: {error:#}")
@@ -71,7 +77,12 @@ pub(crate) fn run(root: &Path, args: &[OsString], verbose: bool) -> Result<()> {
                 eprintln!("{error}");
                 return Err(scripts::ScriptExit(1).into());
             }
-            Err(error) if error.is::<scripts::ScriptExit>() => return Err(error),
+            Err(error)
+                if error.is::<scripts::ScriptExit>()
+                    || error.is::<direct::InvalidBundleInput>() =>
+            {
+                return Err(error);
+            }
             Err(reason) => reason.to_string(),
         }
     };

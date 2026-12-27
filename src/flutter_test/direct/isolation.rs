@@ -1,9 +1,27 @@
 use super::{Direct, Suite, compiler, kernel_cache::Kernel, reporter::Reporter};
 use anyhow::Result;
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tempfile::TempDir;
+
+// Keep direct diagnostics out of delegated output until both preparations succeed.
+#[derive(Default)]
+pub(super) struct CompileFailures {
+    diagnostics: BTreeSet<String>,
+    suites: Vec<PathBuf>,
+}
+
+impl CompileFailures {
+    pub(super) fn report(self, reporter: &Reporter) {
+        for message in self.diagnostics {
+            reporter.compile_diagnostic(&message);
+        }
+        for suite in self.suites {
+            reporter.uncompiled(&suite);
+        }
+    }
+}
 
 impl Direct {
     pub(super) fn compile_runnable(
@@ -13,11 +31,10 @@ impl Direct {
         deadline: Instant,
         refresh: bool,
         verbose: bool,
-        reporter: &Reporter,
+        failures: &mut CompileFailures,
     ) -> Result<Option<(Vec<Suite>, Kernel)>> {
         let mut suites = Vec::new();
         let mut pending = Vec::new();
-        let mut seen_diagnostics = BTreeSet::new();
         let mut attempt = None;
         let mut healthy_kernel = None;
         loop {
@@ -39,16 +56,16 @@ impl Direct {
                     else {
                         return Err(error);
                     };
-                    let message = format!("{error:#}");
-                    if !seen_diagnostics.contains(&message) {
-                        reporter.compile_diagnostic(&message);
-                        seen_diagnostics.insert(message);
-                    }
+                    failures.diagnostics.insert(format!("{error:#}"));
                     let count = batch.len();
                     batch.retain(|suite| {
                         if count == 1 || sources.contains(&suite.path) {
-                            reporter.uncompiled(
-                                suite.path.strip_prefix(&self.root).unwrap_or(&suite.path),
+                            failures.suites.push(
+                                suite
+                                    .path
+                                    .strip_prefix(&self.root)
+                                    .unwrap_or(&suite.path)
+                                    .to_owned(),
                             );
                             false
                         } else {

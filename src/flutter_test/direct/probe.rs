@@ -41,7 +41,7 @@ impl Direct {
         let body = "void runSuite() {\n  var attempts = 0;\n  fixtures.test('Flux SDK probe', () {\n    var asserts = false;\n    assert(asserts = true);\n    if (!probeReady || !asserts || ui.PlatformDispatcher.instance.views.isEmpty) {\n      throw StateError('SDK probe did not execute the updated Flutter kernel with asserts');\n    }\n    if (++attempts == 1) throw StateError('SDK probe checks case retry');\n  }, testOn: 'vm', retry: 1);\n  fixtures.test('Flux SDK probe browser', () => throw StateError('SDK probe ran a browser case'), testOn: 'browser');\n  fixtures.test('Unselected SDK probe', () => throw StateError('SDK probe ignored a name filter'));\n}";
         write_bootstrap(dir, &config, imports, body)?;
         fs::write(dir.join("probe_marker.dart"), "const probeReady = false;\n")?;
-        let bundle = Bundle::create(dir, &self.sdk)?;
+        let bundle = Bundle::probe(dir, &self.sdk)?;
         let compiled = compiler::compile(
             &self.sdk,
             dir,
