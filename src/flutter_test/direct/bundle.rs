@@ -309,7 +309,7 @@ impl Inventory {
                 shader.escaped
             );
         }
-        self.add_assets(
+        let mut mains = AssetMains::discover(
             package,
             declared
                 .into_iter()
@@ -332,106 +332,124 @@ impl Inventory {
                 });
             }
         }
-        for family in sequence(&flutter["fonts"], "fonts")? {
-            ensure!(family.is_mapping(), "expected a font family map");
-            let faces = sequence(&family["fonts"], "font faces")?;
-            let mut fonts = Vec::new();
-            for face in faces {
-                ensure!(face.is_mapping(), "expected a font face map");
-                let weight = (!face["weight"].is_null())
-                    .then(|| {
-                        face["weight"]
-                            .as_i64()
-                            .filter(|weight| (100..=900).contains(weight) && weight % 100 == 0)
-                            .context("invalid font weight")
-                    })
-                    .transpose()?;
-                let style = (!face["style"].is_null())
-                    .then(|| {
-                        face["style"]
-                            .as_str()
-                            .filter(|style| matches!(*style, "italic" | "normal"))
-                            .map(str::to_owned)
-                            .context("invalid font style")
-                    })
-                    .transpose()?;
-                if face["asset"].is_null() || family["family"].is_null() {
-                    continue;
-                }
-                let asset = escaped_path(
-                    face["asset"]
-                        .as_str()
-                        .context("font asset must be a string")?,
-                    false,
-                )?;
-                let (path, key) = package.resolve(&asset, false)?;
-                ensure!(
-                    metadata(&path)?.is_some_and(|meta| meta.is_file()),
-                    "missing font asset {}",
-                    path.display()
-                );
-                self.add_entry(key.clone(), &path, Kind::Font, false);
-                self.variants.insert(key.clone(), vec![key.clone()]);
-                fonts.push(Face {
-                    weight,
-                    style,
-                    asset: key,
-                });
-            }
-            if !family["family"].is_null() && !family["fonts"].is_null() {
-                let family = family["family"]
-                    .as_str()
-                    .context("font family must be a string")?;
-                let family = package.name.map_or_else(
-                    || family.to_owned(),
-                    |name| format!("packages/{name}/{family}"),
-                );
-                self.fonts.push(Family { family, fonts });
-            }
-        }
+        self.add_fonts(package, flutter, &mut mains)?;
         if package.name.is_none() {
+            let mut components = Vec::new();
             for component in sequence(&flutter["deferred-components"], "deferred-components")? {
-                ensure!(component.is_mapping(), "expected a deferred component map");
-                self.add_assets(
+                let name = component["name"]
+                    .as_str()
+                    .context("deferred component requires a name")?;
+                let assets = AssetMains::discover(
                     package,
                     declarations(&component["assets"])?
                         .into_iter()
                         .map(|decl| (decl, Kind::Regular)),
                 )?;
+                if let Some((_, previous)) = components.iter_mut().find(|(key, _)| *key == name) {
+                    *previous = assets;
+                } else {
+                    components.push((name, assets));
+                }
+            }
+            // Flutter replaces matching ordinary entries in place; new entries follow fonts.
+            for (_, assets) in components {
+                for main in assets.ordered {
+                    mains.insert(main, false)?;
+                }
+            }
+        }
+        self.add_assets(package, mains.ordered)
+    }
+
+    fn add_fonts(
+        &mut self,
+        package: &Package<'_>,
+        flutter: &Value,
+        mains: &mut AssetMains,
+    ) -> Result<()> {
+        let Some(families) = flutter.get("fonts") else {
+            return Ok(());
+        };
+        for family in families
+            .as_sequence()
+            .context("expected a list for font families")?
+        {
+            let fields = family.as_mapping().context("expected a font family map")?;
+            for key in fields.keys() {
+                ensure!(
+                    matches!(key.as_str(), Some("family" | "fonts")),
+                    "unexpected font family key {key:?}"
+                );
+            }
+            let name = (!family["family"].is_null())
+                .then(|| family["family"].as_str().context("font family must be a string"))
+                .transpose()?;
+            let mut fonts = Vec::new();
+            for face in sequence(&family["fonts"], "font faces")? {
+                let fields = face.as_mapping().context("expected a font face map")?;
+                let (mut asset, mut weight, mut style) = (None, None, None);
+                for (key, value) in fields {
+                    match key.as_str() {
+                        Some("asset") => {
+                            asset = Some(value.as_str().context("font asset must be a string")?);
+                        }
+                        Some("weight") => {
+                            weight = Some(
+                                value
+                                    .as_i64()
+                                    .filter(|weight| {
+                                        (100..=900).contains(weight) && weight % 100 == 0
+                                    })
+                                    .context("invalid font weight")?,
+                            );
+                        }
+                        Some("style") => {
+                            style = Some(
+                                value
+                                    .as_str()
+                                    .filter(|style| matches!(*style, "italic" | "normal"))
+                                    .context("invalid font style")?,
+                            );
+                        }
+                        _ => anyhow::bail!("unexpected font face key {key:?}"),
+                    }
+                }
+                if let (Some(asset), Some(_)) = (asset, name) {
+                    let (path, key, package_prefix) =
+                        package.resolve(&escaped_path(asset, false)?, false)?;
+                    fonts.push(Face {
+                        weight,
+                        style: style.map(str::to_owned),
+                        asset: key.clone(),
+                    });
+                    mains.insert(
+                        MainAsset {
+                            key,
+                            path,
+                            kind: Kind::Font,
+                            package_prefix,
+                            flavors: BTreeSet::new(),
+                            platforms: BTreeSet::new(),
+                            transformed: false,
+                        },
+                        false,
+                    )?;
+                }
+            }
+            if let Some(name) = name
+                && !fonts.is_empty()
+            {
+                let family = package.name.map_or_else(
+                    || name.to_owned(),
+                    |package| format!("packages/{package}/{name}"),
+                );
+                self.fonts.push(Family { family, fonts });
             }
         }
         Ok(())
     }
 
-    fn add_assets(
-        &mut self,
-        package: &Package<'_>,
-        declarations: impl Iterator<Item = (Declaration, Kind)>,
-    ) -> Result<()> {
-        // Duplicate declarations replace the variant list before physical output assembly.
-        let mut mains = Vec::<MainAsset>::new();
-        let mut by_key = HashMap::<String, Vec<usize>>::new();
-        for (decl, kind) in declarations {
-            process::check(None)?;
-            let directory = kind == Kind::Regular && decl.directory();
-            let (path, key) = package.resolve(&decl.escaped, directory)?;
-            if directory {
-                let prefix = decode_path(key.strip_prefix("./").unwrap_or(&key))?;
-                for entry in read_dir(&path)? {
-                    process::check(None)?;
-                    let entry = entry?;
-                    let path = entry.path();
-                    if metadata(&path)?.is_some_and(|meta| meta.is_file()) {
-                        let basename = entry.file_name();
-                        let basename = basename.to_str().context("non-UTF-8 asset name")?;
-                        let key = encode_relative(&format!("{prefix}{basename}"), false);
-                        discover_main(&mut mains, &mut by_key, key, path, &decl, kind)?;
-                    }
-                }
-            } else {
-                discover_main(&mut mains, &mut by_key, key, path, &decl, kind)?;
-            }
-        }
+    fn add_assets(&mut self, package: &Package<'_>, mains: Vec<MainAsset>) -> Result<()> {
         let mut variant_dirs = HashMap::<PathBuf, Vec<(String, PathBuf)>>::new();
         for main in mains {
             process::check(None)?;
@@ -439,15 +457,21 @@ impl Inventory {
             {
                 continue;
             }
+            if main.kind == Kind::Font {
+                ensure!(
+                    metadata(&main.path)?.is_some_and(|meta| meta.is_file()),
+                    "missing font asset {}",
+                    main.path.display()
+                );
+                self.add_entry(main.key.clone(), &main.path, main.kind, false);
+                self.variants.insert(main.key.clone(), vec![main.key]);
+                continue;
+            }
             let mut keys = Vec::new();
             let path = &main.path;
             // Flutter enumerates the base with the variants, using the filesystem URI spelling.
             // If the declaration spelled that URI differently, its key is added first.
-            let filesystem_key = if main.key.contains('%') {
-                Cow::Owned(encode_relative(&decode_path(&main.key)?, false))
-            } else {
-                Cow::Borrowed(main.key.as_str())
-            };
+            let filesystem_key = main.filesystem_key()?;
             if metadata(path)?.is_some_and(|meta| meta.is_file()) {
                 self.add_entry(main.key.clone(), path, main.kind, main.transformed);
                 keys.push(main.key.clone());
@@ -482,6 +506,9 @@ impl Inventory {
                 if metadata(&variant)?.is_some_and(|meta| meta.is_file()) {
                     let key = match filesystem_key.rsplit_once('/') {
                         Some((prefix, name)) => format!("{prefix}/{directory}/{name}"),
+                        None if filesystem_key.contains("%3A") => {
+                            format!("{directory}/{}", filesystem_key.replace("%3A", ":"))
+                        }
                         None => format!("{directory}/{filesystem_key}"),
                     };
                     self.add_entry(key.clone(), &variant, main.kind, main.transformed);
@@ -559,7 +586,7 @@ struct Package<'a> {
 }
 
 impl Package<'_> {
-    fn resolve(&self, key: &str, directory: bool) -> Result<(PathBuf, String)> {
+    fn resolve(&self, key: &str, directory: bool) -> Result<(PathBuf, String, Option<usize>)> {
         let relative = decode_path(key)?;
         ensure!(
             (directory && relative == "./")
@@ -582,7 +609,22 @@ impl Package<'_> {
             && let Some(location) = self.locations.get(name)
             && location.lib.scheme() == "file"
         {
-            return Ok((file_path(&location.lib.join(subpath)?)?, key.to_owned()));
+            let prefix = key.len() - subpath.len();
+            // A colon belongs to the filename, not a new scheme.
+            let subpath = if subpath
+                .split('/')
+                .next()
+                .is_some_and(|first| first.contains(':'))
+            {
+                Cow::Owned(format!("./{subpath}"))
+            } else {
+                Cow::Borrowed(subpath)
+            };
+            return Ok((
+                file_path(&location.lib.join(&subpath)?)?,
+                key.to_owned(),
+                Some(prefix),
+            ));
         }
         let key = self.name.map_or_else(
             || key.to_owned(),
@@ -593,7 +635,7 @@ impl Package<'_> {
                 )
             },
         );
-        Ok((local, key))
+        Ok((local, key, None))
     }
 }
 
@@ -614,41 +656,108 @@ struct MainAsset {
     key: String,
     path: PathBuf,
     kind: Kind,
+    package_prefix: Option<usize>,
     flavors: BTreeSet<String>,
     platforms: BTreeSet<String>,
     transformed: bool,
 }
 
-fn discover_main(
-    mains: &mut Vec<MainAsset>,
-    by_key: &mut HashMap<String, Vec<usize>>,
-    key: String,
-    path: PathBuf,
-    decl: &Declaration,
-    kind: Kind,
-) -> Result<()> {
-    let indices = by_key.entry(key.clone()).or_default();
-    for &index in indices.iter() {
-        let entry = &mut mains[index];
-        ensure!(
-            entry.flavors == decl.flavors,
-            "multiple declarations include asset {key:?} with different flavors"
-        );
-        if entry.platforms == decl.platforms && entry.path == path && entry.kind == kind {
-            entry.transformed = decl.transformed;
-            return Ok(());
+impl MainAsset {
+    fn filesystem_key(&self) -> Result<Cow<'_, str>> {
+        let relative = &self.key[self.package_prefix.unwrap_or(0)..];
+        if !relative.contains('%')
+            && !relative
+                .split('/')
+                .next()
+                .is_some_and(|first| first.contains(':'))
+        {
+            return Ok(Cow::Borrowed(&self.key));
+        }
+        let canonical = encode_relative(&decode_path(relative)?, false);
+        // Flutter can only attach the package prefix if its normalized relative URI
+        // occurs verbatim in the declared key. Otherwise it emits the variant unprefixed.
+        if self.package_prefix.is_some() && canonical == relative {
+            Ok(Cow::Borrowed(&self.key))
+        } else {
+            Ok(Cow::Owned(canonical))
         }
     }
-    indices.push(mains.len());
-    mains.push(MainAsset {
-        key,
-        path,
-        kind,
-        flavors: decl.flavors.clone(),
-        platforms: decl.platforms.clone(),
-        transformed: decl.transformed,
-    });
-    Ok(())
+}
+
+#[derive(Default)]
+struct AssetMains {
+    ordered: Vec<MainAsset>,
+    by_key: HashMap<String, Vec<usize>>,
+}
+
+impl AssetMains {
+    fn discover(
+        package: &Package<'_>,
+        declarations: impl Iterator<Item = (Declaration, Kind)>,
+    ) -> Result<Self> {
+        let mut mains = Self::default();
+        for (decl, kind) in declarations {
+            process::check(None)?;
+            let directory = kind == Kind::Regular && decl.directory();
+            let (path, key, package_prefix) = package.resolve(&decl.escaped, directory)?;
+            let mut add = |key, path| {
+                mains.insert(
+                    MainAsset {
+                        key,
+                        path,
+                        kind,
+                        package_prefix,
+                        flavors: decl.flavors.clone(),
+                        platforms: decl.platforms.clone(),
+                        transformed: decl.transformed,
+                    },
+                    true,
+                )
+            };
+            if directory {
+                let prefix = decode_path(key.strip_prefix("./").unwrap_or(&key))?;
+                for entry in read_dir(&path)? {
+                    process::check(None)?;
+                    let entry = entry?;
+                    let path = entry.path();
+                    if metadata(&path)?.is_some_and(|meta| meta.is_file()) {
+                        let basename = entry.file_name();
+                        let basename = basename.to_str().context("non-UTF-8 asset name")?;
+                        let key = encode_relative(&format!("{prefix}{basename}"), false);
+                        add(key, path)?;
+                    }
+                }
+            } else {
+                add(key, path)?;
+            }
+        }
+        Ok(mains)
+    }
+
+    fn insert(&mut self, main: MainAsset, check_flavor: bool) -> Result<()> {
+        let indices = self.by_key.entry(main.key.clone()).or_default();
+        for &index in indices.iter() {
+            let entry = &mut self.ordered[index];
+            if entry.flavors != main.flavors {
+                ensure!(
+                    !check_flavor,
+                    "multiple declarations include asset {:?} with different flavors",
+                    main.key
+                );
+                continue;
+            }
+            if entry.platforms == main.platforms
+                && entry.path == main.path
+                && entry.kind == main.kind
+            {
+                entry.transformed = main.transformed;
+                return Ok(());
+            }
+        }
+        indices.push(self.ordered.len());
+        self.ordered.push(main);
+        Ok(())
+    }
 }
 
 fn declarations(section: &Value) -> Result<Vec<Declaration>> {

@@ -470,6 +470,8 @@ flutter:
         - asset: fonts/regular.otf
         - asset: packages/font_package/public/bold.otf
           weight: 900
+    - family: EmptyPackageFamily
+      fonts: []
   licenses: [extra]
 "#,
     )
@@ -501,6 +503,18 @@ flutter:
     ] {
         fs::write(root.join(path), bytes).unwrap();
     }
+    let colon_asset = if cfg!(windows) {
+        ""
+    } else {
+        fs::write(root.join("font_package/lib/icon:dark.png"), "colon asset").unwrap();
+        fs::create_dir(root.join("font_package/lib/2x")).unwrap();
+        fs::write(
+            root.join("font_package/lib/2x/icon:dark.png"),
+            "colon variant",
+        )
+        .unwrap();
+        "    - packages/font_package/icon:dark.png\n"
+    };
     fs::write(
         root.join("pubspec.yaml"),
         manifest
@@ -510,7 +524,8 @@ flutter:
             )
             .replace(
                 "flutter: {}\n",
-                r#"flutter:
+                &format!(
+                    r#"flutter:
   default-flavor: red
   uses-material-design: true
   licenses: [extra-license]
@@ -525,13 +540,23 @@ flutter:
       platforms: [web]
     - path: blue.txt
       flavors: [blue]
-  fonts:
+    - font file.otf
+{colon_asset}  fonts:
     - family: Custom
       fonts:
         - asset: font file.otf
           weight: 700
           style: italic
-"#,
+    - family: EmptyAppFamily
+      fonts:
+        - weight: 400
+  deferred-components:
+    - name: deferred_fonts
+      assets:
+        - path: font file.otf
+          transformers: [{{package: never_run}}]
+"#
+                ),
             ),
     )
     .unwrap();
@@ -565,6 +590,9 @@ void main() {
     expect(await rootBundle.loadString('$flavor.txt'), flavor);
     expect(await rootBundle.loadString('packages/font_package/package-asset'), 'dev dependency asset');
     expect(await rootBundle.loadString('packages/font_package/public/data'), 'explicit package wildcard');
+    if (!Platform.isWindows) {
+      expect(await rootBundle.loadString('packages/font_package/icon:dark.png'), 'colon asset');
+    }
     final custom = FontLoader('Custom')..addFont(rootBundle.load('font file.otf'));
     final packaged = FontLoader('packages/font_package/Packaged')
         ..addFont(rootBundle.load('packages/font_package/fonts/regular.otf'))
@@ -574,6 +602,9 @@ void main() {
     final dir = Platform.environment['UNIT_TEST_ASSETS']!;
     for (final key in ['AssetManifest.bin', 'FontManifest.json', 'NOTICES.Z']) {
       File('$dir/$key').copySync('${Platform.environment['BUNDLE_CAPTURE']!}/$key');
+    }
+    if (!Platform.isWindows) {
+      expect(File('$dir/2x/icon:dark.png').readAsStringSync(), 'colon variant');
     }
     expect(File('$dir/assets/%23bar.txt').existsSync(), true);
     expect(File('$dir/assets/deep/excluded.txt').existsSync(), false);
@@ -1205,6 +1236,99 @@ fn direct_bundle_delegates_only_effective_transformers_and_rejects_invalid_asset
     assert!(
         String::from_utf8_lossy(&invalid.stderr).contains("invalid default Flutter flavor"),
         "{invalid:?}"
+    );
+    assert_eq!(
+        sdk.launches()
+            .lines()
+            .filter(|line| *line == "suite-worker")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn direct_bundle_rejects_invalid_font_metadata_before_launch() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = DirectSdk::new();
+    fs::write(sdk.root.join("font.otf"), "font bytes").unwrap();
+    let prefix = "name: example\ndev_dependencies:\n  flutter_test:\n    sdk: flutter\nflutter:\n";
+    for (fonts, diagnostic) in [
+        ("  fonts: null\n", "font families"),
+        (
+            "  fonts:\n    - family: 100\n",
+            "font family must be a string",
+        ),
+        (
+            "  fonts:\n    - familly: App\n      fonts:\n        - asset: font.otf\n",
+            "familly",
+        ),
+        (
+            "  fonts:\n    - family: App\n      fonts:\n        - asset: null\n",
+            "font asset must be a string",
+        ),
+        (
+            "  fonts:\n    - family: App\n      fonts:\n        - asset: font.otf\n          weight: null\n",
+            "invalid font weight",
+        ),
+        (
+            "  fonts:\n    - family: App\n      fonts:\n        - asset: font.otf\n          style: null\n",
+            "invalid font style",
+        ),
+        (
+            "  fonts:\n    - family: App\n      fonts:\n        - asset: font.otf\n          weigth: 400\n",
+            "weigth",
+        ),
+    ] {
+        fs::write(sdk.root.join("pubspec.yaml"), format!("{prefix}{fonts}")).unwrap();
+        let invalid = sdk.command().output().unwrap();
+        assert_eq!(invalid.status.code(), Some(1), "{fonts}\n{invalid:?}");
+        assert!(
+            String::from_utf8_lossy(&invalid.stderr).contains(diagnostic),
+            "{fonts}\n{invalid:?}"
+        );
+    }
+    assert!(!sdk.launches().lines().any(|line| line == "suite-worker"));
+}
+
+#[test]
+fn direct_bundle_preserves_deferred_asset_precedence_over_fonts() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = DirectSdk::new();
+    fs::write(sdk.root.join("font.otf"), "font bytes").unwrap();
+    let manifest = |assets| {
+        fs::write(
+            sdk.root.join("pubspec.yaml"),
+            format!(
+                "name: example\ndev_dependencies:\n  flutter_test:\n    sdk: flutter\nflutter:\n{assets}\
+                 \x20 fonts:\n    - family: App\n      fonts:\n        - asset: font.otf\n\
+                 \x20 deferred-components:\n    - name: fonts\n      assets:\n\
+                 \x20       - path: font.otf\n          transformers: [{{package: never_run}}]\n"
+            ),
+        )
+        .unwrap();
+    };
+    manifest("  assets: [font.otf]\n");
+    let capture = sdk.root.join("bundle");
+    let direct = sdk
+        .command()
+        .env("FAKE_SDK_BUNDLE_CAPTURE", &capture)
+        .output()
+        .unwrap();
+    assert!(direct.status.success(), "{direct:?}");
+    let bundle = std::path::PathBuf::from(fs::read_to_string(&capture).unwrap());
+    assert_eq!(fs::read(bundle.join("font.otf")).unwrap(), b"font bytes");
+
+    // With no ordinary declaration to replace, the deferred asset follows the font.
+    manifest("");
+    let fallback = sdk.command().output().unwrap();
+    assert_eq!(fallback.status.code(), Some(7), "{fallback:?}");
+    assert!(
+        String::from_utf8_lossy(&fallback.stderr).contains("effective asset transformers"),
+        "{fallback:?}"
     );
     assert_eq!(
         sdk.launches()
