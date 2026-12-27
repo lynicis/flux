@@ -20,29 +20,15 @@ Future<void> main() async {
   final filters = Platform.environment['FLUX_TEST_FILTERS'];
   bool Function(String)? matches;
   if (filters != null) {
-    try {
-      final values = jsonDecode(filters) as List;
-      final patterns = (values[0] as List)
-          .cast<String>()
-          .map((pattern) => RegExp(pattern))
-          .toList();
-      final literals = (values[1] as List).cast<String>();
-      matches = (name) =>
-          patterns.every((pattern) => name.contains(pattern)) &&
-          literals.every((literal) => name.contains(literal));
-    } on FormatException catch (error) {
-      socket.add(
-        jsonEncode([
-          0,
-          {
-            'type': 'loadException',
-            'message': 'Invalid test name regex: ${error.message}',
-          },
-        ]),
-      );
-      await socket.close();
-      return;
-    }
+    final values = jsonDecode(filters) as List;
+    final patterns = (values[0] as List)
+        .cast<String>()
+        .map(RegExp.new)
+        .toList();
+    final literals = (values[1] as List).cast<String>();
+    matches = (name) =>
+        patterns.every((pattern) => name.contains(pattern)) &&
+        literals.every((literal) => name.contains(literal));
   }
   final errors = ReceivePort();
   final channel = RemoteListener.start(() {

@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -52,6 +53,51 @@ struct Request {
 }
 
 impl Request {
+    fn validate_names(&self, sdk: &SdkArtifacts) -> Result<()> {
+        if self.regex_names.is_empty() {
+            return Ok(());
+        }
+        // Use the SDK's RegExp grammar without loading any project code.
+        let workspace = tempfile::tempdir().context("creating name filter validation workspace")?;
+        let script = workspace.path().join("validate_names.dart");
+        fs::write(
+            &script,
+            r#"
+import 'dart:convert';
+import 'dart:io';
+
+void main(List<String> patterns) {
+  for (final pattern in patterns) {
+    try {
+      RegExp(pattern);
+    } on FormatException catch (error) {
+      stderr.writeln("Couldn't parse --name ${jsonEncode(pattern)}: ${error.message}");
+      exitCode = 64;
+      return;
+    }
+  }
+}
+"#,
+        )?;
+        let mut child = process::Process::spawn(
+            Command::new(&sdk.dart)
+                .current_dir(workspace.path())
+                .arg("--disable-dart-dev")
+                .arg(script)
+                .args(&self.regex_names)
+                .stdin(Stdio::null()),
+        )?;
+        let status = child.wait(Instant::now() + Duration::from_secs(10))?;
+        if status.code() == Some(64) {
+            return Err(ScriptExit(64).into());
+        }
+        ensure!(
+            status.success(),
+            "Dart name filter validation exited with {status}"
+        );
+        Ok(())
+    }
+
     fn filters(&self) -> Result<Option<String>> {
         if self.regex_names.is_empty() && self.plain_names.is_empty() {
             Ok(None)
@@ -245,6 +291,7 @@ pub(super) fn admit<'a>(
         "flutter_test does not resolve to the selected SDK"
     );
     let app = Pubspec::load(&root.join("pubspec.yaml"))?.0.name;
+    request.validate_names(&sdk)?;
     let packages = root.join(".dart_tool/package_config.json");
     Ok(Direct {
         sdk,
@@ -449,8 +496,9 @@ impl Direct {
             },
         )?;
         process::check(None)?;
-        if !reporter.summary(start.elapsed(), filtered.is_some()) {
-            return Err(ScriptExit(1).into());
+        let status = reporter.summary(start.elapsed(), filtered.is_some());
+        if status != 0 {
+            return Err(ScriptExit(status).into());
         }
         Ok(())
     }

@@ -154,7 +154,7 @@ fn listen(
         "asciiGlyphs": false,
         "platformVariables": ["vm"],
         "collectTraces": false,
-        "noRetry": true,
+        "noRetry": false,
         "allowDuplicateTestNames": true,
         "foldTraceExcept": [],
         "foldTraceOnly": [],
@@ -323,8 +323,10 @@ impl<'a> Runner<'a> {
                     other => bail!("unexpected result {other} for {name}"),
                 };
                 match text(body, "status")? {
-                    "running"
-                        if !live.done && outcome == Outcome::Passed && live.outcome.is_none() => {}
+                    "running" if !live.done && outcome == Outcome::Passed => {
+                        // A declared retry starts another attempt on this case's channel.
+                        live.outcome = None;
+                    }
                     "pending" | "running"
                         if !live.done
                             && outcome == Outcome::Skipped

@@ -100,7 +100,7 @@ impl Reporter {
         self.progress(&summary);
     }
 
-    pub(super) fn summary(&self, elapsed: Duration, filtered: bool) -> bool {
+    pub(super) fn summary(&self, elapsed: Duration, filtered: bool) -> i32 {
         let summary = self.summary.lock().unwrap_or_else(|e| e.into_inner());
         self.clear_progress();
         let empty = summary.cases.passed + summary.cases.failed + summary.cases.skipped == 0;
@@ -125,7 +125,13 @@ impl Reporter {
             self.suites,
             elapsed.as_secs_f64()
         );
-        !empty && summary.cases.failed == 0 && summary.errors == 0
+        if summary.cases.failed != 0 || summary.errors != 0 {
+            1
+        } else if empty {
+            79
+        } else {
+            0
+        }
     }
 
     fn progress(&self, summary: &Summary) {

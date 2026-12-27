@@ -71,6 +71,7 @@ pub(crate) fn run(root: &Path, args: &[OsString], verbose: bool) -> Result<()> {
                 eprintln!("{error}");
                 return Err(scripts::ScriptExit(1).into());
             }
+            Err(error) if error.is::<scripts::ScriptExit>() => return Err(error),
             Err(reason) => reason.to_string(),
         }
     };

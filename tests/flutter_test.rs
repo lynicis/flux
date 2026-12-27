@@ -287,10 +287,97 @@ void main() {
         .args(["--plain-name", "no match"])
         .output()
         .unwrap();
-    assert_eq!(unmatched.status.code(), Some(1), "{unmatched:?}");
+    assert_eq!(unmatched.status.code(), Some(79), "{unmatched:?}");
     assert_eq!(
         fs::read_to_string(root.join("setup")).unwrap(),
         "setup\nsetup\n"
+    );
+}
+
+#[test]
+#[ignore = "requires the installed Flutter SDK and populated pub cache; build with FLUX_DEV_FLUTTER_RUNNER=1"]
+fn direct_live_reports_no_cases_in_a_discovered_suite() {
+    let (dir, sdk) = direct_live_project();
+    let root = dir.path();
+    fs::write(root.join("test/widget_test.dart"), "void main() {}\n").unwrap();
+
+    let output = direct_live_command(root, &sdk).output().unwrap();
+    assert_eq!(output.status.code(), Some(79), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("No tests were found."), "{stdout}");
+}
+
+#[test]
+#[ignore = "requires the installed Flutter SDK and populated pub cache; build with FLUX_DEV_FLUTTER_RUNNER=1"]
+fn direct_live_rejects_invalid_name_regex_before_compiling_the_suite() {
+    let (dir, sdk) = direct_live_project();
+    let root = dir.path();
+    fs::write(
+        root.join("test/widget_test.dart"),
+        "void main() => missingFunction();\n",
+    )
+    .unwrap();
+
+    let output = direct_live_command(root, &sdk)
+        .args(["--name", "valid", "--name", "["])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(64), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains(r#"Couldn't parse --name "[""#), "{stderr}");
+    assert!(!stderr.contains("missingFunction"), "{stderr}");
+}
+
+#[test]
+#[ignore = "requires the installed Flutter SDK and populated pub cache; build with FLUX_DEV_FLUTTER_RUNNER=1"]
+fn direct_live_reports_final_outcomes_of_declared_retries_without_suite_replay() {
+    let (dir, sdk) = direct_live_project();
+    let root = dir.path();
+    fs::write(
+        root.join("test/widget_test.dart"),
+        r#"
+import 'dart:io';
+import 'package:flutter_test/flutter_test.dart';
+void main() {
+  final log = File('attempts');
+  void record(String event) =>
+      log.writeAsStringSync('$event\n', mode: FileMode.append);
+  record('registered');
+  var attempts = 0;
+  test('recovering case', () {
+    record('recovering');
+    expect(++attempts, 2);
+  }, retry: 1);
+  test('exhausted case', () {
+    record('exhausted');
+    fail('still failing');
+  }, retry: 1);
+}
+"#,
+    )
+    .unwrap();
+
+    let recovered = direct_live_command(root, &sdk)
+        .args(["--reporter=expanded", "--plain-name", "recovering case"])
+        .output()
+        .unwrap();
+    assert_eq!(recovered.status.code(), Some(0), "{recovered:?}");
+    let stdout = String::from_utf8(recovered.stdout).unwrap();
+    assert!(stdout.contains("recovering case: passed"), "{stdout}");
+    assert!(stdout.contains("1 passed, 0 failed, 0 skipped"), "{stdout}");
+
+    let exhausted = direct_live_command(root, &sdk)
+        .args(["--reporter=expanded", "--plain-name", "exhausted case"])
+        .output()
+        .unwrap();
+    assert_eq!(exhausted.status.code(), Some(1), "{exhausted:?}");
+    let stdout = String::from_utf8(exhausted.stdout).unwrap();
+    assert!(stdout.contains("exhausted case: failed"), "{stdout}");
+    assert!(stdout.contains("0 passed, 1 failed, 0 skipped"), "{stdout}");
+    assert!(stdout.contains("0 suite errors"), "{stdout}");
+    assert_eq!(
+        fs::read_to_string(root.join("attempts")).unwrap(),
+        "registered\nrecovering\nrecovering\nregistered\nexhausted\nexhausted\n"
     );
 }
 
