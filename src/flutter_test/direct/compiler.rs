@@ -14,6 +14,7 @@ pub(super) fn compile(
     cwd: &Path,
     workspace: &Path,
     packages: &Path,
+    defines: &[String],
     deadline: Instant,
     probe: bool,
 ) -> Result<PathBuf> {
@@ -44,6 +45,7 @@ pub(super) fn compile(
             "-Ddart.vm.product=false",
         ])
         .args(&sdk.defines)
+        .args(defines)
         .stdin(Stdio::piped())
         .stdout(File::create(&stdout_path)?)
         .stderr(File::create(&stderr_path)?);

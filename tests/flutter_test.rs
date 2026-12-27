@@ -134,7 +134,7 @@ fn direct_live_flutter_reports_failure_without_replaying_registration() {
     .unwrap();
 
     let output = direct_live_command(root, &sdk).output().unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(&output.stderr).replace('\\', "/");
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(
         stderr.contains("direct Flutter execution (stateless)"),
@@ -149,6 +149,212 @@ fn direct_live_flutter_reports_failure_without_replaying_registration() {
         fs::read_to_string(root.join("registrations")).unwrap(),
         "registered\n"
     );
+}
+
+#[test]
+#[ignore = "requires the installed Flutter SDK and populated pub cache; build with FLUX_DEV_FLUTTER_RUNNER=1"]
+fn direct_live_selection_uses_nearest_configs_defines_flavor_and_goldens() {
+    let (dir, sdk) = direct_live_project();
+    let root = dir.path();
+    let manifest = root.join("pubspec.yaml");
+    fs::write(
+        &manifest,
+        fs::read_to_string(&manifest)
+            .unwrap()
+            .replace("flutter: {}", "flutter:\n  default-flavor: local"),
+    )
+    .unwrap();
+    fs::create_dir(root.join("test/nested")).unwrap();
+    for (folder, marker) in [("test", "top"), ("test/nested", "nested")] {
+        fs::write(
+            root.join(folder).join("flutter_test_config.dart"),
+            format!(
+                "import 'dart:async';\n\
+                 import 'dart:io';\n\
+                 Future<void> testExecutable(FutureOr<void> Function() main) async {{\n\
+                   File('config-{marker}').writeAsStringSync('$pid\\n', mode: FileMode.append);\n\
+                   await main();\n\
+                 }}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join(folder).join("golden_test.dart"),
+            format!(
+                "import 'dart:io';\n\
+                 import 'package:flutter/services.dart';\n\
+                 import 'package:flutter/widgets.dart';\n\
+                 import 'package:flutter_test/flutter_test.dart';\n\
+                 void main() {{\n\
+                   testWidgets('draw {marker}', (tester) async {{\n\
+                     expect(const String.fromEnvironment('API_VALUE'), 'a,b=with spaces');\n\
+                     expect(appFlavor, File('expected-flavor').readAsStringSync());\n\
+                     await tester.pumpWidget(const Center(child: RepaintBoundary(child: SizedBox(width: 10, height: 10))));\n\
+                     await expectLater(find.byType(RepaintBoundary).last, matchesGoldenFile('goldens/image.png'));\n\
+                   }});\n\
+                 }}\n",
+            ),
+        )
+        .unwrap();
+    }
+
+    for (flavor, args) in [
+        ("local", &["--update-goldens"][..]),
+        ("explicit", &["--flavor=explicit"][..]),
+    ] {
+        fs::write(root.join("expected-flavor"), flavor).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_flux"));
+        let output = command
+            .env("FLUTTER_ROOT", &sdk)
+            .env("CI", "true")
+            .arg("-C")
+            .arg(root)
+            .args(["-v", "test", "--dart-define", "API_VALUE=a,b=with spaces"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("direct Flutter execution"), "{stderr}");
+        assert!(!stderr.contains("a,b=with spaces"), "{stderr}");
+    }
+    let main = fs::read_to_string(root.join("config-top")).unwrap();
+    let nested = fs::read_to_string(root.join("config-nested")).unwrap();
+    assert_eq!(main.lines().count(), 2);
+    assert_eq!(nested.lines().count(), 2);
+    assert_ne!(
+        main.lines().next(),
+        nested.lines().next(),
+        "suites shared a process"
+    );
+    for folder in ["test", "test/nested"] {
+        let golden = fs::read(root.join(folder).join("goldens/image.png")).unwrap();
+        assert!(golden.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+}
+
+#[test]
+#[ignore = "requires the installed Flutter SDK and populated pub cache; build with FLUX_DEV_FLUTTER_RUNNER=1"]
+fn direct_live_filters_full_case_names_before_running_group_hooks() {
+    let (dir, sdk) = direct_live_project();
+    let root = dir.path();
+    fs::write(
+        root.join("test/widget_test.dart"),
+        r#"
+import 'dart:io';
+import 'package:flutter_test/flutter_test.dart';
+void main() {
+  group('vehicles', () {
+    setUpAll(() => File('setup').writeAsStringSync('setup\n', mode: FileMode.append));
+    test('[fleet] active car', () {});
+    test('[fleet] skipped', () => fail('skip ran'), skip: 'fixture reason');
+    test('[fleet] bicycle', () => fail('second regex was ignored'));
+    test('active car', () => fail('literal brackets were ignored'));
+  });
+  group('unselected', () {
+    setUpAll(() => fail('unselected setup ran'));
+    test('[fleet] active car', () => fail('group was not filtered out'));
+  });
+}
+"#,
+    )
+    .unwrap();
+    let output = direct_live_command(root, &sdk)
+        .args([
+            "--reporter=expanded",
+            "--name",
+            r"^vehicles (?=\[fleet\])",
+            "-n",
+            "car|skipped",
+            "--plain-name=[fleet]",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("vehicles [fleet] active car"), "{stdout}");
+    assert!(stdout.contains("vehicles [fleet] skipped"), "{stdout}");
+    assert!(stdout.contains("1 passed, 0 failed, 1 skipped"), "{stdout}");
+    assert!(!stdout.contains("bicycle"), "{stdout}");
+    assert!(!stdout.contains("unselected"), "{stdout}");
+
+    let skipped = direct_live_command(root, &sdk)
+        .args(["--plain-name", "skipped"])
+        .output()
+        .unwrap();
+    assert!(skipped.status.success(), "{skipped:?}");
+    let unmatched = direct_live_command(root, &sdk)
+        .args(["--plain-name", "no match"])
+        .output()
+        .unwrap();
+    assert_eq!(unmatched.status.code(), Some(1), "{unmatched:?}");
+    assert_eq!(
+        fs::read_to_string(root.join("setup")).unwrap(),
+        "setup\nsetup\n"
+    );
+}
+
+#[test]
+#[ignore = "requires the installed Flutter SDK and populated pub cache; build with FLUX_DEV_FLUTTER_RUNNER=1"]
+fn direct_live_reports_runtime_skips_without_losing_other_cases() {
+    let (dir, sdk) = direct_live_project();
+    fs::write(
+        dir.path().join("test/widget_test.dart"),
+        "import 'package:flutter_test/flutter_test.dart';\n\
+         void main() {\n\
+           test('dynamically skipped', () => markTestSkipped('temporary condition'));\n\
+           test('independent case', () {});\n\
+         }\n",
+    )
+    .unwrap();
+    let output = direct_live_command(dir.path(), &sdk)
+        .args(["--reporter", "expanded"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("dynamically skipped: skipped"), "{stdout}");
+    assert!(stdout.contains("independent case: passed"), "{stdout}");
+    assert!(stdout.contains("1 passed, 0 failed, 1 skipped"), "{stdout}");
+}
+
+#[test]
+#[ignore = "requires the installed Flutter SDK and populated pub cache; build with FLUX_DEV_FLUTTER_RUNNER=1"]
+fn direct_live_uses_vm_platform_selection_for_cases_and_groups() {
+    let (dir, sdk) = direct_live_project();
+    fs::write(
+        dir.path().join("test/widget_test.dart"),
+        r#"
+import 'package:test_api/scaffolding.dart';
+void main() {
+  group('browser group', () {
+    setUpAll(() => throw StateError('browser setup ran'));
+    test('browser case', () => throw StateError('browser test ran'));
+  }, testOn: 'browser');
+  test('vm skipped', () => throw StateError('platform skip ignored'),
+      onPlatform: {'vm': const Skip('VM-specific skip')});
+  test('vm case', () {}, testOn: 'vm');
+  group('parent skipped', () {
+    setUpAll(() => throw StateError('a skipped group hook ran'));
+    test('child enabled', () {}, skip: false);
+  }, skip: true);
+}
+"#,
+    )
+    .unwrap();
+    let output = direct_live_command(dir.path(), &sdk)
+        .args(["--reporter", "expanded"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("vm skipped: skipped"), "{stdout}");
+    assert!(stdout.contains("vm case: passed"), "{stdout}");
+    assert!(
+        stdout.contains("parent skipped child enabled: passed"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("browser case"), "{stdout}");
 }
 
 fn direct_live_project() -> (tempfile::TempDir, std::path::PathBuf) {
@@ -330,6 +536,125 @@ impl DirectSdk {
 }
 
 #[test]
+fn direct_discovers_default_and_overlapping_selections_and_compiles_each_once() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = DirectSdk::new();
+    fs::create_dir(sdk.root.join("test/nested")).unwrap();
+    for file in [
+        "test/nested/other_test.dart",
+        "test/._ignore_test.dart",
+        "test/helper.dart",
+    ] {
+        fs::write(sdk.root.join(file), "void main() {}\n").unwrap();
+    }
+
+    for targets in [
+        &[][..],
+        &["test", "test/nested", "./test/widget_test.dart"][..],
+    ] {
+        let output = flux(&sdk.root)
+            .env("FLUTTER_ROOT", &sdk.sdk)
+            .env("FAKE_SDK_RECORD", &sdk.record)
+            .arg("-v")
+            .args(targets)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap().replace('\\', "/");
+        assert!(stdout.contains("test/nested/other_test.dart"), "{stdout}");
+        assert!(stdout.contains("test/widget_test.dart"), "{stdout}");
+        assert!(!stdout.contains("ignore_test.dart"), "{stdout}");
+        assert!(!stdout.contains("helper.dart"), "{stdout}");
+    }
+
+    let launches = sdk.launches();
+    assert_eq!(
+        launches
+            .lines()
+            .filter(|line| *line == "suite-compiler")
+            .count(),
+        2
+    );
+    assert_eq!(
+        launches
+            .lines()
+            .filter(|line| *line == "suite-worker")
+            .count(),
+        4
+    );
+}
+
+#[test]
+fn direct_worker_limit_keeps_independent_suites_running_after_protocol_loss() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = DirectSdk::new();
+    for suite in ["a_lost_test.dart", "z_peer_test.dart"] {
+        fs::write(sdk.root.join("test").join(suite), "void main() {}\n").unwrap();
+    }
+
+    let output = flux(&sdk.root)
+        .env("FLUTTER_ROOT", &sdk.sdk)
+        .env("FAKE_SDK_RECORD", &sdk.record)
+        .env("FAKE_SDK_MODE", "parallel-loss")
+        .args(["-j", "2"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap().replace('\\', "/");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("a_lost_test.dart") && stderr.contains("protocol"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("test/widget_test.dart: 1 passed"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("test/z_peer_test.dart: 1 passed"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("2 passed, 0 failed, 0 skipped"), "{stdout}");
+    assert!(stdout.contains("1 suite error"), "{stdout}");
+    assert_eq!(
+        sdk.launches()
+            .lines()
+            .filter(|line| *line == "suite-worker")
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn direct_reports_empty_directories_without_starting_sdk_processes() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = DirectSdk::new();
+    fs::remove_file(sdk.root.join("test/widget_test.dart")).unwrap();
+    for targets in [&[][..], &["test"][..]] {
+        let output = flux(&sdk.root)
+            .env("FLUTTER_ROOT", &sdk.sdk)
+            .env("FAKE_SDK_RECORD", &sdk.record)
+            .args(targets)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("does not appear to contain any test files")
+                || stderr.contains("do not appear to contain any test files"),
+            "{stderr}"
+        );
+    }
+    assert!(sdk.launches().is_empty());
+}
+
+#[test]
 fn direct_rejects_a_corrupt_compiler_output_before_launching_a_suite() {
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
@@ -472,13 +797,18 @@ fn direct_does_not_delegate_compiler_diagnostics_or_start_a_worker() {
 #[test]
 fn direct_unsupported_request_and_forced_flutter_never_probe_the_sdk() {
     let fixture = DirectSdk::new();
-    for flag in ["--coverage", "--flutter"] {
-        let output = fixture.command().arg(flag).output().unwrap();
+    for args in [
+        &["--coverage"][..],
+        &["--flutter"][..],
+        &["--machine"][..],
+        &["--reporter", "json"][..],
+    ] {
+        let output = fixture.command().args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(7), "{output:?}");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut expected = vec!["test", "--no-pub", "test/widget_test.dart"];
-        if flag == "--coverage" {
-            expected.push(flag);
+        if args != ["--flutter"] {
+            expected.extend_from_slice(args);
         }
         assert_eq!(stdout.lines().collect::<Vec<_>>(), expected);
     }

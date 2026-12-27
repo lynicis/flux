@@ -1,73 +1,199 @@
 mod compiler;
 mod probe;
 mod process;
+mod reporter;
+mod scheduler;
 mod websocket;
 mod worker;
 
 use crate::{package_config, pubspec::Pubspec, scripts::ScriptExit};
 use anyhow::{Context, Result, ensure};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+#[derive(Debug)]
+pub(super) struct EmptySelection(&'static str);
+
+impl std::fmt::Display for EmptySelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for EmptySelection {}
+
 pub(super) struct Direct {
     sdk: SdkArtifacts,
     root: PathBuf,
-    suite: PathBuf,
+    suites: Vec<Suite>,
     packages: PathBuf,
     app: String,
+    request: Request,
+}
+
+struct Suite {
+    path: PathBuf,
+    config: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct Request {
+    update_goldens: bool,
+    flavor: Option<String>,
+    defines: Vec<String>,
+    regex_names: Vec<String>,
+    plain_names: Vec<String>,
+    expanded: bool,
+    workers: Option<usize>,
+}
+
+impl Request {
+    fn filters(&self) -> Result<Option<String>> {
+        if self.regex_names.is_empty() && self.plain_names.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(serde_json::to_string(&(
+                &self.regex_names,
+                &self.plain_names,
+            ))?))
+        }
+    }
+
+    fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<(Self, Vec<&'a str>)> {
+        let mut request = Self::default();
+        let mut targets = Vec::new();
+        let mut positional = false;
+        while let Some(raw) = args.next() {
+            let arg = raw.to_str().context("non-UTF-8 Flutter argument")?;
+            if positional || !arg.starts_with('-') {
+                targets.push(arg);
+                continue;
+            }
+            if arg == "--" {
+                positional = true;
+                continue;
+            }
+            if arg == "--update-goldens" {
+                request.update_goldens = true;
+                continue;
+            }
+            let (name, inline) = match arg.as_bytes() {
+                [b'-', b'n' | b'r' | b'j', _, ..] => {
+                    let (name, value) = arg.split_at(2);
+                    (name, Some(value.strip_prefix('=').unwrap_or(value)))
+                }
+                _ => arg
+                    .split_once('=')
+                    .map_or((arg, None), |(name, value)| (name, Some(value))),
+            };
+            let mut value = || {
+                inline
+                    .or_else(|| args.next().and_then(OsStr::to_str))
+                    .context("missing Flutter option value")
+            };
+            match name {
+                "--dart-define" => {
+                    let define = value()?;
+                    if !define.is_empty() {
+                        validate_define(define)?;
+                        request.defines.push(format!("-D{define}"));
+                    }
+                }
+                "--flavor" => request.flavor = Some(value()?.into()),
+                "-n" | "--name" => request.regex_names.push(value()?.into()),
+                "--plain-name" => request.plain_names.push(value()?.into()),
+                "-j" | "--concurrency" => {
+                    let workers = value()?.parse::<usize>().context("invalid worker limit")?;
+                    ensure!(workers > 0, "worker limit must be positive");
+                    request.workers = Some(workers);
+                }
+                "-r" | "--reporter" => {
+                    request.expanded = match value()? {
+                        "compact" => false,
+                        "expanded" => true,
+                        _ => anyhow::bail!("requested reporter requires Flutter"),
+                    }
+                }
+                _ => anyhow::bail!("requested Flutter option requires Flutter"),
+            }
+        }
+        Ok((request, targets))
+    }
+}
+
+fn validate_define(define: &str) -> Result<()> {
+    let (key, _) = define
+        .split_once('=')
+        .context("expected a KEY=VALUE Dart define")?;
+    ensure!(
+        !key.is_empty()
+            && ![
+                "FLUTTER_APP_FLAVOR",
+                "FLUTTER_APP_BUILD_NAME",
+                "FLUTTER_APP_BUILD_NUMBER"
+            ]
+            .contains(&key)
+            && ![
+                "FLUTTER_VERSION",
+                "FLUTTER_CHANNEL",
+                "FLUTTER_GIT_URL",
+                "FLUTTER_FRAMEWORK_REVISION",
+                "FLUTTER_ENGINE_REVISION",
+                "FLUTTER_DART_VERSION",
+                "FLUTTER_ENABLED_FEATURE_FLAGS"
+            ]
+            .into_iter()
+            .any(|prefix| key.starts_with(prefix)),
+        "invalid or reserved Dart define key"
+    );
+    Ok(())
 }
 
 pub(super) fn admit<'a>(
     root: &Path,
     launcher: &Path,
-    mut args: impl Iterator<Item = &'a OsStr>,
+    args: impl Iterator<Item = &'a OsStr>,
     closure: &BTreeMap<String, PathBuf>,
 ) -> Result<Direct> {
-    let arg = args
-        .next()
-        .context("direct execution requires one explicit Test Suite")?;
-    let path = Path::new(arg);
-    ensure!(
-        args.next().is_none()
-            && path.starts_with("test")
-            && path
-                .components()
-                .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
-            && path
-                .file_name()
-                .and_then(OsStr::to_str)
-                .is_some_and(|name| name.ends_with("_test.dart")),
-        "direct execution supports one explicit Test Suite under test/ with no Flutter options"
-    );
     let root = root.canonicalize()?;
-    let requested = root.join(path);
-    let suite = requested
-        .canonicalize()
-        .context("Test Suite is unavailable")?;
-    ensure!(
-        suite == requested && suite.is_file() && suite.to_str().is_some(),
-        "Test Suite location is unsupported"
-    );
-    ensure!(
-        suite
-            .ancestors()
-            .skip(1)
-            .take_while(|path| path.starts_with(&root))
-            .all(|dir| {
-                !dir.join("flutter_test_config.dart").exists()
-                    && !dir.join("dart_test.yaml").exists()
-            }),
-        "Test Suite configuration requires Flutter"
-    );
-    let source = fs::read_to_string(&suite).context("reading Test Suite metadata")?;
-    ensure!(
-        !has_leading_annotation(&source),
-        "Test Suite library annotations require Flutter"
-    );
+    let (mut request, targets) = Request::parse(args)?;
+    let mut paths = BTreeSet::new();
+    if targets.is_empty() {
+        let test = root.join("test");
+        if !test.is_dir() {
+            return Err(EmptySelection("Test directory \"test\" not found.").into());
+        }
+        discover(&root, &test, &mut paths)?;
+        if paths.is_empty() {
+            return Err(EmptySelection(
+                "Test directory \"test\" does not appear to contain any test files.\n\
+                 Test files must be in that directory and end with the pattern \"*_test.dart\".",
+            )
+            .into());
+        }
+    } else {
+        for target in targets {
+            ensure!(
+                !target.contains('?'),
+                "requested Test Suite selector requires Flutter"
+            );
+            discover(&root, &root.join(target), &mut paths)?;
+        }
+        if paths.is_empty() {
+            return Err(EmptySelection(
+                "Specified test directories do not appear to contain any test files.\n\
+                 Test files must be in one of the specified directories and end with the pattern \"*_test.dart\".",
+            ).into());
+        }
+    }
+    let suites = paths
+        .into_iter()
+        .map(|path| suite_configuration(&root, path))
+        .collect::<Result<_>>()?;
     for package in closure.values() {
         let manifest: serde_norway::Value =
             serde_norway::from_slice(&fs::read(package.join("pubspec.yaml"))?)?;
@@ -80,12 +206,34 @@ pub(super) fn admit<'a>(
                 && ["generate", "uses-material-design"]
                     .into_iter()
                     .all(|key| flutter[key].is_null() || flutter[key].as_bool() == Some(false))
-                && flutter["default-flavor"].is_null()
                 && flutter["plugin"].is_null()
                 && !package.join("hook/build.dart").exists(),
-            "asset, generation, flavor, plugin or build hook requirements need Flutter"
+            "asset, generation, plugin or build hook requirements need Flutter"
         );
+        if package == &root && !flutter["default-flavor"].is_null() {
+            let default_flavor = flutter["default-flavor"]
+                .as_str()
+                .context("invalid default Flutter flavor")?;
+            if request.flavor.is_none() {
+                request.flavor = Some(default_flavor.to_owned());
+            }
+        }
     }
+    if let Some(flavor) = &request.flavor {
+        request
+            .defines
+            .push(format!("-DFLUTTER_APP_FLAVOR={flavor}"));
+    }
+    ensure!(
+        [
+            "FLUTTER_APP_FLAVOR",
+            "FLUTTER_APP_BUILD_NAME",
+            "FLUTTER_APP_BUILD_NUMBER"
+        ]
+        .into_iter()
+        .all(|key| std::env::var_os(key).is_none()),
+        "reserved Flutter defines in the environment require Flutter"
+    );
     let sdk = SdkArtifacts::discover(launcher)?;
     let flutter_test = sdk
         .root
@@ -101,10 +249,106 @@ pub(super) fn admit<'a>(
     Ok(Direct {
         sdk,
         root,
-        suite,
+        suites,
         packages,
         app,
+        request,
     })
+}
+
+fn discover(root: &Path, target: &Path, suites: &mut BTreeSet<PathBuf>) -> Result<()> {
+    let mut expected = PathBuf::new();
+    for component in target.components() {
+        match component {
+            Component::ParentDir => {
+                expected.pop();
+            }
+            Component::CurDir => {}
+            other => expected.push(other.as_os_str()),
+        }
+    }
+    let canonical = expected
+        .canonicalize()
+        .context("Test Suite target is unavailable")?;
+    let integration = root.join("integration_test");
+    ensure!(
+        canonical.starts_with(root)
+            && !canonical.starts_with(&integration)
+            && canonical.to_str().is_some(),
+        "Test Suite target requires Flutter"
+    );
+    // Windows canonical paths use the verbatim prefix even when the input
+    // used ordinary absolute drive syntax.
+    ensure!(
+        canonical == expected
+            || (cfg!(windows)
+                && package_config::file_uri(&canonical)? == package_config::file_uri(&expected)?),
+        "linked Test Suite target requires Flutter"
+    );
+    let mut pending = Vec::new();
+    if canonical.is_dir() {
+        pending.push(canonical);
+    } else {
+        ensure!(
+            canonical.is_file() && canonical.extension() == Some(OsStr::new("dart")),
+            "explicit Test Suite target requires Flutter"
+        );
+        suites.insert(canonical);
+    }
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(path);
+            } else {
+                let name = entry.file_name();
+                if !name.as_encoded_bytes().ends_with(b"_test.dart")
+                    || name.as_encoded_bytes().starts_with(b"._")
+                {
+                    continue;
+                }
+                ensure!(path.to_str().is_some(), "non-UTF-8 Test Suite path");
+                ensure!(
+                    !kind.is_symlink() && !path.starts_with(&integration),
+                    "linked or integration Test Suite requires Flutter"
+                );
+                if kind.is_file() {
+                    suites.insert(path);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn suite_configuration(root: &Path, path: PathBuf) -> Result<Suite> {
+    let mut config = None;
+    let mut find_config = true;
+    for dir in path
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(root))
+    {
+        ensure!(
+            !dir.join("dart_test.yaml").exists(),
+            "dart_test.yaml requires Flutter"
+        );
+        if find_config {
+            let candidate = dir.join("flutter_test_config.dart");
+            if candidate.is_file() {
+                config = Some(candidate);
+            }
+            find_config = config.is_none() && !dir.join("pubspec.yaml").is_file();
+        }
+    }
+    let source = fs::read_to_string(&path).context("reading Test Suite metadata")?;
+    ensure!(
+        !has_leading_annotation(&source),
+        "Test Suite library annotations require Flutter"
+    );
+    Ok(Suite { path, config })
 }
 
 fn has_leading_annotation(source: &str) -> bool {
@@ -161,54 +405,104 @@ impl Direct {
             eprintln!("flux: direct Flutter execution (stateless)");
         }
         let workspace = self.workspace()?;
-        let imports = format!(
-            "import 'package:flutter_test/flutter_test.dart';\nimport {} as suite;",
-            dart_string(&package_config::file_uri(&self.suite)?)?
-        );
-        let body = "Future<void> runSuite() async {\n  goldenFileComparator = LocalFileComparator(Uri.file(Platform.environment['FLUX_TEST_SUITE']!));\n  autoUpdateGoldenFiles = false;\n  await Future(suite.main);\n}";
-        write_bootstrap(workspace.path(), &self.packages, &imports, body)?;
         let bundle = Bundle::create(workspace.path(), &self.sdk)?;
-        let kernel = compiler::compile(
-            &self.sdk,
-            &self.root,
-            workspace.path(),
-            &self.packages,
-            start + Duration::from_secs(120),
-            false,
-        );
-        process::check(None)?;
-        let kernel = kernel?;
-        let suite = self.suite.strip_prefix(&self.root)?;
+        let kernel = self.compile_selection(&self.suites, workspace.path(), start)?;
+        self.run_suites(&self.suites, &kernel, &bundle, start, verbose)
+    }
+
+    fn run_suites(
+        &self,
+        suites: &[Suite],
+        kernel: &Path,
+        bundle: &Bundle,
+        start: Instant,
+        verbose: bool,
+    ) -> Result<()> {
+        let filtered = self.request.filters()?;
+        let reporter = reporter::Reporter::new(self.request.expanded, suites.len());
         // The real launch is the point of no return: this function cannot delegate.
-        let results = worker::Worker {
-            sdk: &self.sdk,
-            cwd: &self.root,
-            bundle: &bundle,
-            kernel: &kernel,
-            packages: &self.packages,
-            suite: &self.suite,
-            app: &self.app,
-        }
-        .run(None);
+        scheduler::run(
+            suites,
+            self.request.workers,
+            &self.root,
+            &self.state(),
+            verbose,
+            |suite, path| {
+                reporter.start();
+                let now = Instant::now();
+                let mut cases = reporter::Results::default();
+                let result = worker::Worker {
+                    sdk: &self.sdk,
+                    cwd: &self.root,
+                    bundle,
+                    kernel,
+                    packages: &self.packages,
+                    suite: &suite.path,
+                    app: &self.app,
+                    filters: filtered.as_deref(),
+                }
+                .run(worker::Mode::Suite(&reporter, path), &mut cases);
+                let elapsed = now.elapsed();
+                reporter.finish(path, elapsed, &cases, result.as_ref().err());
+                (result.is_ok() && cases.failed == 0 && cases.passed + cases.skipped != 0)
+                    .then_some(elapsed)
+            },
+        )?;
         process::check(None)?;
-        let results = results.with_context(|| {
-            format!(
-                "running {} directly; to use Flutter, start a new `flux test --flutter` invocation",
-                suite.display()
-            )
-        })?;
-        println!(
-            "{}: {} passed, {} failed, {} skipped ({:.2}s)",
-            suite.display(),
-            results.passed,
-            results.failed,
-            results.skipped,
-            start.elapsed().as_secs_f64()
-        );
-        if results.failed != 0 || results.passed + results.skipped == 0 {
+        if !reporter.summary(start.elapsed(), filtered.is_some()) {
             return Err(ScriptExit(1).into());
         }
         Ok(())
+    }
+
+    fn compile_selection(
+        &self,
+        suites: &[Suite],
+        workspace: &Path,
+        start: Instant,
+    ) -> Result<PathBuf> {
+        use std::fmt::Write as _;
+
+        let mut imports = "import 'package:flutter_test/flutter_test.dart';\n".to_owned();
+        let mut body = format!(
+            "Future<void> runSuite() async {{\n  final path = Platform.environment['FLUX_TEST_SUITE']!;\n  goldenFileComparator = LocalFileComparator(Uri.file(path));\n  autoUpdateGoldenFiles = {};\n  switch (path) {{\n",
+            self.request.update_goldens
+        );
+        let mut configs = BTreeMap::new();
+        for (index, suite) in suites.iter().enumerate() {
+            let uri = dart_string(&package_config::file_uri(&suite.path)?)?;
+            let path = dart_string(suite.path.to_str().context("non-UTF-8 Test Suite path")?)?;
+            writeln!(imports, "import {uri} as suite{index};")?;
+            write!(body, "    case {path}: ")?;
+            if let Some(config) = &suite.config {
+                let next = configs.len();
+                let config_id = match configs.entry(config) {
+                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let uri = dart_string(&package_config::file_uri(config)?)?;
+                        writeln!(imports, "import {uri} as config{next};")?;
+                        *entry.insert(next)
+                    }
+                };
+                writeln!(
+                    body,
+                    "await config{config_id}.testExecutable(() async {{ await Future(suite{index}.main); }}); return;"
+                )?;
+            } else {
+                writeln!(body, "await Future(suite{index}.main); return;")?;
+            }
+        }
+        body.push_str("    default: throw StateError('Unknown Test Suite: $path');\n  }\n}");
+        write_bootstrap(workspace, &self.packages, &imports, &body)?;
+        compiler::compile(
+            &self.sdk,
+            &self.root,
+            workspace,
+            &self.packages,
+            &self.request.defines,
+            start + Duration::from_secs(120),
+            false,
+        )
     }
 }
 
@@ -337,11 +631,11 @@ impl Bundle {
 
 fn write_bootstrap(dir: &Path, config: &Path, imports: &str, body: &str) -> Result<()> {
     let source = include_str!("bootstrap.dart")
-        .replace("// FLUX_IMPORTS", imports)
         .replace(
             "FLUX_PACKAGE_CONFIG",
             &dart_string(&package_config::file_uri(config)?)?,
-        );
+        )
+        .replace("// FLUX_IMPORTS", imports);
     fs::write(dir.join("bootstrap.dart"), format!("{source}\n{body}\n"))?;
     Ok(())
 }

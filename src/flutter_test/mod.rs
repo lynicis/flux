@@ -54,13 +54,23 @@ pub(crate) fn run(root: &Path, args: &[OsString], verbose: bool) -> Result<()> {
         "direct execution is not enabled".into()
     } else {
         match direct::admit(root, &flutter, command.get_args().skip(2), &packages) {
-            Ok(run) => match run.probe(no_cache, verbose) {
-                Ok(()) => return run.execute(verbose),
-                Err(error) => {
-                    cancellation::Cancellation::check()?;
-                    format!("SDK probe did not establish compatibility: {error:#}")
+            Ok(run) => {
+                #[cfg(target_os = "linux")]
+                let _subreaper = cancellation::Subreaper::install()
+                    .context("adopting orphaned Flutter SDK processes")?;
+                match run.probe(no_cache, verbose) {
+                    Ok(()) => return run.execute(verbose),
+                    Err(error) => {
+                        cancellation::Cancellation::check()?;
+                        format!("SDK probe did not establish compatibility: {error:#}")
+                    }
                 }
-            },
+            }
+            Err(error) if error.is::<direct::EmptySelection>() => {
+                cancellation::Cancellation::check()?;
+                eprintln!("{error}");
+                return Err(scripts::ScriptExit(1).into());
+            }
             Err(reason) => reason.to_string(),
         }
     };

@@ -15,8 +15,9 @@ fn main() {
     let mode = env::var("FAKE_SDK_MODE").unwrap_or_default();
     let compiler = args.iter().any(|arg| arg == "--incremental");
     let probe = if compiler {
-        let cwd = env::current_dir().unwrap();
-        Path::new(option(&args, "--packages")).parent() == Some(cwd.as_path())
+        let cwd = env::current_dir().unwrap().canonicalize().unwrap();
+        let packages = Path::new(option(&args, "--packages"));
+        packages.parent().unwrap().canonicalize().unwrap() == cwd
     } else {
         env::var("APP_NAME").unwrap() == "flux_sdk_probe"
     };
@@ -27,15 +28,13 @@ fn main() {
         (false, false) => "suite-worker",
     };
     let record = env::var_os("FAKE_SDK_RECORD").unwrap();
-    writeln!(
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&record)
-            .unwrap(),
-        "{phase}"
-    )
-    .unwrap();
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&record)
+        .unwrap()
+        .write_all(format!("{phase}\n").as_bytes())
+        .unwrap();
     if phase == "suite-worker"
         && let Ok(addr) = env::var("FAKE_SDK_JOB_ADDRESS")
     {
@@ -65,7 +64,45 @@ fn main() {
     if compiler {
         compile(&args, probe, &mode)
     } else {
-        tester(&args)
+        let mut lose_protocol = false;
+        if phase == "suite-worker" && mode == "parallel-loss" {
+            let suite = env::var_os("FLUX_TEST_SUITE").unwrap();
+            let name = Path::new(&suite).file_name().unwrap().to_str().unwrap();
+            let lost = Path::new("lost-started");
+            let peer = Path::new("peer-started");
+            let finished = Path::new("one-finished");
+            match name {
+                "a_lost_test.dart" => {
+                    fs::write(lost, "").unwrap();
+                    wait_for(peer);
+                    lose_protocol = true;
+                }
+                "widget_test.dart" => {
+                    fs::write(peer, "").unwrap();
+                    wait_for(lost);
+                }
+                "z_peer_test.dart" => {
+                    assert!(finished.is_file(), "more than two SDK workers were started");
+                }
+                _ => panic!("unexpected Test Suite {name}"),
+            }
+        }
+        tester(
+            &args,
+            lose_protocol,
+            phase == "suite-worker" && mode == "parallel-loss",
+        )
+    }
+}
+
+fn wait_for(path: &Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !path.is_file() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "peer worker was not started"
+        );
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -132,7 +169,7 @@ fn compile(args: &[String], probe: bool, mode: &str) {
     assert_eq!(lines.next().unwrap(), "quit");
 }
 
-fn tester(args: &[String]) {
+fn tester(args: &[String], lose_protocol: bool, parallel: bool) {
     assert_eq!(env::var("FLUTTER_TEST").unwrap(), "true");
     assert!(Path::new(&env::var_os("FONTCONFIG_FILE").unwrap()).is_file());
     let bundle = env::var("UNIT_TEST_ASSETS").unwrap();
@@ -177,6 +214,12 @@ fn tester(args: &[String]) {
         receive(&mut socket),
         br#"[2,{"channel":1,"command":"run"}]"#
     );
+    if lose_protocol {
+        fs::write("one-finished", "").unwrap();
+        send(&mut socket, 8, &[3, 232]);
+        assert_eq!(receive(&mut socket), [3, 232]);
+        return;
+    }
     send(
         &mut socket,
         1,
@@ -190,6 +233,9 @@ fn tester(args: &[String]) {
     send(&mut socket, 1, br#"[2,{"type":"complete"}]"#);
     assert_eq!(receive(&mut socket), br#"[0,{"type":"close"}]"#);
     send(&mut socket, 1, b"[0]");
+    if parallel {
+        fs::write("one-finished", "").unwrap();
+    }
     send(&mut socket, 8, &[3, 232]);
     assert_eq!(receive(&mut socket), [3, 232]);
 }

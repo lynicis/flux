@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 // Version the exact compiler, bootstrap, engine and RemoteListener capability set.
-const CAPABILITIES: &str = "v1:incremental-deps,headless-empty-bundle,remote-listener";
+const CAPABILITIES: &str = "v3:incremental-deps,headless-empty-bundle,remote-listener-selection";
 
 impl Direct {
     pub(in crate::flutter_test) fn probe(&self, refresh: bool, verbose: bool) -> Result<()> {
@@ -37,13 +37,14 @@ impl Direct {
         let config = dir.join("package_config.json");
         fs::write(&config, &packages.config)?;
         let imports = "import 'dart:ui' as ui;\nimport 'package:test_api/scaffolding.dart' as fixtures;\nimport 'probe_marker.dart';";
-        let body = "void runSuite() {\n  fixtures.test('Flux SDK probe', () {\n    var asserts = false;\n    assert(asserts = true);\n    if (!probeReady || !asserts || ui.PlatformDispatcher.instance.views.isEmpty) {\n      throw StateError('SDK probe did not execute the updated Flutter kernel with asserts');\n    }\n  });\n}";
+        let body = "void runSuite() {\n  fixtures.test('Flux SDK probe', () {\n    var asserts = false;\n    assert(asserts = true);\n    if (!probeReady || !asserts || ui.PlatformDispatcher.instance.views.isEmpty) {\n      throw StateError('SDK probe did not execute the updated Flutter kernel with asserts');\n    }\n  }, testOn: 'vm');\n  fixtures.test('Flux SDK probe browser', () => throw StateError('SDK probe ran a browser case'), testOn: 'browser');\n  fixtures.test('Unselected SDK probe', () => throw StateError('SDK probe ignored a name filter'));\n}";
         write_bootstrap(dir, &config, imports, body)?;
         fs::write(dir.join("probe_marker.dart"), "const probeReady = false;\n")?;
         let bundle = Bundle::create(dir, &self.sdk)?;
-        let kernel = compiler::compile(&self.sdk, dir, dir, &config, deadline, true)
+        let kernel = compiler::compile(&self.sdk, dir, dir, &config, &[], deadline, true)
             .map_err(|_| anyhow::anyhow!("compiler did not complete the probe protocol"))?;
-        let result = worker::Worker {
+        let mut result = super::reporter::Results::default();
+        worker::Worker {
             sdk: &self.sdk,
             cwd: dir,
             bundle: &bundle,
@@ -51,8 +52,9 @@ impl Direct {
             packages: &config,
             suite: &dir.join("bootstrap.dart"),
             app: "flux_sdk_probe",
+            filters: Some(r#"[["^Flux SDK probe"],[]]"#),
         }
-        .run(Some(deadline))
+        .run(worker::Mode::Probe(deadline), &mut result)
         .map_err(|_| anyhow::anyhow!("engine did not complete the probe protocol"))?;
         ensure!(
             result.passed == 1 && result.failed == 0 && result.skipped == 0,

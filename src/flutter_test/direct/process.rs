@@ -22,8 +22,6 @@ pub(super) fn check(deadline: Option<Instant>) -> Result<()> {
 
 pub(super) struct Process {
     pub child: Child,
-    #[cfg(target_os = "linux")]
-    _subreaper: crate::flutter_test::cancellation::Subreaper,
     #[cfg(windows)]
     job: Job,
 }
@@ -31,8 +29,6 @@ pub(super) struct Process {
 impl Process {
     pub(super) fn spawn(command: &mut Command) -> Result<Self> {
         check(None)?;
-        #[cfg(target_os = "linux")]
-        let subreaper = crate::flutter_test::cancellation::Subreaper::install()?;
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(command, 0);
         #[cfg(windows)]
@@ -49,8 +45,6 @@ impl Process {
             .context("assigning SDK child to a Windows job")?;
         let process = Self {
             child,
-            #[cfg(target_os = "linux")]
-            _subreaper: subreaper,
             #[cfg(windows)]
             job,
         };

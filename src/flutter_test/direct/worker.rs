@@ -1,6 +1,7 @@
 use super::{
     Bundle, SdkArtifacts,
     process::{self, Process},
+    reporter::{Outcome, Reporter, Results},
     websocket::Socket,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -22,11 +23,35 @@ pub(super) struct Worker<'a> {
     pub packages: &'a Path,
     pub suite: &'a Path,
     pub app: &'a str,
+    pub filters: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Mode<'a> {
+    Probe(Instant),
+    Suite(&'a Reporter, &'a Path),
+}
+
+impl Mode<'_> {
+    fn diagnostic(&self, message: std::fmt::Arguments<'_>) {
+        if let Self::Suite(reporter, path) = self {
+            reporter.diagnostic(path, message);
+        }
+    }
+
+    fn case(&self, name: &str, outcome: Outcome) {
+        if let Self::Suite(reporter, path) = self {
+            reporter.case(path, name, outcome);
+        }
+    }
 }
 
 impl Worker<'_> {
-    pub(super) fn run(&self, probe_deadline: Option<Instant>) -> Result<Results> {
-        let report = probe_deadline.is_none();
+    pub(super) fn run(&self, mode: Mode<'_>, results: &mut Results) -> Result<()> {
+        let probe_deadline = match mode {
+            Mode::Probe(deadline) => Some(deadline),
+            Mode::Suite(..) => None,
+        };
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
         let mut nonce = [0; 16];
@@ -60,7 +85,12 @@ impl Worker<'_> {
             .env("APP_NAME", self.app)
             .env_remove("FLUTTER_TEST_IMPELLER")
             .stdin(Stdio::null());
-        if !report {
+        if let Some(filters) = self.filters {
+            command.env("FLUX_TEST_FILTERS", filters);
+        } else {
+            command.env_remove("FLUX_TEST_FILTERS");
+        }
+        if probe_deadline.is_some() {
             command.stdout(Stdio::null()).stderr(Stdio::null());
         }
         let startup = probe_deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(15));
@@ -81,15 +111,14 @@ impl Worker<'_> {
         let mut socket = Socket::upgrade(stream, &token, startup)
             .context("upgrading flutter_tester connection")?;
         socket.deadline(probe_deadline);
-        let display = self.suite.strip_prefix(self.cwd).unwrap_or(self.suite);
-        let results = listen(socket, self.suite, display, probe_deadline)
-            .context("receiving RemoteListener results")?;
+        listen(socket, self.suite, mode, probe_deadline, results)
+            .context("receiving RemoteListener protocol results")?;
         // The engine may keep event sources alive after RemoteListener closes.
         // A completed protocol run, not spontaneous engine exit, ends a Test Suite.
         if let Some(status) = child.child.try_wait()? {
             ensure!(status.success(), "flutter_tester exited with {status}");
         }
-        Ok(results)
+        Ok(())
     }
 }
 
@@ -104,19 +133,13 @@ fn path_option(option: &str, path: &Path) -> std::ffi::OsString {
     arg
 }
 
-#[derive(Debug, Default)]
-pub(super) struct Results {
-    pub passed: usize,
-    pub failed: usize,
-    pub skipped: usize,
-}
-
 fn listen(
     mut socket: Socket,
     suite: &Path,
-    display: &Path,
+    mode: Mode<'_>,
     deadline: Option<Instant>,
-) -> Result<Results> {
+    results: &mut Results,
+) -> Result<()> {
     let path = suite.to_str().context("non-UTF-8 suite path")?;
     let os = if cfg!(target_os = "macos") {
         "mac-os"
@@ -137,7 +160,6 @@ fn listen(
         "foldTraceOnly": [],
         "ignoreTimeouts": false
     }]))?;
-    let report = deadline.is_none();
     let discovery = loop {
         let (id, body) = socket
             .receive()?
@@ -147,7 +169,7 @@ fn listen(
         if text(&body, "type")? == "success" {
             break body;
         }
-        suite_event(&body, report.then_some(display))?;
+        suite_event(&body, mode)?;
     };
     let root = &discovery["root"];
     ensure!(text(root, "type")? == "group", "expected suite root group");
@@ -156,34 +178,27 @@ fn listen(
         live: Vec::new(),
         declared: HashSet::new(),
         skipped: 0,
-        report: report.then_some(display),
+        mode,
     };
-    runner.execute(root, false)?;
-    runner.socket.deadline(Some(shutdown_deadline(deadline)));
-    runner.socket.send(json!([0, {"type": "close"}]))?;
-    while let Some((id, body)) = runner.socket.receive()? {
-        runner.event(id, body.as_ref())?;
-    }
-    let mut results = Results {
-        skipped: runner.skipped,
-        ..Results::default()
-    };
+    let finished = (|| {
+        runner.execute(root)?;
+        runner.socket.deadline(Some(shutdown_deadline(deadline)));
+        runner.socket.send(json!([0, {"type": "close"}]))?;
+        while let Some((id, body)) = runner.socket.receive()? {
+            runner.event(id, body.as_ref())?;
+        }
+        Ok(())
+    })();
+    results.skipped = runner.skipped;
     for live in runner.live {
-        match live.outcome.context("missing case outcome")? {
-            Outcome::Passed if !live.hook => results.passed += 1,
-            Outcome::Failed => results.failed += 1,
-            Outcome::Skipped if !live.hook => results.skipped += 1,
+        match (live.outcome, live.done, live.hook) {
+            (Some(Outcome::Passed), true, false) => results.passed += 1,
+            (Some(Outcome::Failed), _, _) => results.failed += 1,
+            (Some(Outcome::Skipped), true, false) => results.skipped += 1,
             _ => (),
         }
     }
-    Ok(results)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Outcome {
-    Passed,
-    Failed,
-    Skipped,
+    finished
 }
 
 struct Live<'a> {
@@ -199,25 +214,32 @@ struct Runner<'a> {
     live: Vec<Live<'a>>,
     declared: HashSet<usize>,
     skipped: usize,
-    report: Option<&'a Path>,
+    mode: Mode<'a>,
 }
 
 impl<'a> Runner<'a> {
-    fn execute(&mut self, value: &'a Value, skip: bool) -> Result<()> {
-        let skip = skip || skip_entry(value)?;
+    fn execute(&mut self, value: &'a Value) -> Result<()> {
+        // The Dart declarer has already merged inherited metadata into each entry.
+        let skip = skip_entry(value)?;
         match text(value, "type")? {
-            "test" if skip => self.skipped += 1,
+            "test" if skip => {
+                self.skipped += 1;
+                self.mode.case(text(value, "name")?, Outcome::Skipped);
+            }
             "test" => {
                 self.run_case(value, false)?;
             }
             "group" => {
+                let entries = value["entries"]
+                    .as_array()
+                    .context("invalid group entries")?;
+                if entries.is_empty() {
+                    return Ok(());
+                }
                 let passed_setup = skip || self.hook(value, "setUpAll")?;
                 if passed_setup {
-                    for child in value["entries"]
-                        .as_array()
-                        .context("invalid group entries")?
-                    {
-                        self.execute(child, skip)?;
+                    for child in entries {
+                        self.execute(child)?;
                     }
                 }
                 if !skip {
@@ -233,7 +255,7 @@ impl<'a> Runner<'a> {
         let hook = value
             .get(field)
             .with_context(|| format!("missing group {field}"))?;
-        Ok(hook.is_null() || self.run_case(hook, true)? == Outcome::Passed)
+        Ok(hook.is_null() || self.run_case(hook, true)? != Outcome::Failed)
     }
 
     fn run_case(&mut self, value: &'a Value, hook: bool) -> Result<Outcome> {
@@ -264,14 +286,18 @@ impl<'a> Runner<'a> {
                 .with_context(|| format!("flutter_tester closed while running {name}"))?;
             self.event(id, body.as_ref())?;
         }
-        self.live[index]
+        let outcome = self.live[index]
             .outcome
-            .context("case completed without an outcome")
+            .context("case completed without an outcome")?;
+        if !hook || outcome == Outcome::Failed {
+            self.mode.case(name, outcome);
+        }
+        Ok(outcome)
     }
 
     fn event(&mut self, id: usize, body: Option<&Value>) -> Result<()> {
         if id == 0 {
-            return body.map_or(Ok(()), |body| suite_event(body, self.report));
+            return body.map_or(Ok(()), |body| suite_event(body, self.mode));
         }
         ensure!(
             id.is_multiple_of(2),
@@ -299,6 +325,13 @@ impl<'a> Runner<'a> {
                 match text(body, "status")? {
                     "running"
                         if !live.done && outcome == Outcome::Passed && live.outcome.is_none() => {}
+                    "pending" | "running"
+                        if !live.done
+                            && outcome == Outcome::Skipped
+                            && live.outcome != Some(Outcome::Failed) =>
+                    {
+                        live.outcome = Some(outcome);
+                    }
                     "complete"
                         if live.outcome != Some(Outcome::Failed) || outcome == Outcome::Failed =>
                     {
@@ -309,13 +342,13 @@ impl<'a> Runner<'a> {
             }
             "error" => {
                 live.outcome = Some(Outcome::Failed);
-                report_error(name, &body["error"], self.report)?;
+                report_error(name, &body["error"], self.mode)?;
             }
             "message" => {
                 let message = text(body, "text")?;
                 match text(body, "message-type")? {
-                    "print" if self.report.is_some() => eprintln!("{message}"),
-                    "print" | "skip" => (),
+                    "print" => self.mode.diagnostic(format_args!("{name}: {message}")),
+                    "skip" => (),
                     kind => bail!("unexpected case message {kind}"),
                 }
             }
@@ -337,11 +370,12 @@ fn skip_entry(value: &Value) -> Result<bool> {
         .as_object()
         .context("invalid suite entry metadata")?;
     ensure!(
-        metadata.get("testOn").is_none_or(Value::is_null)
-            && metadata
-                .get("onPlatform")
-                .is_none_or(|field| field.as_array().is_some_and(Vec::is_empty)),
-        "platform-specific suite metadata is not supported"
+        // RemoteListener constructs a Suite and applies testOn before serializing
+        // discovery, but retains the selector on cases which matched.
+        metadata
+            .get("onPlatform")
+            .is_none_or(|field| field.as_array().is_some_and(Vec::is_empty)),
+        "worker did not resolve platform-specific metadata"
     );
     match metadata.get("skip") {
         Some(Value::Bool(skip)) => Ok(*skip),
@@ -356,16 +390,12 @@ fn text<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
         .with_context(|| format!("missing string field {field}"))
 }
 
-fn suite_event(body: &Value, report: Option<&Path>) -> Result<()> {
+fn suite_event(body: &Value, mode: Mode<'_>) -> Result<()> {
     match text(body, "type")? {
-        "print" => {
-            if report.is_some() {
-                eprintln!("{}", text(body, "line")?);
-            }
-        }
+        "print" => mode.diagnostic(format_args!("{}", text(body, "line")?)),
         "loadException" => bail!("could not load suite: {}", text(body, "message")?),
         "error" => {
-            report_error("Test Suite", &body["error"], report)?;
+            report_error("Test Suite", &body["error"], mode)?;
             bail!("suite error: {}", text(&body["error"], "toString")?);
         }
         kind => bail!("unexpected suite event {kind}"),
@@ -373,11 +403,9 @@ fn suite_event(body: &Value, report: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-fn report_error(name: &str, error: &Value, report: Option<&Path>) -> Result<()> {
+fn report_error(name: &str, error: &Value, mode: Mode<'_>) -> Result<()> {
     let description = text(error, "toString")?;
     let trace = text(error, "stackChain")?;
-    if let Some(suite) = report {
-        eprintln!("{}: {name}: {description}\n{trace}", suite.display());
-    }
+    mode.diagnostic(format_args!("{name}: {description}\n{trace}"));
     Ok(())
 }
