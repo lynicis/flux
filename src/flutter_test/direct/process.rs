@@ -1,5 +1,6 @@
 use crate::flutter_test::cancellation::Cancellation;
 use anyhow::{Context, Result, ensure};
+use std::cell::RefCell;
 use std::io;
 #[cfg(windows)]
 use std::os::windows::{
@@ -7,12 +8,75 @@ use std::os::windows::{
     process::CommandExt,
 };
 use std::process::{Child, Command, ExitStatus};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
 use std::time::{Duration, Instant};
 
 pub(super) const POLL: Duration = Duration::from_millis(10);
 
+thread_local! {
+    // Compiler pipe polling and SDK waits use the same cancellation checkpoint.
+    static PREPARATION: RefCell<Option<Arc<AtomicU8>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn prepare<T: Send, U>(
+    compile: impl FnOnce() -> Result<T> + Send,
+    bundle: impl FnOnce() -> Result<U>,
+) -> Result<(T, U)> {
+    const COMPILER: u8 = 1;
+    const BUNDLE: u8 = 2;
+    fn branch<T>(failed: &Arc<AtomicU8>, id: u8, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        PREPARATION.with(|slot| slot.replace(Some(Arc::clone(failed))));
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                PREPARATION.with(|slot| slot.replace(None));
+            }
+        }
+        let _reset = Reset;
+        let result = (|| {
+            check(None)?;
+            work()
+        })();
+        if result.is_err() {
+            let _ = failed.compare_exchange(0, id, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        result
+    }
+
+    std::thread::scope(|scope| {
+        let failed = Arc::new(AtomicU8::new(0));
+        let compiler_failed = Arc::clone(&failed);
+        let compiler = std::thread::Builder::new()
+            .name("flux-test-compiler".into())
+            .spawn_scoped(scope, move || branch(&compiler_failed, COMPILER, compile))
+            .context("starting Test Bootstrap preparation")?;
+        let bundle = branch(&failed, BUNDLE, bundle);
+        let compiler = compiler
+            .join()
+            .map_err(|_| anyhow::anyhow!("Test Bootstrap preparation panicked"))?;
+        Cancellation::check()?;
+        // Keep the initiating diagnostic, not the interruption reported by its sibling.
+        if failed.load(Ordering::Relaxed) == BUNDLE {
+            let bundle = bundle?;
+            Ok((compiler?, bundle))
+        } else {
+            Ok((compiler?, bundle?))
+        }
+    })
+}
+
 pub(super) fn check(deadline: Option<Instant>) -> Result<()> {
     Cancellation::check()?;
+    ensure!(
+        PREPARATION.with(|slot| slot
+            .borrow()
+            .as_ref()
+            .is_none_or(|failed| failed.load(Ordering::Relaxed) == 0)),
+        "parallel Flutter preparation was cancelled"
+    );
     ensure!(
         deadline.is_none_or(|time| Instant::now() < time),
         "SDK operation timed out"

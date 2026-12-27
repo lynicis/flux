@@ -62,6 +62,9 @@ fn main() {
         std::process::exit(41);
     }
     if compiler {
+        if !probe && let Ok(address) = env::var("FAKE_SDK_COMPILER_BARRIER") {
+            hold_connection(&address, b'C');
+        }
         compile(&args, probe, &mode)
     } else {
         let mut lose_protocol = false;
@@ -177,14 +180,23 @@ fn tester(args: &[String], lose_protocol: bool, parallel: bool) {
         args.iter()
             .any(|arg| arg == &format!("--flutter-assets-dir={bundle}"))
     );
-    assert_eq!(
-        fs::read(Path::new(&bundle).join("AssetManifest.bin")).unwrap(),
-        [13, 0]
-    );
-    assert_eq!(
-        fs::read_to_string(Path::new(&bundle).join("FontManifest.json")).unwrap(),
-        "[]"
-    );
+    if let Some(capture) = env::var_os("FAKE_SDK_BUNDLE_CAPTURE") {
+        if env::var("APP_NAME").unwrap() != "flux_sdk_probe" {
+            fs::write(capture, &bundle).unwrap();
+            if let Ok(address) = env::var("FAKE_SDK_BUNDLE_READER") {
+                hold_connection(&address, b'R');
+            }
+        }
+    } else {
+        assert_eq!(
+            fs::read(Path::new(&bundle).join("AssetManifest.bin")).unwrap(),
+            [13, 0]
+        );
+        assert_eq!(
+            fs::read_to_string(Path::new(&bundle).join("FontManifest.json")).unwrap(),
+            "[]"
+        );
+    }
     assert!(args.iter().any(|arg| {
         arg.strip_prefix("--icu-data-file-path=")
             .is_some_and(|path| Path::new(path).is_file())
