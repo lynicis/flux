@@ -551,6 +551,9 @@ fn direct_live_command(root: &Path, sdk: &Path) -> Command {
     command
 }
 
+// Keep fixture creation and cleanup from changing the dependency ancestry of another compile.
+static KERNEL_DEPENDENCY_FIXTURES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct DirectSdk {
     _dir: tempfile::TempDir,
     sdk: std::path::PathBuf,
@@ -865,6 +868,7 @@ fn direct_kernel_cache_rebuilds_after_an_intermediate_symlink_changes_during_com
     use std::os::unix::fs::symlink;
     use std::process::Stdio;
 
+    let _fixture = KERNEL_DEPENDENCY_FIXTURES.lock().unwrap();
     let sdk = DirectSdk::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
     let base = sdk.root.parent().unwrap();
     for (dir, body) in [
@@ -1120,7 +1124,7 @@ fn direct_kernel_cache_rejects_a_manifest_missing_a_reported_dependency() {
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
     }
-    // Other tests create and remove children under the system temp directory.
+    let _fixture = KERNEL_DEPENDENCY_FIXTURES.lock().unwrap();
     let sdk = DirectSdk::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
     let dependency = "package:stack_trace/fixture.dart";
     let run = || {
@@ -1131,6 +1135,10 @@ fn direct_kernel_cache_rejects_a_manifest_missing_a_reported_dependency() {
     };
     let cold = run();
     assert!(cold.status.success(), "{cold:?}");
+    assert!(
+        !String::from_utf8_lossy(&cold.stderr).contains("private Flutter kernel"),
+        "{cold:?}"
+    );
     let state = sdk.root.join(".dart_tool/flux_test");
     let index: Value =
         serde_json::from_slice(&fs::read(state.join("index.json")).unwrap()).unwrap();
