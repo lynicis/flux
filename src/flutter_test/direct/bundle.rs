@@ -501,15 +501,19 @@ impl Inventory {
                 }
                 variant_dirs.insert(parent.to_owned(), dirs);
             }
+            let (prefix, name) = filesystem_key
+                .rfind('/')
+                .map_or(("", filesystem_key.as_ref()), |index| {
+                    filesystem_key.split_at(index + 1)
+                });
+            // The variant directory makes a scheme-like filename safe without escaping its colon.
+            let escaped_colon = name.split_once("%3A");
             for (directory, base) in &variant_dirs[parent] {
                 let variant = base.join(filename);
                 if metadata(&variant)?.is_some_and(|meta| meta.is_file()) {
-                    let key = match filesystem_key.rsplit_once('/') {
-                        Some((prefix, name)) => format!("{prefix}/{directory}/{name}"),
-                        None if filesystem_key.contains("%3A") => {
-                            format!("{directory}/{}", filesystem_key.replace("%3A", ":"))
-                        }
-                        None => format!("{directory}/{filesystem_key}"),
+                    let key = match escaped_colon {
+                        Some((before, after)) => format!("{prefix}{directory}/{before}:{after}"),
+                        None => format!("{prefix}{directory}/{name}"),
                     };
                     self.add_entry(key.clone(), &variant, main.kind, main.transformed);
                     keys.push(key);
@@ -665,12 +669,7 @@ struct MainAsset {
 impl MainAsset {
     fn filesystem_key(&self) -> Result<Cow<'_, str>> {
         let relative = &self.key[self.package_prefix.unwrap_or(0)..];
-        if !relative.contains('%')
-            && !relative
-                .split('/')
-                .next()
-                .is_some_and(|first| first.contains(':'))
-        {
+        if !relative.contains('%') && scheme_colon(relative).is_none() {
             return Ok(Cow::Borrowed(&self.key));
         }
         let canonical = encode_relative(&decode_path(relative)?, false);
@@ -921,12 +920,21 @@ fn encode_relative(path: &str, uri: bool) -> String {
 }
 
 fn escape_first_colon(mut path: String) -> String {
-    let first = path.find('/').unwrap_or(path.len());
-    if path[..first].contains(':') {
-        let first_segment = path[..first].replace(':', "%3A");
-        path.replace_range(..first, &first_segment);
+    if let Some(colon) = scheme_colon(&path) {
+        path.replace_range(colon..colon + 1, "%3A");
     }
     path
+}
+
+fn scheme_colon(path: &str) -> Option<usize> {
+    let end = path.find([':', '/'])?;
+    let (first, rest) = path.as_bytes()[..end].split_first()?;
+    (path.as_bytes()[end] == b':'
+        && first.is_ascii_alphabetic()
+        && rest
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(byte)))
+    .then_some(end)
 }
 
 fn unreserved(byte: u8) -> bool {

@@ -506,18 +506,21 @@ flutter:
     ] {
         fs::write(root.join(path), bytes).unwrap();
     }
-    let colon_asset = if cfg!(windows) {
-        ""
-    } else {
-        fs::write(root.join("font_package/lib/icon:dark.png"), "colon asset").unwrap();
+    let mut colon_assets = String::new();
+    if !cfg!(windows) {
         fs::create_dir(root.join("font_package/lib/2x")).unwrap();
-        fs::write(
-            root.join("font_package/lib/2x/icon:dark.png"),
-            "colon variant",
-        )
-        .unwrap();
-        "    - packages/font_package/icon:dark.png\n"
-    };
+        for (name, declaration) in [
+            ("icon:dark.png", "icon:dark.png"),
+            ("32:dark.png", "32:dark.png"),
+            ("a_b:dark.png", "a_b:dark.png"),
+            ("a+b.2-c:dark:more.png", "a+b.2-c:dark:more.png"),
+            ("escaped:dark.png", "escaped%3Adark.png"),
+        ] {
+            fs::write(root.join("font_package/lib").join(name), "colon asset").unwrap();
+            fs::write(root.join("font_package/lib/2x").join(name), "colon variant").unwrap();
+            colon_assets.push_str(&format!("    - packages/font_package/{declaration}\n"));
+        }
+    }
     fs::write(
         root.join("pubspec.yaml"),
         manifest
@@ -544,7 +547,7 @@ flutter:
     - path: blue.txt
       flavors: [blue]
     - font file.otf
-{colon_asset}  fonts:
+{colon_assets}  fonts:
     - family: Custom
       fonts:
         - asset: font file.otf
@@ -595,6 +598,18 @@ void main() {
     expect(await rootBundle.loadString('packages/font_package/public/data'), 'explicit package wildcard');
     if (!Platform.isWindows) {
       expect(await rootBundle.loadString('packages/font_package/icon:dark.png'), 'colon asset');
+      const variants = {
+        'packages/font_package/icon:dark.png': '2x/icon:dark.png',
+        'packages/font_package/32:dark.png': 'packages/font_package/2x/32:dark.png',
+        'packages/font_package/a_b:dark.png': 'packages/font_package/2x/a_b:dark.png',
+        'packages/font_package/a+b.2-c:dark:more.png': '2x/a+b.2-c:dark:more.png',
+        'packages/font_package/escaped:dark.png': 'packages/font_package/2x/escaped:dark.png',
+      };
+      final manifest = await AssetManifest.loadFromAssetBundle(rootBundle);
+      for (final entry in variants.entries) {
+        expect(manifest.getAssetVariants(entry.key)!.map((variant) => variant.key), contains(entry.value));
+        expect(await rootBundle.loadString(entry.value), 'colon variant');
+      }
     }
     final custom = FontLoader('Custom')..addFont(rootBundle.load('font file.otf'));
     final packaged = FontLoader('packages/font_package/Packaged')
