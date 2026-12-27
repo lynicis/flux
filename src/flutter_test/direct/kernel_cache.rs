@@ -5,11 +5,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use url::Url;
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const MAX_KERNELS: usize = 5;
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -568,7 +568,8 @@ impl Manifest {
     ) -> Result<Option<Self>> {
         let mut digester = Digester::default();
         let mut dependencies = BTreeMap::new();
-        let mut parents = BTreeSet::new();
+        let mut route = BTreeSet::new();
+        let bootstrap_uri = crate::package_config::file_uri(bootstrap)?;
         for uri in uris {
             let Ok(resolved) = inputs.resolve(&uri) else {
                 return Ok(None);
@@ -580,24 +581,33 @@ impl Manifest {
                 resolved.canonicalize()? == path,
                 "Flutter compiler dependency moved during compilation"
             );
-            // A directory above the package root can move without changing any source timestamp.
             // Only the generated bootstrap lives under our own mutable cache directories.
-            if resolved != bootstrap && path != bootstrap {
-                record_parents(&resolved, &mut parents);
-                record_parents(&path, &mut parents);
+            if uri.as_str() != bootstrap_uri {
+                record_parents(&path, &mut route);
+                if (cfg!(windows) || resolved != path)
+                    && let Err(error) = record_link_route(&resolved, &path, &mut route)
+                {
+                    if verbose {
+                        eprintln!(
+                            "flux: could not trace compiler dependency {}: {error:#}",
+                            resolved.display()
+                        );
+                    }
+                    return Ok(None);
+                }
             }
             dependencies.insert(uri.into(), Dependency { path, fingerprint });
         }
         let kernel = digester.file(kernel)?;
-        // Check after all fingerprints so a later dependency cannot use an earlier directory check.
-        if let Some(dir) = parents
+        // A directory or an intermediate link can move without changing the source timestamp.
+        if let Some(path) = route
             .iter()
-            .find(|dir| !changed_at(dir).is_ok_and(|changed| changed < started))
+            .find(|path| !changed_at(path).is_ok_and(|changed| changed < started))
         {
             if verbose {
                 eprintln!(
-                    "flux: could not verify unchanged compiler dependency directory: {}",
-                    dir.display()
+                    "flux: could not verify unchanged compiler dependency path: {}",
+                    path.display()
                 );
             }
             return Ok(None);
@@ -664,6 +674,74 @@ fn record_parents(path: &Path, parents: &mut BTreeSet<PathBuf>) {
         }
         parents.insert(dir.to_owned());
     }
+}
+
+fn record_link_route(path: &Path, canonical: &Path, route: &mut BTreeSet<PathBuf>) -> Result<()> {
+    fn walk(
+        path: &Path,
+        resolved: &mut PathBuf,
+        route: &mut BTreeSet<PathBuf>,
+        depth: u8,
+    ) -> Result<()> {
+        ensure!(depth <= 40, "too many nested compiler dependency links");
+        #[cfg(windows)]
+        ensure!(
+            path.is_absolute()
+                || (!path.has_root()
+                    && !matches!(path.components().next(), Some(Component::Prefix(_)))),
+            "compiler dependency link has an ambiguous Windows root"
+        );
+        for component in path.components() {
+            match component {
+                Component::Prefix(_) => {
+                    resolved.clear();
+                    resolved.push(component);
+                    continue;
+                }
+                Component::RootDir | Component::Normal(_) => resolved.push(component),
+                Component::CurDir => continue,
+                Component::ParentDir => {
+                    // On Unix, `..` applies after following links, not to the link's spelling.
+                    #[cfg(windows)]
+                    anyhow::bail!("cannot verify Windows dependency link with parent traversal");
+                    #[cfg(not(windows))]
+                    {
+                        resolved.pop();
+                        continue;
+                    }
+                }
+            }
+            let meta = fs::symlink_metadata(&resolved)?;
+            let link = meta.is_symlink();
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt as _;
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+                ensure!(
+                    link || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                    "unrecognized reparse point in Flutter compiler dependency"
+                );
+            }
+            if (link || meta.is_dir()) && !route.contains(resolved.as_path()) {
+                route.insert(resolved.clone());
+            }
+            if link {
+                let target = fs::read_link(&resolved)?;
+                resolved.pop();
+                walk(&target, resolved, route, depth + 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    let mut resolved = PathBuf::new();
+    walk(path, &mut resolved, route, 0)?;
+    ensure!(
+        resolved.canonicalize()? == canonical,
+        "Flutter compiler dependency moved during compilation"
+    );
+    Ok(())
 }
 
 // A newly reported URI has no precompile digest. Check its filesystem change time

@@ -854,6 +854,83 @@ fn direct_kernel_cache_does_not_publish_a_dependency_when_an_ancestor_above_its_
     assert_eq!(sdk.launches().matches("suite-worker\n").count(), 2);
 }
 
+#[cfg(unix)]
+#[test]
+fn direct_kernel_cache_rebuilds_after_an_intermediate_symlink_changes_during_compilation() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    use std::io::Read as _;
+    use std::net::TcpListener;
+    use std::os::unix::fs::symlink;
+    use std::process::Stdio;
+
+    let sdk = DirectSdk::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
+    let base = sdk.root.parent().unwrap();
+    for (dir, body) in [
+        ("sources/old", "const answer = 1;"),
+        ("sources/new", "const answer = 2;"),
+    ] {
+        fs::create_dir_all(base.join(dir)).unwrap();
+        fs::write(base.join(dir).join("helper.dart"), body).unwrap();
+    }
+    fs::create_dir(base.join("links")).unwrap();
+    fs::create_dir_all(base.join("routing/anchor")).unwrap();
+    symlink("../routing/anchor", base.join("links/hop")).unwrap();
+    symlink("hop/../current", base.join("links/entry")).unwrap();
+    symlink("../sources/old", base.join("routing/current")).unwrap();
+    symlink("../sources/new", base.join("routing/next")).unwrap();
+    symlink(base.join("links/entry"), sdk.root.join("test/dependency")).unwrap();
+    let source = sdk.root.join("test/dependency/helper.dart");
+    let dependency = url::Url::from_file_path(&source).unwrap();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut running = sdk
+        .command()
+        .env("FAKE_SDK_DEPENDENCY", dependency.as_str())
+        .env(
+            "FAKE_SDK_COMPILE_ADDRESS",
+            listener.local_addr().unwrap().to_string(),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (mut compiler, _) = accept_sdk_connection(&listener, &mut running);
+    compiler
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .unwrap();
+    compiler.read_exact(&mut [0]).unwrap();
+    assert_eq!(fs::read_to_string(&source).unwrap(), "const answer = 1;");
+    fs::rename(base.join("routing/next"), base.join("routing/current")).unwrap();
+    assert_eq!(fs::read_to_string(&source).unwrap(), "const answer = 2;");
+    drop(compiler);
+
+    let output = running.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("private Flutter kernel"),
+        "{output:?}"
+    );
+    let rerun = || {
+        let output = sdk
+            .command()
+            .env("FAKE_SDK_DEPENDENCY", dependency.as_str())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output
+    };
+    let rebuilt = rerun();
+    let warm = rerun();
+    assert_eq!(
+        sdk.launches().matches("suite-compiler\n").count(),
+        2,
+        "rebuild: {rebuilt:?}\nwarm: {warm:?}"
+    );
+    assert_eq!(sdk.launches().matches("suite-worker\n").count(), 3);
+}
+
 #[test]
 fn direct_kernel_cache_retains_a_missing_pin_until_its_reader_exits() {
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
