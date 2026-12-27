@@ -220,7 +220,8 @@ pub(crate) fn test_package_roots(project: &Path) -> Result<BTreeMap<String, Path
         "unsupported package metadata versions"
     );
 
-    let (root, _) = Pubspec::load(&project.join("pubspec.yaml"))?;
+    let (mut root, _) = Pubspec::load(&project.join("pubspec.yaml"))?;
+    root.load_dependency_overrides(&project.join("pubspec_overrides.yaml"))?;
     ensure!(
         graph.roots == [root.name.as_str()],
         "wrong project graph root"
@@ -246,6 +247,7 @@ pub(crate) fn test_package_roots(project: &Path) -> Result<BTreeMap<String, Path
         .ok()
         .context("invalid package config path")?;
     let mut reachable = BTreeMap::new();
+    let mut expected_paths = HashMap::new();
     let mut pending = vec![root.name.as_str()];
     while let Some(name) = pending.pop() {
         if reachable.contains_key(name) {
@@ -284,30 +286,63 @@ pub(crate) fn test_package_roots(project: &Path) -> Result<BTreeMap<String, Path
         }
         let dir = path.canonicalize()?;
 
-        if name == root.name {
+        let is_root = name == root.name;
+        let manifest;
+        let spec = if is_root {
             ensure!(
                 dir == project.canonicalize()?,
                 "wrong project package location"
             );
-            ensure!(
-                matches_edges(&package.dependencies, &root.dependencies)
-                    && matches_edges(&package.dev_dependencies, &root.dev_dependencies),
-                "project dependencies do not match"
-            );
-            pending.extend(package.dev_dependencies.iter().map(String::as_str));
+            &root
         } else {
-            let (manifest, _) = Pubspec::load(&dir.join("pubspec.yaml"))?;
+            (manifest, _) = Pubspec::load(&dir.join("pubspec.yaml"))?;
             ensure!(
                 manifest.name == name
                     && manifest
                         .version
-                        .is_none_or(|version| version.to_string() == package.version)
-                    && matches_edges(&package.dependencies, &manifest.dependencies),
+                        .as_ref()
+                        .is_none_or(|version| version.to_string() == package.version),
                 "package {name} does not match its graph entry"
             );
+            &manifest
+        };
+
+        let edges = std::iter::once((&package.dependencies, &spec.dependencies))
+            .chain(is_root.then_some((&package.dev_dependencies, &spec.dev_dependencies)));
+        for (edges, declared) in edges {
+            ensure!(
+                matches_edges(edges, declared),
+                "package {name} dependencies do not match"
+            );
+            for edge in edges {
+                let (base, dep) = root
+                    .dependency_overrides
+                    .get(edge)
+                    .map_or((dir.as_path(), &declared[edge]), |dep| (project, dep));
+                if let Source::Path { path } = &dep.source {
+                    let expected = base.join(path).canonicalize()?;
+                    match expected_paths.entry(edge.as_str()) {
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(expected);
+                        }
+                        std::collections::hash_map::Entry::Occupied(entry) => {
+                            ensure!(
+                                entry.get() == &expected,
+                                "conflicting paths for package {edge}"
+                            );
+                        }
+                    }
+                }
+                pending.push(edge.as_str());
+            }
         }
-        pending.extend(package.dependencies.iter().map(String::as_str));
         reachable.insert(name.to_owned(), dir);
+    }
+    for (name, path) in expected_paths {
+        ensure!(
+            reachable.get(name) == Some(&path),
+            "wrong package location for {name}"
+        );
     }
     Ok(reachable)
 }

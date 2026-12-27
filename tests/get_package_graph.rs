@@ -359,7 +359,7 @@ fn flux_test_loads_the_asset_and_native_hook_with_sdk_and_warm_metadata() {
     let config = app.join(".dart_tool/package_config.json");
     let sdk_graph = fs::read(&graph).unwrap();
     let sdk_config = fs::read(&config).unwrap();
-    let results = run(&["--flutter", "--pub"]);
+    let results = run(&["--flutter", "--no-pub"]);
     assert!(results.contains("All tests passed!"), "{results}");
     assert_eq!(fs::read(&graph).unwrap(), sdk_graph);
     assert_eq!(fs::read(&config).unwrap(), sdk_config);

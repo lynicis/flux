@@ -172,7 +172,7 @@ fn clean_refuses_during_delegation_and_preserves_the_root_guard_afterward() {
 
 #[cfg(unix)]
 #[test]
-fn ctrl_c_cancels_the_flutter_child_before_releasing_the_guard() {
+fn ctrl_c_drains_the_flutter_launcher_and_its_descendant_before_releasing_the_guard() {
     use std::io::{BufRead, BufReader};
     use std::time::{Duration, Instant};
 
@@ -181,7 +181,11 @@ fn ctrl_c_cancels_the_flutter_child_before_releasing_the_guard() {
     let sdk = root.join("flutter-sdk");
     launcher(
         &sdk.join("bin"),
-        "#!/bin/sh\ntrap 'echo interrupted > cancelled; exit 42' INT\necho ready\nread -r reply\n",
+        "#!/bin/sh\n\
+         trap 'echo interrupted > cancelled; exit 42' INT\n\
+         exec 3<&0\n\
+         /bin/sh -c 'trap \"\" INT; echo $$; read -r reply' <&3 &\n\
+         wait\n",
         "",
     );
     fs::write(root.join("pubspec.yaml"), "name: example\nflutter: {}\n").unwrap();
@@ -196,7 +200,7 @@ fn ctrl_c_cancels_the_flutter_child_before_releasing_the_guard() {
     let mut ready = String::new();
     let mut output = BufReader::new(running.stdout.take().unwrap());
     output.read_line(&mut ready).unwrap();
-    assert_eq!(ready.trim(), "ready");
+    let descendant: libc::pid_t = ready.trim().parse().expect("descendant is reading stdin");
     assert!(
         Command::new("/bin/kill")
             .arg("-INT")
@@ -218,8 +222,17 @@ fn ctrl_c_cancels_the_flutter_child_before_releasing_the_guard() {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
+    // SAFETY: signal zero checks the PID printed by the descendant without signaling it.
+    let descendant_gone = unsafe { libc::kill(descendant, 0) } == -1
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
     drop(input);
+    ready.clear();
+    output.read_line(&mut ready).unwrap();
     assert_eq!(status.code(), Some(130), "{status:?}");
+    assert!(
+        descendant_gone,
+        "Flutter descendant {descendant} was still alive when Flux released the guard"
+    );
     assert_eq!(
         fs::read_to_string(root.join("cancelled")).unwrap().trim(),
         "interrupted"
@@ -258,10 +271,11 @@ fn forwards_original_arguments_including_the_separator_and_omits_only_flux_contr
             "--verbose",
             "-C",
             "..",
-            "--pub",
+            "--no-pub",
             "--",
             "--flutter",
             "--pub",
+            "--packages",
         ])
         .output()
         .unwrap();
@@ -277,16 +291,145 @@ fn forwards_original_arguments_including_the_separator_and_omits_only_flux_contr
             "test/a suite",
             "--other",
             "value with spaces",
-            "--pub",
             "--no-pub",
             "--",
             "--flutter",
-            "--pub"
+            "--pub",
+            "--packages"
         ]
     );
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(stderr.contains("flutter test --no-pub"), "{stderr}");
     assert!(stderr.contains("flutter output"), "{stderr}");
+}
+
+#[test]
+fn flutter_option_values_are_not_flux_controls_or_conflicting_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sdk = root.join("flutter-sdk");
+    fake_flutter(&sdk.join("bin"));
+    fs::write(root.join("pubspec.yaml"), "name: example\nflutter: {}\n").unwrap();
+    sdk_metadata(root, &[], &[], &[]);
+
+    let args = [
+        "--plain-name",
+        "--flutter",
+        "--name",
+        "--pub",
+        "--tags",
+        "--packages",
+        "-t",
+        "--verbose",
+        "-x",
+        "-C",
+        "--dart-define=NAME=--flutter",
+        "-x--no-cache",
+        "--plain-name",
+        "--",
+        "--no-daemon",
+        "--",
+        "-C",
+    ];
+    let result = flux(root)
+        .env("FLUTTER_ROOT", sdk)
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(7), "{result:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&result.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "test",
+            "--no-pub",
+            "--plain-name",
+            "--flutter",
+            "--name",
+            "--pub",
+            "--tags",
+            "--packages",
+            "-t",
+            "--verbose",
+            "-x",
+            "-C",
+            "--dart-define=NAME=--flutter",
+            "-x--no-cache",
+            "--plain-name",
+            "--",
+            "--",
+            "-C",
+        ]
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&result.stderr).trim(),
+        "flutter output"
+    );
+}
+
+#[test]
+fn refuses_pub_even_after_a_literal_separator_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sdk = root.join("flutter-sdk");
+    fake_flutter(&sdk.join("bin"));
+    fs::write(root.join("pubspec.yaml"), "name: example\nflutter: {}\n").unwrap();
+    sdk_metadata(root, &[], &[], &[]);
+
+    for args in [
+        &["--plain-name", "--", "--pub"][..],
+        &["--pub"],
+        &["--future-option", "--", "--pub"],
+        &["--future-option", "--plain-name", "--pub"],
+    ] {
+        let result = flux(root)
+            .env("FLUTTER_ROOT", &sdk)
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{args:?}: {result:?}");
+        assert!(result.stdout.is_empty(), "{result:?}");
+        assert!(
+            stderr.contains("--pub") && stderr.contains("flux get"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn refuses_unvalidated_package_config_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sdk = root.join("flutter-sdk");
+    fake_flutter(&sdk.join("bin"));
+    fs::write(root.join("pubspec.yaml"), "name: example\nflutter: {}\n").unwrap();
+    sdk_metadata(root, &[], &[], &[]);
+    fs::write(root.join("alternate.json"), "{}").unwrap();
+
+    for args in [
+        &["--packages", "alternate.json"][..],
+        &[
+            "--flutter",
+            "test/suite_test.dart",
+            "--packages=alternate.json",
+        ],
+        &["--plain-name", "--", "--packages", "alternate.json"],
+    ] {
+        let result = flux(root)
+            .env("FLUTTER_ROOT", &sdk)
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{args:?}: {result:?}");
+        assert!(result.stdout.is_empty(), "{result:?}");
+        assert!(
+            stderr.contains("--packages") && stderr.contains("package_config.json"),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]
@@ -404,6 +547,119 @@ fn admits_root_dev_closure_but_rejects_inconsistent_metadata_even_when_forced() 
         );
         assert_eq!(fs::read(&graph_file).unwrap(), graph, "{case}");
         assert_eq!(fs::read(&config_file).unwrap(), config, "{case}");
+    }
+}
+
+#[test]
+fn rejects_stale_locations_for_root_and_transitive_path_dependencies() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sdk = root.join("flutter-sdk");
+    fake_flutter(&sdk.join("bin"));
+    let root_manifest = root.join("pubspec.yaml");
+    let overrides = root.join("pubspec_overrides.yaml");
+    let helper = root.join("packages/helper/pubspec.yaml");
+    let asset_path = root.join("packages/asset new");
+    fs::create_dir_all(helper.parent().unwrap()).unwrap();
+    fs::create_dir_all(&asset_path).unwrap();
+    fs::write(asset_path.join("pubspec.yaml"), "name: asset\n").unwrap();
+    let old_edge = "name: helper\ndependencies:\n  asset: {path: '../asset old'}\n";
+    let new_edge = "name: helper\ndependencies:\n  asset: {path: '../asset new'}\n";
+    fs::write(&helper, old_edge).unwrap();
+
+    for section in [
+        "dependencies",
+        "dev_dependencies",
+        "dependency_overrides",
+        "transitive",
+        "pubspec_overrides.yaml",
+    ] {
+        let (main, dev, original, edited) = match section {
+            "dependencies" => (
+                &["asset"][..],
+                &[][..],
+                "dependencies:\n  asset: {path: 'packages/asset old'}\n",
+                "dependencies:\n  asset: {path: 'packages/asset new'}\n",
+            ),
+            "dev_dependencies" => (
+                &[][..],
+                &["asset"][..],
+                "dev_dependencies:\n  asset: {path: 'packages/asset old'}\n",
+                "dev_dependencies:\n  asset: {path: 'packages/asset new'}\n",
+            ),
+            "dependency_overrides" => (
+                &["asset"][..],
+                &[][..],
+                "dependencies:\n  asset: {path: 'packages/asset new'}\ndependency_overrides:\n  asset: {path: 'packages/asset old'}\n",
+                "dependencies:\n  asset: {path: 'packages/asset new'}\ndependency_overrides:\n  asset: {path: 'packages/asset new'}\n",
+            ),
+            "transitive" => (
+                &["helper"][..],
+                &[][..],
+                "dependencies:\n  helper: {path: packages/helper}\n",
+                "dependencies:\n  helper: {path: packages/helper}\n",
+            ),
+            _ => (
+                &["asset"][..],
+                &[][..],
+                "dependencies:\n  asset: {path: 'packages/asset new'}\ndependency_overrides:\n  asset: {path: 'packages/asset new'}\n",
+                "dependencies:\n  asset: {path: 'packages/asset new'}\ndependency_overrides:\n  asset: {path: 'packages/asset new'}\n",
+            ),
+        };
+        let write_root = |edges| {
+            fs::write(
+                &root_manifest,
+                format!("name: example\nflutter: {{}}\n{edges}"),
+            )
+            .unwrap();
+        };
+        write_root(original);
+        let write_override = |path| {
+            fs::write(
+                &overrides,
+                format!("dependency_overrides:\n  asset: {{path: 'packages/asset {path}'}}\n"),
+            )
+            .unwrap();
+        };
+        if section == "pubspec_overrides.yaml" {
+            write_override("old");
+        }
+        sdk_metadata(
+            root,
+            main,
+            dev,
+            &[
+                ("helper", "packages/helper", &["asset"]),
+                ("asset", "packages/asset old", &[]),
+            ],
+        );
+        let config = root.join(".dart_tool/package_config.json");
+        let before = fs::read(&config).unwrap();
+        let run = || {
+            flux(root)
+                .env("FLUTTER_ROOT", &sdk)
+                .arg("--flutter")
+                .output()
+                .unwrap()
+        };
+        let valid = run();
+        assert_eq!(valid.status.code(), Some(7), "{section}: {valid:?}");
+
+        write_root(edited);
+        if section == "transitive" {
+            fs::write(&helper, new_edge).unwrap();
+        }
+        if section == "pubspec_overrides.yaml" {
+            write_override("new");
+        }
+        let stale = run();
+        assert_eq!(stale.status.code(), Some(1), "{section}: {stale:?}");
+        assert!(stale.stdout.is_empty(), "{section}: {stale:?}");
+        assert!(
+            String::from_utf8_lossy(&stale.stderr).contains("Run `flux get`"),
+            "{stale:?}"
+        );
+        assert_eq!(fs::read(config).unwrap(), before, "{section}");
     }
 }
 

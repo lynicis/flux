@@ -5,6 +5,8 @@ pub mod cache;
 pub mod commands;
 mod dart_test;
 mod flutter_test;
+#[doc(hidden)]
+pub use flutter_test::flutter_option_takes_value;
 pub mod lockfile;
 pub mod package_config;
 pub mod provider;

@@ -1,7 +1,10 @@
 //! Coordinates one admitted Flutter test invocation.
 
+mod arguments;
 mod cancellation;
 pub(crate) mod lifecycle;
+
+pub use arguments::flutter_option_takes_value;
 
 use crate::{package_config, scripts, sdk};
 use anyhow::{Context, Result};
@@ -24,6 +27,10 @@ pub(crate) fn run(root: &Path, args: &[OsString], verbose: bool) -> Result<()> {
     let mut forced = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
+        if flutter_option_takes_value(arg) {
+            command.arg(arg).args(args.next());
+            continue;
+        }
         match arg.to_str() {
             Some("--") => {
                 command.arg(arg).args(args);
@@ -31,15 +38,12 @@ pub(crate) fn run(root: &Path, args: &[OsString], verbose: bool) -> Result<()> {
             }
             Some("--flutter") => forced = true,
             Some("--no-cache" | "--no-daemon") => {}
-            Some("--pub") => {
-                // Flutter takes the last flag; preserve the argument without letting it run pub.
-                command.arg(arg).arg("--no-pub");
-            }
             _ => {
                 command.arg(arg);
             }
         }
     }
+    arguments::protect_project_graph(command.get_args().skip(2))?;
     if verbose {
         let reason = if forced {
             "--flutter requested"

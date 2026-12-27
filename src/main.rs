@@ -144,6 +144,11 @@ fn test_args(argv: &mut Vec<OsString>) -> Vec<OsString> {
     let mut tail = argv.split_off(test_index + 1).into_iter();
     let mut forwarded = Vec::new();
     while let Some(arg) = tail.next() {
+        if flux::flutter_option_takes_value(&arg) {
+            forwarded.push(arg);
+            forwarded.extend(tail.next());
+            continue;
+        }
         match global_arg(&arg) {
             Some(separate_value) => {
                 argv.push(arg);
