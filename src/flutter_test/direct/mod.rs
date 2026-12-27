@@ -463,11 +463,15 @@ impl Direct {
             .context("creating private Flutter test workspace")
     }
 
-    pub(super) fn execute(mut self, verbose: bool) -> Result<()> {
+    pub(super) fn execute(mut self, no_cache: bool, verbose: bool) -> Result<()> {
         let start = Instant::now();
         let workspace = self.workspace()?;
-        let (kernel, bundle) = process::prepare(
-            || self.compile_selection(&self.suites, workspace.path(), start),
+        let reporter = reporter::Reporter::new(self.request.expanded, self.suites.len());
+        let suites = std::mem::take(&mut self.suites);
+        let filtered = self.request.filters()?;
+        let mut failures = isolation::CompileFailures::default();
+        let prepared = process::prepare(
+            || self.compile_runnable(suites, workspace.path(), start, &mut failures),
             || {
                 Bundle::prepare(
                     &self.root,
@@ -479,18 +483,13 @@ impl Direct {
                 )
                 .context("preparing Flutter Test Bundle")
             },
-        )?;
-        if verbose {
+        );
+        if verbose && !matches!(&prepared, Err(error) if error.is::<UnsupportedBundle>()) {
             eprintln!("flux: direct Flutter execution (stateless)");
         }
-        let workspace = self.workspace()?;
-        let bundle = Bundle::create(workspace.path(), &self.sdk)?;
-        let reporter = reporter::Reporter::new(self.request.expanded, self.suites.len());
-        let suites = std::mem::take(&mut self.suites);
-        let filtered = self.request.filters()?;
-        if let Some((suites, kernel)) =
-            self.compile_runnable(suites, workspace.path(), start, &reporter)?
-        {
+        let (compiled, bundle) = prepared?;
+        failures.report(&reporter);
+        if let Some((suites, kernel)) = compiled {
             self.run_suites(
                 &suites,
                 &kernel,
@@ -716,39 +715,6 @@ impl SdkArtifacts {
             icu: platform.join("icudtl.dat"),
             versions,
             defines,
-        })
-    }
-}
-
-struct Bundle {
-    assets: PathBuf,
-    font_config: PathBuf,
-}
-
-impl Bundle {
-    fn create(dir: &Path, sdk: &SdkArtifacts) -> Result<Self> {
-        let assets = dir.join("bundle");
-        fs::create_dir(&assets)?;
-        // StandardMessageCodec map tag, then zero entries.
-        fs::write(assets.join("AssetManifest.bin"), [13, 0])?;
-        fs::write(assets.join("FontManifest.json"), b"[]")?;
-        let font_config = dir.join("fonts.conf");
-        let font_dir = sdk.root.join("bin/cache/artifacts");
-        let font_dir = font_dir
-            .to_str()
-            .context("non-UTF-8 SDK path")?
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
-        fs::write(
-            &font_config,
-            format!(
-                "<fontconfig><dir>{font_dir}</dir><cachedir>/var/cache/fontconfig</cachedir></fontconfig>\n"
-            ),
-        )?;
-        Ok(Self {
-            assets,
-            font_config,
         })
     }
 }

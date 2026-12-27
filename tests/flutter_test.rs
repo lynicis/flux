@@ -1034,7 +1034,7 @@ fn direct_bundle_and_kernel_prepare_concurrently_and_workers_wait_for_both() {
         .unwrap();
     writeln!(pubspec, "# force a new Test Bootstrap input").unwrap();
     let mut failed = command()
-        .env("FAKE_SDK_MODE", "compile-error")
+        .env("FAKE_SDK_MODE", "application-compile-error")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1048,7 +1048,7 @@ fn direct_bundle_and_kernel_prepare_concurrently_and_workers_wait_for_both() {
     );
     assert!(!output.status.success(), "{output:?}");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("fixture compilation diagnostic"),
+        String::from_utf8_lossy(&output.stderr).contains("fixture application diagnostic"),
         "{output:?}"
     );
     assert_eq!(
@@ -1057,6 +1057,86 @@ fn direct_bundle_and_kernel_prepare_concurrently_and_workers_wait_for_both() {
             .filter(|line| *line == "suite-worker")
             .count(),
         2
+    );
+}
+
+#[test]
+fn direct_bundle_fallback_does_not_emit_isolated_compile_failures() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = DirectSdk::new();
+    let capture = sdk.root.join("bundle");
+    let warm = sdk
+        .command()
+        .env("FAKE_SDK_BUNDLE_CAPTURE", &capture)
+        .output()
+        .unwrap();
+    assert!(warm.status.success(), "{warm:?}");
+    let bundle = std::path::PathBuf::from(fs::read_to_string(capture).unwrap());
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(
+            bundle.parent().unwrap().parent().unwrap().join("writer.lock"),
+        )
+        .unwrap();
+    lock.lock().unwrap();
+
+    fs::write(
+        sdk.root.join("pubspec.yaml"),
+        "name: example\ndev_dependencies:\n  flutter_test:\n    sdk: flutter\n\
+         flutter:\n  assets:\n    - path: asset\n      transformers: [{package: fixture}]\n",
+    )
+    .unwrap();
+    for file in ["asset", "test/b_broken_test.dart", "test/helper.dart"] {
+        fs::write(sdk.root.join(file), "void main() {}").unwrap();
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let child = flux(&sdk.root)
+        .arg("-v")
+        .env("FLUTTER_ROOT", &sdk.sdk)
+        .env("FAKE_SDK_RECORD", &sdk.record)
+        .env("FAKE_SDK_MODE", "shared-helper-error")
+        .env(
+            "FAKE_SDK_COMPILER_BARRIER",
+            listener.local_addr().unwrap().to_string(),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // By the healthy-only compilation, the broken suite has been isolated.
+    let accept = || accept_runner_barrier(&listener);
+    let healthy = accept()
+        .and_then(|all| {
+            drop(all);
+            accept()
+        })
+        .and_then(|broken| {
+            drop(broken);
+            accept()
+        });
+    let did_isolate = healthy.is_some();
+    drop(lock);
+    drop(healthy);
+    drop(listener);
+    let output = child.wait_with_output().unwrap();
+    assert!(did_isolate, "compiler did not isolate the suite: {output:?}");
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).lines().collect::<Vec<_>>(),
+        ["test", "--no-pub"]
+    );
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("fixture shared helper diagnostic"));
+    assert_eq!(
+        sdk.launches()
+            .lines()
+            .filter(|line| *line == "suite-worker")
+            .count(),
+        1
     );
 }
 
