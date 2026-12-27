@@ -78,40 +78,35 @@ pub(crate) fn entries(
     Ok(packages)
 }
 
-/// Write the package config, package graph, and version files unless flux
-/// already wrote identical ones. The timestamp-only difference is discarded so
-/// watchers do not reload; a file some other tool wrote is always replaced.
-///
-/// When `graph_json` or `version_text` are provided (from the warm cache),
-/// they are written verbatim. Otherwise the data is built from `root`,
-/// `resolution`, and `sdk`.
+/// Write the install outputs, returning the exact graph text for warm reuse.
 pub(crate) fn write_entries(
     project_dir: &Path,
     root: &Pubspec,
     resolution: &Resolution,
     sdk: &Sdk,
     packages: &[Entry],
-) -> Result<()> {
-    write_package_config(project_dir, packages)?;
-    write_package_graph(project_dir, root, resolution)?;
-    write_version_file(project_dir, sdk)?;
-    Ok(())
+) -> Result<String> {
+    let graph_json = serialize_graph(root, resolution)?;
+    write_install_outputs(project_dir, packages, &graph_json, sdk)?;
+    Ok(graph_json)
 }
 
-/// Write all three `.dart_tool/` files using pre-serialized graph and version
-/// data from the warm cache, avoiding pubspec parsing entirely.
-pub(crate) fn write_entries_from_warm(
+pub(crate) fn write_install_outputs(
     project_dir: &Path,
     packages: &[Entry],
-    graph_json: Option<&str>,
-    version_text: Option<&str>,
+    graph_json: &str,
+    sdk: &Sdk,
 ) -> Result<()> {
     write_package_config(project_dir, packages)?;
-    if let Some(graph) = graph_json {
-        crate::cache::atomic_write(&project_dir.join(".dart_tool/package_graph.json"), graph)?;
-    }
-    if let Some(version) = version_text {
-        crate::cache::atomic_write(&project_dir.join(".dart_tool/version"), version)?;
+    crate::cache::atomic_write(
+        &project_dir.join(".dart_tool/package_graph.json"),
+        graph_json,
+    )?;
+    if let Some(version) = &sdk.flutter_version {
+        crate::cache::atomic_write(
+            &project_dir.join(".dart_tool/version"),
+            format!("{version}\n"),
+        )?;
     }
     Ok(())
 }
@@ -156,11 +151,11 @@ pub(crate) struct GraphPackage {
     pub(crate) name: String,
     pub(crate) version: String,
     pub(crate) dependencies: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "devDependencies", skip_serializing_if = "Vec::is_empty")]
     pub(crate) dev_dependencies: Vec<String>,
 }
 
-fn write_package_graph(project_dir: &Path, root: &Pubspec, resolution: &Resolution) -> Result<()> {
+pub(crate) fn serialize_graph(root: &Pubspec, resolution: &Resolution) -> Result<String> {
     let mut graph_packages = Vec::with_capacity(resolution.packages.len() + 1);
 
     for package in resolution.packages.values() {
@@ -190,19 +185,7 @@ fn write_package_graph(project_dir: &Path, root: &Pubspec, resolution: &Resoluti
         config_version: 1,
     };
 
-    let text = serde_json::to_string_pretty(&graph)? + "\n";
-    crate::cache::atomic_write(&project_dir.join(".dart_tool/package_graph.json"), text)?;
-    Ok(())
-}
-
-fn write_version_file(project_dir: &Path, sdk: &Sdk) -> Result<()> {
-    if let Some(flutter_version) = &sdk.flutter_version {
-        crate::cache::atomic_write(
-            &project_dir.join(".dart_tool/version"),
-            format!("{flutter_version}\n"),
-        )?;
-    }
-    Ok(())
+    Ok(serde_json::to_string_pretty(&graph)? + "\n")
 }
 
 pub(crate) fn file_uri(path: &Path) -> Result<String> {
