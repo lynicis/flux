@@ -463,11 +463,10 @@ impl Direct {
         suites: &[Suite],
         kernel: &Path,
         bundle: &Bundle,
-        start: Instant,
+        filters: Option<&str>,
+        reporter: &reporter::Reporter,
         verbose: bool,
     ) -> Result<()> {
-        let filtered = self.request.filters()?;
-        let reporter = reporter::Reporter::new(self.request.expanded, suites.len());
         // The real launch is the point of no return: this function cannot delegate.
         scheduler::run(
             suites,
@@ -487,21 +486,15 @@ impl Direct {
                     packages: &self.packages,
                     suite: &suite.path,
                     app: &self.app,
-                    filters: filtered.as_deref(),
+                    filters,
                 }
-                .run(worker::Mode::Suite(&reporter, path), &mut cases);
+                .run(worker::Mode::Suite(reporter, path), &mut cases);
                 let elapsed = now.elapsed();
                 reporter.finish(path, elapsed, &cases, result.as_ref().err());
                 (result.is_ok() && cases.failed == 0 && cases.passed + cases.skipped != 0)
                     .then_some(elapsed)
             },
-        )?;
-        process::check(None)?;
-        let status = reporter.summary(start.elapsed(), filtered.is_some());
-        if status != 0 {
-            return Err(ScriptExit(status).into());
-        }
-        Ok(())
+        )
     }
 
     fn compile_selection(
@@ -519,12 +512,13 @@ impl Direct {
             self.request.update_goldens
         );
         let mut configs = BTreeMap::new();
+        let mut call_sites = Vec::with_capacity(suites.len());
         for (index, suite) in suites.iter().enumerate() {
             let uri = dart_string(&package_config::file_uri(&suite.path)?)?;
             let path = dart_string(suite.path.to_str().context("non-UTF-8 Test Suite path")?)?;
             writeln!(imports, "import {uri} as suite{index};")?;
-            write!(body, "    case {path}: ")?;
-            if let Some(config) = &suite.config {
+            writeln!(body, "    case {path}:")?;
+            let indent = if let Some(config) = &suite.config {
                 let next = configs.len();
                 let config_id = match configs.entry(config) {
                     std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
@@ -536,11 +530,19 @@ impl Direct {
                 };
                 writeln!(
                     body,
-                    "await config{config_id}.testExecutable(() async {{ await Future(suite{index}.main); }}); return;"
+                    "      await config{config_id}.testExecutable(() async {{"
                 )?;
+                "        "
             } else {
-                writeln!(body, "await Future(suite{index}.main); return;")?;
+                "      "
+            };
+            // Keep configuration and dispatch errors off the suite-owned line.
+            call_sites.push(body.len());
+            writeln!(body, "{indent}await Future(suite{index}.main);")?;
+            if suite.config.is_some() {
+                body.push_str("      });\n");
             }
+            body.push_str("      return;\n");
         }
         body.push_str("    default: throw StateError('Unknown Test Suite: $path');\n  }\n}");
         let source = bootstrap_source(&self.packages, &imports, &body)?;

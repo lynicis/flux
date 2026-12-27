@@ -9,6 +9,98 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
+use url::Url;
+
+#[derive(Debug)]
+pub(super) struct Diagnostics {
+    errors: usize,
+    text: String,
+    pub(super) test_sources: Option<BTreeSet<PathBuf>>,
+}
+
+impl std::fmt::Display for Diagnostics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "frontend_server reported {} compilation error(s)\n{}",
+            self.errors, self.text
+        )
+    }
+}
+
+impl std::error::Error for Diagnostics {}
+
+impl Diagnostics {
+    pub(super) fn find_test_sources<'a>(
+        &self,
+        root: &Path,
+        bootstrap: &Path,
+        suite_at_line: impl Fn(usize) -> Option<&'a Path>,
+    ) -> Option<BTreeSet<PathBuf>> {
+        let base = Url::from_directory_path(root).ok()?;
+        let test = root.join("test");
+        let bootstrap = bootstrap.canonicalize().ok()?;
+        let mut sources = BTreeSet::new();
+        let mut lines = self.text.lines();
+        while let Some(line) = lines.next() {
+            if line.starts_with("Error:") {
+                return None;
+            }
+            let Some((mut location, message)) = line.split_once(": ") else {
+                continue;
+            };
+            if !["Error:", "Context:", "Warning:", "Info:"]
+                .iter()
+                .any(|level| message.starts_with(level))
+            {
+                continue;
+            }
+            // Source excerpts can themselves contain text resembling a diagnostic.
+            if lines.clone().nth(1).is_some_and(|line| {
+                let underline = line.trim();
+                !underline.is_empty() && underline.bytes().all(|byte| byte == b'^')
+            }) {
+                lines.next();
+                lines.next();
+            }
+            if !message.starts_with("Error:") {
+                continue;
+            }
+            // CFE prints the URI relative to its working directory where possible,
+            // including URI escapes for spaces. Read the line and column from the right.
+            let mut line_number = None;
+            for _ in 0..2 {
+                let Some((path, position)) = location.rsplit_once(':') else {
+                    break;
+                };
+                if !position.bytes().all(|byte| byte.is_ascii_digit()) {
+                    break;
+                }
+                let Ok(position) = position.parse() else {
+                    break;
+                };
+                location = path;
+                line_number = Some(position);
+            }
+            let source = Path::new(location);
+            let path = if source.is_absolute() && !location.starts_with('/') {
+                // A native Windows absolute path has a drive prefix or a UNC host.
+                source.to_path_buf()
+            } else {
+                base.join(location).ok()?.to_file_path().ok()?
+            };
+            let path = match path.canonicalize() {
+                Ok(path) if path == bootstrap => suite_at_line(line_number?)?.to_path_buf(),
+                Ok(path) if path.starts_with(&test) => path,
+                Ok(_) => return None,
+                Err(_) if path.starts_with(base.to_file_path().ok()?.join("test")) => path,
+                Err(_) => return None,
+            };
+            sources.insert(path);
+        }
+        (!sources.is_empty()).then_some(sources)
+    }
+}
 
 pub(super) const OPTIONS: &[&str] = &[
     "--incremental",
@@ -132,6 +224,7 @@ pub(super) fn compile(sdk: &SdkArtifacts, cwd: &Path, job: Job<'_>) -> Result<Co
         })
     })();
     drop(commands);
+    // A diagnostic invalidates compiler state; reap it before returning to isolation.
     drop(child);
     parsed.with_context(|| {
         let stderr = fs::read_to_string(stderr_path).unwrap_or_default();
