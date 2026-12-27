@@ -100,6 +100,102 @@ fn direct_live_compile_error_in_one_suite_keeps_healthy_results() {
 
 #[test]
 #[ignore = "requires the installed Flutter SDK and populated pub cache; build with FLUX_DEV_FLUTTER_RUNNER=1"]
+fn direct_live_compile_error_in_generated_suite_call_keeps_healthy_results() {
+    let (dir, sdk) = direct_live_project();
+    let root = dir.path();
+    fs::write(
+        root.join("test/bad_test.dart"),
+        "void main(List<String> args) {}\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("test/configured")).unwrap();
+    fs::write(
+        root.join("test/configured/flutter_test_config.dart"),
+        "import 'dart:async';\nFuture<void> testExecutable(FutureOr<void> Function() testMain) async => await testMain();\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/configured/bad_test.dart"),
+        "void main(List<String> args) {}\n",
+    )
+    .unwrap();
+    write_healthy_suite(root);
+
+    let output = direct_live_command(root, &sdk)
+        .arg("test")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(
+        stderr
+            .matches("can't be assigned to the parameter type")
+            .count(),
+        2,
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("1 passed, 0 failed, 0 skipped; 2 suite errors, 3/3 suites"),
+        "{stdout}\n{stderr}"
+    );
+    let paths = stdout.replace('\\', "/");
+    assert!(
+        paths.contains("test/bad_test.dart: suite error")
+            && paths.contains("test/configured/bad_test.dart: suite error"),
+        "{stdout}"
+    );
+    assert_eq!(fs::read_to_string(root.join("healthy")).unwrap(), "ran\n");
+    assert!(
+        !root.join("build").exists(),
+        "used Flutter-owned build outputs"
+    );
+}
+
+#[test]
+#[ignore = "requires the installed Flutter SDK and populated pub cache; build with FLUX_DEV_FLUTTER_RUNNER=1"]
+fn direct_live_compile_unattributed_bootstrap_errors_stop_all_suites() {
+    let (dir, sdk) = direct_live_project();
+    let root = dir.path();
+    fs::write(
+        root.join("test/bad_test.dart"),
+        "void main(List<String> args) {}\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("test/configured")).unwrap();
+    fs::write(
+        root.join("test/configured/flutter_test_config.dart"),
+        "void testExecutable(int arg) {}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/configured/other_test.dart"),
+        "void main() {}\n",
+    )
+    .unwrap();
+    write_healthy_suite(root);
+
+    let output = direct_live_command(root, &sdk)
+        .arg("test")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        stderr.contains("can't be assigned to the parameter type 'int'"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("can't be assigned to the parameter type 'FutureOr"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("using flutter test"), "{stderr}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(!root.join("healthy").exists(), "launched a healthy suite");
+}
+
+#[test]
+#[ignore = "requires the installed Flutter SDK and populated pub cache; build with FLUX_DEV_FLUTTER_RUNNER=1"]
 fn direct_live_compile_bisects_shared_helpers() {
     let (dir, sdk) = direct_live_project();
     let root = dir.path();

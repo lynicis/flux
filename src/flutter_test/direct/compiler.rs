@@ -15,6 +15,7 @@ use url::Url;
 pub(super) struct Diagnostics {
     errors: usize,
     text: String,
+    pub(super) test_sources: Option<BTreeSet<PathBuf>>,
 }
 
 impl std::fmt::Display for Diagnostics {
@@ -30,9 +31,15 @@ impl std::fmt::Display for Diagnostics {
 impl std::error::Error for Diagnostics {}
 
 impl Diagnostics {
-    pub(super) fn test_sources(&self, root: &Path) -> Option<BTreeSet<PathBuf>> {
+    pub(super) fn find_test_sources<'a>(
+        &self,
+        root: &Path,
+        bootstrap: &Path,
+        suite_at_line: impl Fn(usize) -> Option<&'a Path>,
+    ) -> Option<BTreeSet<PathBuf>> {
         let base = Url::from_directory_path(root).ok()?;
         let test = root.join("test");
+        let bootstrap = bootstrap.canonicalize().ok()?;
         let mut sources = BTreeSet::new();
         let mut lines = self.text.lines();
         while let Some(line) = lines.next() {
@@ -60,14 +67,20 @@ impl Diagnostics {
                 continue;
             }
             // CFE prints the URI relative to its working directory where possible,
-            // including URI escapes for spaces. Strip line and column from the right.
+            // including URI escapes for spaces. Read the line and column from the right.
+            let mut line_number = None;
             for _ in 0..2 {
-                if let Some((path, position)) = location.rsplit_once(':')
-                    && !position.is_empty()
-                    && position.bytes().all(|byte| byte.is_ascii_digit())
-                {
-                    location = path;
+                let Some((path, position)) = location.rsplit_once(':') else {
+                    break;
+                };
+                if !position.bytes().all(|byte| byte.is_ascii_digit()) {
+                    break;
                 }
+                let Ok(position) = position.parse() else {
+                    break;
+                };
+                location = path;
+                line_number = Some(position);
             }
             let source = Path::new(location);
             let path = if source.is_absolute() && !location.starts_with('/') {
@@ -77,6 +90,7 @@ impl Diagnostics {
                 base.join(location).ok()?.to_file_path().ok()?
             };
             let path = match path.canonicalize() {
+                Ok(path) if path == bootstrap => suite_at_line(line_number?)?.to_path_buf(),
                 Ok(path) if path.starts_with(&test) => path,
                 Ok(_) => return None,
                 Err(_) if path.starts_with(base.to_file_path().ok()?.join("test")) => path,
@@ -268,6 +282,7 @@ fn result(
                 return Err(Diagnostics {
                     errors,
                     text: diagnostics,
+                    test_sources: None,
                 }
                 .into());
             }

@@ -33,7 +33,7 @@ impl Direct {
                 Err(error) => {
                     let Some(sources) = error
                         .downcast_ref::<compiler::Diagnostics>()
-                        .and_then(|diagnostics| diagnostics.test_sources(&self.root))
+                        .and_then(|diagnostics| diagnostics.test_sources.as_ref())
                     else {
                         return Err(error);
                     };
