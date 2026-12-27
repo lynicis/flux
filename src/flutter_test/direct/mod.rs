@@ -1,4 +1,5 @@
 mod compiler;
+mod kernel_cache;
 mod probe;
 mod process;
 mod reporter;
@@ -446,15 +447,15 @@ impl Direct {
             .context("creating private Flutter test workspace")
     }
 
-    pub(super) fn execute(self, verbose: bool) -> Result<()> {
+    pub(super) fn execute(self, refresh: bool, verbose: bool) -> Result<()> {
         let start = Instant::now();
         if verbose {
             eprintln!("flux: direct Flutter execution (stateless)");
         }
         let workspace = self.workspace()?;
         let bundle = Bundle::create(workspace.path(), &self.sdk)?;
-        let kernel = self.compile_selection(&self.suites, workspace.path(), start)?;
-        self.run_suites(&self.suites, &kernel, &bundle, start, verbose)
+        let kernel = self.compile_selection(&self.suites, workspace.path(), refresh, verbose)?;
+        self.run_suites(&self.suites, kernel.path(), &bundle, start, verbose)
     }
 
     fn run_suites(
@@ -507,8 +508,9 @@ impl Direct {
         &self,
         suites: &[Suite],
         workspace: &Path,
-        start: Instant,
-    ) -> Result<PathBuf> {
+        refresh: bool,
+        verbose: bool,
+    ) -> Result<kernel_cache::Kernel> {
         use std::fmt::Write as _;
 
         let mut imports = "import 'package:flutter_test/flutter_test.dart';\n".to_owned();
@@ -541,15 +543,28 @@ impl Direct {
             }
         }
         body.push_str("    default: throw StateError('Unknown Test Suite: $path');\n  }\n}");
-        write_bootstrap(workspace, &self.packages, &imports, &body)?;
-        compiler::compile(
-            &self.sdk,
-            &self.root,
+        let source = bootstrap_source(&self.packages, &imports, &body)?;
+        kernel_cache::prepare(
+            self,
+            suites,
             workspace,
-            &self.packages,
-            &self.request.defines,
-            start + Duration::from_secs(120),
-            false,
+            &source,
+            refresh,
+            verbose,
+            |bootstrap| {
+                compiler::compile(
+                    &self.sdk,
+                    &self.root,
+                    compiler::Job {
+                        bootstrap,
+                        workspace,
+                        packages: &self.packages,
+                        defines: &self.request.defines,
+                        deadline: Instant::now() + Duration::from_secs(120),
+                        probe: false,
+                    },
+                )
+            },
         )
     }
 }
@@ -678,14 +693,21 @@ impl Bundle {
 }
 
 fn write_bootstrap(dir: &Path, config: &Path, imports: &str, body: &str) -> Result<()> {
+    fs::write(
+        dir.join("bootstrap.dart"),
+        bootstrap_source(config, imports, body)?,
+    )?;
+    Ok(())
+}
+
+fn bootstrap_source(config: &Path, imports: &str, body: &str) -> Result<String> {
     let source = include_str!("bootstrap.dart")
         .replace(
             "FLUX_PACKAGE_CONFIG",
             &dart_string(&package_config::file_uri(config)?)?,
         )
         .replace("// FLUX_IMPORTS", imports);
-    fs::write(dir.join("bootstrap.dart"), format!("{source}\n{body}\n"))?;
-    Ok(())
+    Ok(format!("{source}\n{body}\n"))
 }
 
 fn dart_string(value: &str) -> Result<String> {

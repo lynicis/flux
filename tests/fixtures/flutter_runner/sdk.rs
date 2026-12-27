@@ -36,6 +36,32 @@ fn main() {
         .write_all(format!("{phase}\n").as_bytes())
         .unwrap();
     if phase == "suite-worker"
+        && let Some(order) = env::var_os("FAKE_SDK_SUITE_ORDER")
+    {
+        let suite = env::var_os("FLUX_TEST_SUITE").unwrap();
+        let name = Path::new(&suite).file_name().unwrap().to_str().unwrap();
+        let mut log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(order)
+            .unwrap();
+        writeln!(log, "{name}").unwrap();
+        if env::var("FAKE_SDK_FAIL_SUITE").as_deref() == Ok(name) {
+            std::process::exit(41);
+        }
+    }
+    if phase == "suite-worker"
+        && let Ok(addr) = env::var("FAKE_SDK_WORKER_ADDRESS")
+    {
+        hold_connection(&addr, b'W');
+    }
+    if !compiler {
+        let mut kernel = fs::File::open(args.last().unwrap()).unwrap();
+        let mut magic = [0; 4];
+        kernel.read_exact(&mut magic).unwrap();
+        assert_eq!(magic, *b"\x90\xab\xcd\xef");
+    }
+    if phase == "suite-worker"
         && let Ok(addr) = env::var("FAKE_SDK_JOB_ADDRESS")
     {
         std::process::Command::new(env::current_exe().unwrap())
@@ -142,8 +168,23 @@ fn compile(args: &[String], probe: bool, mode: &str) {
     } else {
         b"\x90\xab\xcd\xef"
     };
+    if !probe && let Ok(address) = env::var("FAKE_SDK_COMPILE_ADDRESS") {
+        hold_connection(&address, b'C');
+    }
     fs::write(kernel, magic).unwrap();
-    println!("result fake\nfake\n+file:{entry}\nfake {kernel} 0");
+    if !probe && let Ok(bytes) = env::var("FAKE_SDK_KERNEL_BYTES") {
+        OpenOptions::new()
+            .write(true)
+            .open(kernel)
+            .unwrap()
+            .set_len(bytes.parse().unwrap())
+            .unwrap();
+    }
+    println!("result fake\nfake\n+file:{entry}");
+    if !probe && let Ok(uri) = env::var("FAKE_SDK_DEPENDENCY") {
+        println!("+{uri}\n+package:removed/missing.dart\n-package:removed/missing.dart");
+    }
+    println!("fake {kernel} 0");
     io::stdout().flush().unwrap();
     if probe {
         assert_eq!(lines.next().unwrap(), "accept");

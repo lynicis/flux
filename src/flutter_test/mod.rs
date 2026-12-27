@@ -59,7 +59,7 @@ pub(crate) fn run(root: &Path, args: &[OsString], verbose: bool) -> Result<()> {
                 let _subreaper = cancellation::Subreaper::install()
                     .context("adopting orphaned Flutter SDK processes")?;
                 match run.probe(no_cache, verbose) {
-                    Ok(()) => return run.execute(verbose),
+                    Ok(()) => return run.execute(no_cache, verbose),
                     Err(error) => {
                         cancellation::Cancellation::check()?;
                         format!("SDK probe did not establish compatibility: {error:#}")
