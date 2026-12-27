@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use url::Url;
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAX_KERNELS: usize = 5;
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -208,7 +208,10 @@ impl Cache<'_> {
         let bytes = serde_json::to_vec(manifest)?;
         fs::write(stage.path().join("manifest.json"), &bytes)?;
         let manifest_sha256 = crate::cache::sha256_hex(&bytes);
-        File::create(stage.path().join("pin"))?;
+        // Keep an independent name for the lock inode if the generation's pin is removed.
+        let staged_pin = stage.path().join("pin");
+        File::create(&staged_pin)?;
+        fs::hard_link(&staged_pin, stage.path().join("pin.lock"))?;
         let _index_guard = self.lock()?;
         let mut index = self.read_index()?;
         let last_use = next_use(&index);
@@ -399,17 +402,24 @@ fn pin(dir: &Path) -> Result<File> {
         fs::symlink_metadata(dir)?.is_dir(),
         "invalid kernel generation directory"
     );
-    let file = File::open(dir.join("pin"))?;
+    ensure!(
+        fs::symlink_metadata(dir.join("pin"))?.is_file(),
+        "invalid kernel generation pin"
+    );
+    let file = File::open(dir.join("pin.lock"))?;
     file.try_lock_shared()?;
     Ok(file)
 }
 
 fn inactive(dir: &Path) -> bool {
     // The caller holds the index lock, so no new reader can pin before eviction.
-    File::options()
-        .read(true)
-        .write(true)
-        .open(dir.join("pin"))
+    let open = |name: &str| File::options().read(true).write(true).open(dir.join(name));
+    open("pin.lock")
+        .or_else(|error| match error.kind() {
+            // An older generation only has the original pin. Never recreate a lost lock.
+            io::ErrorKind::NotFound => open("pin"),
+            _ => Err(error),
+        })
         .is_ok_and(|file| file.try_lock().is_ok())
 }
 
@@ -556,7 +566,7 @@ impl Manifest {
     ) -> Result<Option<Self>> {
         let mut digester = Digester::default();
         let mut dependencies = BTreeMap::new();
-        let mut checked_dirs = BTreeSet::new();
+        let mut parents = BTreeSet::new();
         for uri in uris {
             let Ok(resolved) = inputs.resolve(&uri) else {
                 return Ok(None);
@@ -568,17 +578,22 @@ impl Manifest {
                 resolved.canonicalize()? == path,
                 "Flutter compiler dependency moved during compilation"
             );
-            // A directory (or a symlinked parent) can move without changing
-            // any source file's own timestamp. Ignore our generated bootstrap's parents.
-            if path != bootstrap
-                && (!stable_parents(&path, started, &mut checked_dirs)?
-                    || (resolved != path && !stable_symlinks(&resolved, started)?))
-            {
-                return Ok(None);
+            // A directory above the package root can move without changing any source timestamp.
+            // Only the generated bootstrap lives under our own mutable cache directories.
+            if resolved != bootstrap && path != bootstrap {
+                record_parents(&resolved, &mut parents);
+                record_parents(&path, &mut parents);
             }
             dependencies.insert(uri.into(), Dependency { path, fingerprint });
         }
         let kernel = digester.file(kernel)?;
+        // Check after all fingerprints so a later dependency cannot use an earlier directory check.
+        if parents
+            .iter()
+            .any(|dir| !changed_at(dir).is_ok_and(|changed| changed < started))
+        {
+            return Ok(None);
+        }
         Ok(Some(Self {
             version: VERSION,
             key: inputs.key.clone(),
@@ -634,32 +649,13 @@ struct Fingerprint {
     sha256: String,
 }
 
-fn stable_parents(
-    path: &Path,
-    started: SystemTime,
-    checked: &mut BTreeSet<PathBuf>,
-) -> Result<bool> {
+fn record_parents(path: &Path, parents: &mut BTreeSet<PathBuf>) {
     for dir in path.ancestors().skip(1) {
-        if !checked.insert(dir.to_owned()) {
+        if parents.contains(dir) {
             break;
         }
-        if changed_at(dir)? >= started {
-            return Ok(false);
-        }
-        if dir.join("pubspec.yaml").is_file() {
-            break;
-        }
+        parents.insert(dir.to_owned());
     }
-    Ok(true)
-}
-
-fn stable_symlinks(path: &Path, started: SystemTime) -> Result<bool> {
-    for dir in path.ancestors().skip(1) {
-        if fs::symlink_metadata(dir)?.is_symlink() && changed_at(dir)? >= started {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 // A newly reported URI has no precompile digest. Check its filesystem change time

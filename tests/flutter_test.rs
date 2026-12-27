@@ -554,9 +554,13 @@ struct DirectSdk {
 
 impl DirectSdk {
     fn new() -> Self {
+        Self::new_in(&std::env::temp_dir())
+    }
+
+    fn new_in(parent: &Path) -> Self {
         let dir = tempfile::Builder::new()
             .prefix("flux fake sdk ")
-            .tempdir()
+            .tempdir_in(parent)
             .unwrap();
         let executable = dir
             .path()
@@ -781,7 +785,7 @@ fn direct_kernel_cache_rejects_an_edit_during_compilation_even_with_restored_mti
 }
 
 #[test]
-fn direct_kernel_cache_does_not_publish_a_dependency_under_a_replaced_directory() {
+fn direct_kernel_cache_does_not_publish_a_dependency_when_an_ancestor_above_its_package_moves() {
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
     }
@@ -791,15 +795,21 @@ fn direct_kernel_cache_does_not_publish_a_dependency_under_a_replaced_directory(
 
     let sdk = DirectSdk::new();
     let source = sdk.root.join("test/dependencies");
-    let staged = sdk.root.join("next-dependencies");
+    let staged = sdk.root.join("test/next-dependencies");
     for (dir, body) in [
         (&source, "const answer = 1;"),
         (&staged, "const answer = 2;"),
     ] {
-        fs::create_dir(dir).unwrap();
-        fs::write(dir.join("helper.dart"), body).unwrap();
+        fs::create_dir_all(dir.join("nested_package/lib")).unwrap();
+        fs::write(
+            dir.join("nested_package/pubspec.yaml"),
+            "name: nested_package\n",
+        )
+        .unwrap();
+        fs::write(dir.join("nested_package/lib/helper.dart"), body).unwrap();
     }
-    let dependency = url::Url::from_file_path(source.join("helper.dart")).unwrap();
+    let dependency =
+        url::Url::from_file_path(source.join("nested_package/lib/helper.dart")).unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let mut running = sdk
         .command()
@@ -817,17 +827,28 @@ fn direct_kernel_cache_does_not_publish_a_dependency_under_a_replaced_directory(
         .set_read_timeout(Some(std::time::Duration::from_secs(3)))
         .unwrap();
     compiler.read_exact(&mut [0]).unwrap();
-    fs::rename(&source, sdk.root.join("old-dependencies")).unwrap();
+    fs::rename(&source, sdk.root.join("test/old-dependencies")).unwrap();
     fs::rename(staged, source).unwrap();
     drop(compiler);
 
     let output = running.wait_with_output().unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert!(!sdk.root.join(".dart_tool/flux_test/index.json").exists());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("private Flutter kernel"),
+        "{output:?}"
+    );
+    let output = sdk
+        .command()
+        .env("FAKE_SDK_DEPENDENCY", dependency.as_str())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(sdk.launches().matches("suite-compiler\n").count(), 2);
+    assert_eq!(sdk.launches().matches("suite-worker\n").count(), 2);
 }
 
 #[test]
-fn direct_kernel_cache_uses_private_output_when_all_five_generations_are_pinned() {
+fn direct_kernel_cache_retains_a_missing_pin_until_its_reader_exits() {
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
     }
@@ -854,6 +875,20 @@ fn direct_kernel_cache_uses_private_output_when_all_five_generations_are_pinned(
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         worker.read_exact(&mut [0]).unwrap();
+        if value == 0 {
+            let state = sdk.root.join(".dart_tool/flux_test");
+            let index: Value =
+                serde_json::from_slice(&fs::read(state.join("index.json")).unwrap()).unwrap();
+            let (key, entry) = index.as_object().unwrap().iter().next().unwrap();
+            fs::remove_file(
+                state
+                    .join("kernels")
+                    .join(key)
+                    .join(entry["generation"].as_str().unwrap())
+                    .join("pin"),
+            )
+            .unwrap();
+        }
         readers.push((child, worker));
     }
     for _ in 0..2 {
@@ -1001,7 +1036,8 @@ fn direct_kernel_cache_rejects_a_manifest_missing_a_reported_dependency() {
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
     }
-    let sdk = DirectSdk::new();
+    // Other tests create and remove children under the system temp directory.
+    let sdk = DirectSdk::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
     let dependency = "package:stack_trace/fixture.dart";
     let run = || {
         sdk.command()
