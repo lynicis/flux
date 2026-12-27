@@ -31,7 +31,7 @@ pub(crate) struct WarmData {
 
 #[derive(Serialize, Deserialize)]
 struct WarmEntry {
-    /// Hash of the input snapshot and the graph it produced.
+    /// Hash of the input snapshot and cached payload.
     key: String,
     /// The finished `package_config.json` package list.
     packages: Vec<Entry>,
@@ -79,7 +79,14 @@ fn cache_file(warm_dir: &Path, project_dir: &Path) -> PathBuf {
     warm_dir.join(format!("{name}.json"))
 }
 
-fn cache_key(project_dir: &Path, sdk: &Sdk, inputs: &InputSnapshot, graph: &str) -> Result<String> {
+fn cache_key(
+    project_dir: &Path,
+    sdk: &Sdk,
+    inputs: &InputSnapshot,
+    graph: &str,
+    packages: &[Entry],
+    volatile: &[Volatile],
+) -> Result<String> {
     let cache = Cache::new(false)?;
     let dart = sdk.dart_version.to_string();
     let flutter = sdk.flutter_version.as_ref().map(ToString::to_string);
@@ -100,8 +107,8 @@ fn cache_key(project_dir: &Path, sdk: &Sdk, inputs: &InputSnapshot, graph: &str)
         hash.update(part);
         hash.update([0]);
     }
-    // Bind the serialized graph to its inputs so even well-formed but wrong
-    // graph contents are a cache miss without parsing them on every hit.
+    // Bind the whole payload to its inputs so partial entries also miss.
+    serde_json::to_writer(&mut hash, &(packages, volatile))?;
     hash.update(graph.as_bytes());
     Ok(format!("{:x}", hash.finalize()))
 }
@@ -123,7 +130,15 @@ pub(crate) fn lookup_in(
     let Ok(entry) = serde_json::from_slice::<WarmEntry>(&text) else {
         return Ok(None);
     };
-    if entry.key != cache_key(project_dir, sdk, &inputs, &entry.package_graph)?
+    if entry.key
+        != cache_key(
+            project_dir,
+            sdk,
+            &inputs,
+            &entry.package_graph,
+            &entry.packages,
+            &entry.volatile,
+        )?
         || !volatile_matches(&entry.volatile)
         || !packages_present(&entry.packages)
     {
@@ -173,7 +188,6 @@ pub(crate) fn record_in(
     if &current != inputs {
         return Ok(());
     }
-    let key = cache_key(project_dir, sdk, inputs, &package_graph)?;
 
     let mut volatile = Vec::new();
     for package in resolution.packages.values() {
@@ -189,6 +203,7 @@ pub(crate) fn record_in(
         volatile.push(entry);
     }
 
+    let key = cache_key(project_dir, sdk, inputs, &package_graph, &packages, &volatile)?;
     let entry = WarmEntry {
         key,
         packages,
@@ -284,13 +299,13 @@ mod tests {
         volatile: Vec<Volatile>,
     ) {
         let inputs = InputSnapshot::read(project_dir).unwrap();
-        let package_graph = r#"{"configVersion":1,"roots":["app"],"packages":[{"name":"app","version":"","dependencies":["pkg"]},{"name":"pkg","version":"1.0.0","dependencies":[]}]}"#.to_owned();
-        let key = cache_key(project_dir, sdk, &inputs, &package_graph).unwrap();
+        let graph = r#"{"configVersion":1,"roots":["app"],"packages":[{"name":"app","version":"","dependencies":["pkg"]},{"name":"pkg","version":"1.0.0","dependencies":[]}]}"#.to_owned();
+        let key = cache_key(project_dir, sdk, &inputs, &graph, &packages, &volatile).unwrap();
         let entry = WarmEntry {
             key,
             packages,
             volatile,
-            package_graph,
+            package_graph: graph,
         };
         std::fs::create_dir_all(warm).unwrap();
         cache::atomic_write(

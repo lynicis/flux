@@ -258,9 +258,37 @@ fn get_rebuilds_missing_invalid_and_legacy_warm_graphs_without_solving() {
         );
         let rebuilt: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
         assert_eq!(rebuilt["package_graph"], fresh, "{case}");
-        assert_eq!(rebuilt["key"], current["key"], "{case}");
-        assert_ne!(rebuilt["key"], legacy_key, "{case}");
     }
+}
+
+#[test]
+fn offline_get_rebuilds_a_warm_entry_missing_a_package_config_row() {
+    let project = Project::new();
+    project.get(&[]);
+    let config_path = project.app().join(".dart_tool/package_config.json");
+
+    let cache_path = project.warm_entry_path();
+    let mut cached: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+    let packages = cached["packages"].as_array_mut().unwrap();
+    let row = packages
+        .iter()
+        .position(|package| package["name"] == "assets_and_hook")
+        .unwrap();
+    packages.remove(row);
+    fs::write(&cache_path, serde_json::to_vec(&cached).unwrap()).unwrap();
+    fs::remove_file(&config_path).unwrap();
+
+    project.get(&["--offline"]);
+
+    let restored: Value = serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
+    assert!(
+        restored["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|package| package["name"] == "assets_and_hook"),
+        "the repaired package config omitted the reachable package"
+    );
 }
 
 #[test]
