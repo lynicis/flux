@@ -4,6 +4,9 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+#[path = "fixtures/flutter_runner/compile_errors.rs"]
+mod compile_errors;
+
 fn flux(root: &Path) -> Command {
     fs::create_dir_all(root.join("test")).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_flux"));

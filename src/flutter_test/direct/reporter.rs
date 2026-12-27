@@ -100,6 +100,17 @@ impl Reporter {
         self.progress(&summary);
     }
 
+    pub(super) fn compile_diagnostic(&self, message: &str) {
+        eprintln!("error: {message}");
+    }
+
+    pub(super) fn uncompiled(&self, path: &Path) {
+        let mut summary = self.summary.lock().unwrap_or_else(|e| e.into_inner());
+        summary.completed += 1;
+        summary.errors += 1;
+        println!("{}: suite error (failed to compile)", path.display());
+    }
+
     pub(super) fn summary(&self, elapsed: Duration, filtered: bool) -> i32 {
         let summary = self.summary.lock().unwrap_or_else(|e| e.into_inner());
         self.clear_progress();

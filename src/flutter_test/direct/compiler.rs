@@ -3,11 +3,90 @@ use super::{
     process::{self, Process},
 };
 use anyhow::{Context, Result, bail, ensure};
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
+use url::Url;
+
+#[derive(Debug)]
+pub(super) struct Diagnostics {
+    errors: usize,
+    text: String,
+}
+
+impl std::fmt::Display for Diagnostics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "frontend_server reported {} compilation error(s)\n{}",
+            self.errors, self.text
+        )
+    }
+}
+
+impl std::error::Error for Diagnostics {}
+
+impl Diagnostics {
+    pub(super) fn test_sources(&self, root: &Path) -> Option<BTreeSet<PathBuf>> {
+        let base = Url::from_directory_path(root).ok()?;
+        let test = root.join("test");
+        let mut sources = BTreeSet::new();
+        let mut lines = self.text.lines();
+        while let Some(line) = lines.next() {
+            if line.starts_with("Error:") {
+                return None;
+            }
+            let Some((mut location, message)) = line.split_once(": ") else {
+                continue;
+            };
+            if !["Error:", "Context:", "Warning:", "Info:"]
+                .iter()
+                .any(|level| message.starts_with(level))
+            {
+                continue;
+            }
+            // Source excerpts can themselves contain text resembling a diagnostic.
+            if lines.clone().nth(1).is_some_and(|line| {
+                let underline = line.trim();
+                !underline.is_empty() && underline.bytes().all(|byte| byte == b'^')
+            }) {
+                lines.next();
+                lines.next();
+            }
+            if !message.starts_with("Error:") {
+                continue;
+            }
+            // CFE prints the URI relative to its working directory where possible,
+            // including URI escapes for spaces. Strip line and column from the right.
+            for _ in 0..2 {
+                if let Some((path, position)) = location.rsplit_once(':')
+                    && !position.is_empty()
+                    && position.bytes().all(|byte| byte.is_ascii_digit())
+                {
+                    location = path;
+                }
+            }
+            let source = Path::new(location);
+            let path = if source.is_absolute() && !location.starts_with('/') {
+                // A native Windows absolute path has a drive prefix or a UNC host.
+                source.to_path_buf()
+            } else {
+                base.join(location).ok()?.to_file_path().ok()?
+            };
+            let path = match path.canonicalize() {
+                Ok(path) if path.starts_with(&test) => path,
+                Ok(_) => return None,
+                Err(_) if path.starts_with(base.to_file_path().ok()?.join("test")) => path,
+                Err(_) => return None,
+            };
+            sources.insert(path);
+        }
+        (!sources.is_empty()).then_some(sources)
+    }
+}
 
 pub(super) fn compile(
     sdk: &SdkArtifacts,
@@ -110,6 +189,7 @@ pub(super) fn compile(
         Ok(output)
     })();
     drop(commands);
+    // A diagnostic invalidates compiler state; reap it before returning to isolation.
     drop(child);
     parsed.with_context(|| {
         let stderr = fs::read_to_string(stderr_path).unwrap_or_default();
@@ -184,10 +264,13 @@ fn result(
             let errors: usize = errors
                 .parse()
                 .context("invalid frontend_server error count")?;
-            ensure!(
-                errors == 0,
-                "frontend_server reported {errors} compilation error(s)\n{diagnostics}"
-            );
+            if errors != 0 {
+                return Err(Diagnostics {
+                    errors,
+                    text: diagnostics,
+                }
+                .into());
+            }
             return Ok((PathBuf::from(path), found_entry));
         }
         let uri = line

@@ -1,4 +1,5 @@
 mod compiler;
+mod isolation;
 mod probe;
 mod process;
 mod reporter;
@@ -446,15 +447,34 @@ impl Direct {
             .context("creating private Flutter test workspace")
     }
 
-    pub(super) fn execute(self, verbose: bool) -> Result<()> {
+    pub(super) fn execute(mut self, verbose: bool) -> Result<()> {
         let start = Instant::now();
         if verbose {
             eprintln!("flux: direct Flutter execution (stateless)");
         }
         let workspace = self.workspace()?;
         let bundle = Bundle::create(workspace.path(), &self.sdk)?;
-        let kernel = self.compile_selection(&self.suites, workspace.path(), start)?;
-        self.run_suites(&self.suites, &kernel, &bundle, start, verbose)
+        let reporter = reporter::Reporter::new(self.request.expanded, self.suites.len());
+        let suites = std::mem::take(&mut self.suites);
+        let filtered = self.request.filters()?;
+        if let Some((suites, kernel)) =
+            self.compile_runnable(suites, workspace.path(), start, &reporter)?
+        {
+            self.run_suites(
+                &suites,
+                &kernel,
+                &bundle,
+                filtered.as_deref(),
+                &reporter,
+                verbose,
+            )?;
+        }
+        process::check(None)?;
+        let status = reporter.summary(start.elapsed(), filtered.is_some());
+        if status != 0 {
+            return Err(ScriptExit(status).into());
+        }
+        Ok(())
     }
 
     fn run_suites(
@@ -462,11 +482,10 @@ impl Direct {
         suites: &[Suite],
         kernel: &Path,
         bundle: &Bundle,
-        start: Instant,
+        filters: Option<&str>,
+        reporter: &reporter::Reporter,
         verbose: bool,
     ) -> Result<()> {
-        let filtered = self.request.filters()?;
-        let reporter = reporter::Reporter::new(self.request.expanded, suites.len());
         // The real launch is the point of no return: this function cannot delegate.
         scheduler::run(
             suites,
@@ -486,21 +505,15 @@ impl Direct {
                     packages: &self.packages,
                     suite: &suite.path,
                     app: &self.app,
-                    filters: filtered.as_deref(),
+                    filters,
                 }
-                .run(worker::Mode::Suite(&reporter, path), &mut cases);
+                .run(worker::Mode::Suite(reporter, path), &mut cases);
                 let elapsed = now.elapsed();
                 reporter.finish(path, elapsed, &cases, result.as_ref().err());
                 (result.is_ok() && cases.failed == 0 && cases.passed + cases.skipped != 0)
                     .then_some(elapsed)
             },
-        )?;
-        process::check(None)?;
-        let status = reporter.summary(start.elapsed(), filtered.is_some());
-        if status != 0 {
-            return Err(ScriptExit(status).into());
-        }
-        Ok(())
+        )
     }
 
     fn compile_selection(
