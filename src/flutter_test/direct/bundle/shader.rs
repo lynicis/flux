@@ -1,4 +1,4 @@
-use super::{SdkArtifacts, Unsupported, cache, metadata, process};
+use super::{SdkArtifacts, cache, process};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -14,6 +14,9 @@ const SKSL: &str = "--sksl";
 const TARGET: &str = "--runtime-stage-vulkan";
 const FORMAT: &str = "--iplr";
 const STAGE: &str = "--input-type=frag";
+
+const PROBE_SHADER: &str = "#version 460 core\nlayout(location = 0) out vec4 fragColor;\n\
+                           void main() { fragColor = vec4(1.0); }\n";
 
 pub(super) struct Shader {
     pub(super) compiler: Rc<Compiler>,
@@ -40,11 +43,16 @@ impl Shader {
             if seen.contains(&path) {
                 continue;
             }
-            let resolved = path
-                .canonicalize()
-                .with_context(|| format!("resolving shader input {}", path.display()))?;
-            let contents = fs::read(&path)
-                .with_context(|| format!("reading shader input {}", path.display()))?;
+            let snapshot = || -> io::Result<_> { Ok((path.canonicalize()?, fs::read(&path)?)) };
+            let (resolved, contents) = match snapshot() {
+                Ok(input) => input,
+                // impellerc may skip a candidate it cannot open and find a later one.
+                Err(_) if path != self.source => return Ok(None),
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("reading shader input {}", path.display()));
+                }
+            };
             hash_path(&mut hash, &path);
             hash_path(&mut hash, &resolved);
             hash.update(Sha256::digest(&contents));
@@ -100,38 +108,92 @@ pub(super) struct Compiler {
 }
 
 impl Compiler {
-    pub(super) fn new(root: &Path, sdk: &SdkArtifacts) -> Result<Self> {
+    pub(super) fn admit(root: &Path, sdk: &SdkArtifacts, refresh: bool, verbose: bool) -> Result<Self> {
+        let deadline = Instant::now() + Duration::from_secs(5);
         let host = sdk
             .tester
             .parent()
             .context("missing host artifacts directory")?;
-        let executable = host.join(if cfg!(windows) {
-            "impellerc.exe"
-        } else {
-            "impellerc"
-        });
-        let library = host.join("shader_lib");
-        if !metadata(&executable)?.is_some_and(|meta| meta.is_file())
-            || !metadata(&library)?.is_some_and(|meta| meta.is_dir())
-        {
-            return Err(
-                Unsupported("SDK shader compiler or include library is unavailable").into(),
-            );
-        }
-        let identity = compiler_identity(root, &executable, &library, &sdk.versions)?;
-        Ok(Self {
+        let executable = host
+            .join(format!("impellerc{}", std::env::consts::EXE_SUFFIX))
+            .canonicalize()
+            .context("locating SDK shader compiler")?;
+        let library = host
+            .join("shader_lib")
+            .canonicalize()
+            .context("locating SDK shader includes")?;
+        ensure!(
+            executable.starts_with(&sdk.root)
+                && executable.is_file()
+                && library.starts_with(&sdk.root)
+                && library.is_dir(),
+            "shader compiler and include library must be inside the selected SDK"
+        );
+        let identity = compiler_identity(root, &executable, &library, &sdk.versions, Some(deadline))?;
+        let compiler = Self {
             root: root.to_owned(),
             executable,
             library,
             versions: sdk.versions.clone(),
             identity,
-        })
+        };
+        compiler.probe(refresh, verbose, deadline)?;
+        Ok(compiler)
+    }
+
+    fn probe(&self, refresh: bool, verbose: bool, deadline: Instant) -> Result<()> {
+        let record = self.root.join(".dart_tool/flux_test/shader-probe");
+        let mut hash = Sha256::new();
+        hash.update(b"flux-shader-probe-1");
+        hash.update(self.identity);
+        hash.update(PROBE_SHADER);
+        let key: cache::Fingerprint = hash.finalize().into();
+        if !refresh
+            && File::open(&record).is_ok_and(|mut file| {
+                let mut previous = [0; 32];
+                file.read_exact(&mut previous).is_ok()
+                    && previous == key
+                    && file.read(&mut [0]).is_ok_and(|len| len == 0)
+            })
+        {
+            return Ok(());
+        }
+
+        let scratch = tempfile::tempdir()?;
+        let dir = scratch.path();
+        let source = dir.join("probe.frag");
+        fs::write(&source, PROBE_SHADER)?;
+        let mut command = self.command(&source, dir, dir, true)?;
+        let status = process::Process::spawn(command.stdout(Stdio::null()).stderr(Stdio::null()))?
+            .wait(deadline)?;
+        ensure!(
+            status.success(),
+            "impellerc rejected the tester shader probe ({status})"
+        );
+        validate_output(&dir.join("shader"), &source)?;
+        self.check_identity_until(Some(deadline))?;
+        if let Err(error) = crate::cache::atomic_write(&record, key)
+            && verbose
+        {
+            eprintln!("flux: could not cache Flutter shader probe: {error:#}");
+        }
+        Ok(())
     }
 
     pub(super) fn check_identity(&self) -> Result<()> {
+        self.check_identity_until(None)
+    }
+
+    fn check_identity_until(&self, deadline: Option<Instant>) -> Result<()> {
+        let identity = compiler_identity(
+            &self.root,
+            &self.executable,
+            &self.library,
+            &self.versions,
+            deadline,
+        )?;
         ensure!(
-            compiler_identity(&self.root, &self.executable, &self.library, &self.versions)?
-                == self.identity,
+            identity == self.identity,
             "SDK shader compiler changed during Test Bundle preparation"
         );
         Ok(())
@@ -166,25 +228,14 @@ impl Compiler {
             );
         }
         let output = scratch.path().join("shader");
-        let mut header = [0; 8];
-        File::open(&output)
-            .and_then(|mut file| file.read_exact(&mut header))
-            .with_context(|| {
-                format!("missing or incomplete compiled shader {}", source.display())
-            })?;
-        ensure!(
-            &header[4..] == b"IPLR",
-            "invalid compiled shader {}",
-            source.display()
-        );
+        validate_output(&output, source)?;
         fs::rename(output, destination)?;
         Ok(())
     }
 
-    fn run(&self, source: &Path, scratch: &Path, sksl: bool) -> Result<(ExitStatus, String)> {
+    fn command(&self, source: &Path, cwd: &Path, scratch: &Path, sksl: bool) -> Result<Command> {
         let output = scratch.join("shader");
         let spirv = scratch.join("shader.spirv");
-        let mut diagnostic = tempfile::tempfile_in(scratch)?;
         let args = [
             TARGET.into(),
             FORMAT.into(),
@@ -202,10 +253,13 @@ impl Compiler {
         if sksl {
             command.arg(SKSL);
         }
-        command
-            .current_dir(&self.root)
-            .args(&args)
-            .stdin(Stdio::null());
+        command.current_dir(cwd).args(&args).stdin(Stdio::null());
+        Ok(command)
+    }
+
+    fn run(&self, source: &Path, scratch: &Path, sksl: bool) -> Result<(ExitStatus, String)> {
+        let mut diagnostic = tempfile::tempfile_in(scratch)?;
+        let mut command = self.command(source, &self.root, scratch, sksl)?;
         let mut child = process::Process::spawn(
             command
                 .stdout(diagnostic.try_clone()?)
@@ -218,6 +272,19 @@ impl Compiler {
         diagnostic.read_to_end(&mut text)?;
         Ok((status, String::from_utf8_lossy(&text).into_owned()))
     }
+}
+
+fn validate_output(output: &Path, source: &Path) -> Result<()> {
+    let mut header = [0; 8];
+    File::open(output)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .with_context(|| format!("missing or incomplete compiled shader {}", source.display()))?;
+    ensure!(
+        &header[4..] == b"IPLR",
+        "invalid compiled shader {}",
+        source.display()
+    );
+    Ok(())
 }
 
 fn include_name(directive: &str) -> std::result::Result<Option<&Path>, ()> {
@@ -261,6 +328,7 @@ fn compiler_identity(
     executable: &Path,
     library: &Path,
     versions: &[PathBuf],
+    deadline: Option<Instant>,
 ) -> Result<cache::Fingerprint> {
     let mut hash = Sha256::new();
     hash.update(b"flux-impellerc-1");
@@ -270,9 +338,14 @@ fn compiler_identity(
     for path in [root, library, executable] {
         hash_path(&mut hash, path);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        hash.update(fs::metadata(executable)?.permissions().mode().to_le_bytes());
+    }
     for path in std::iter::once(executable).chain(versions.iter().map(PathBuf::as_path)) {
         hash.update(
-            cache::hash_file(path)
+            cache::hash_file_until(path, deadline)
                 .with_context(|| format!("fingerprinting SDK artifact {}", path.display()))?,
         );
     }

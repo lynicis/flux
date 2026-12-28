@@ -43,7 +43,7 @@ pub(super) struct Bundle {
 
 impl Bundle {
     pub(super) fn probe(dir: &Path, sdk: &SdkArtifacts) -> Result<Self> {
-        let outputs = Inventory::default().outputs(dir, sdk)?;
+        let outputs = Inventory::default().outputs(sdk, None)?;
         for (key, output) in outputs {
             let path = dir.join(key);
             fs::create_dir_all(path.parent().context("asset output has no parent")?)?;
@@ -69,7 +69,10 @@ impl Bundle {
         let scope = format!("{:x}", Sha256::digest(scope));
         let cache = root.join(".dart_tool/flux_test/bundles/assets").join(scope);
         cache::prepare(&cache, refresh, verbose, || {
-            Inventory::discover(root, sdk, closure, flavor)?.outputs(root, sdk)
+            let inventory = Inventory::discover(root, sdk, closure, flavor)?;
+            // Shader tool incompatibility must be known before any build hook can run.
+            let compiler = inventory.admit_shaders(root, sdk, refresh, verbose)?;
+            inventory.outputs(sdk, compiler)
         })
     }
 }
@@ -557,13 +560,29 @@ impl Inventory {
         }
     }
 
-    fn outputs(self, root: &Path, sdk: &SdkArtifacts) -> Result<BTreeMap<String, Output>> {
-        let compiler = self
-            .files
+    fn admit_shaders(
+        &self,
+        root: &Path,
+        sdk: &SdkArtifacts,
+        refresh: bool,
+        verbose: bool,
+    ) -> Result<Option<Rc<shader::Compiler>>> {
+        self.files
             .values()
             .any(|entry| entry.kind == Kind::Shader)
-            .then(|| shader::Compiler::new(root, sdk).map(Rc::new))
-            .transpose()?;
+            .then(|| {
+                shader::Compiler::admit(root, sdk, refresh, verbose)
+                    .context(Unsupported("SDK shader capability probe failed"))
+                    .map(Rc::new)
+            })
+            .transpose()
+    }
+
+    fn outputs(
+        self,
+        sdk: &SdkArtifacts,
+        compiler: Option<Rc<shader::Compiler>>,
+    ) -> Result<BTreeMap<String, Output>> {
         let mut outputs = BTreeMap::new();
         for (key, entry) in self.files {
             let output = match entry.kind {

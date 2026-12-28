@@ -142,7 +142,6 @@ fn main() {
 fn compile_shader(args: &[String]) {
     assert!(args.iter().any(|arg| arg == "--runtime-stage-vulkan"));
     assert!(args.iter().any(|arg| arg == "--input-type=frag"));
-    assert!(Path::new("pubspec.yaml").is_file());
     let option = |prefix: &str| {
         args.iter()
             .find_map(|arg| arg.strip_prefix(prefix))
@@ -159,7 +158,19 @@ fn compile_shader(args: &[String]) {
     assert_eq!(includes.len(), 2);
 
     let sksl = args.iter().any(|arg| arg == "--sksl");
-    let phase = if sksl { "shader-sksl" } else { "shader-vulkan" };
+    let probe = !Path::new("pubspec.yaml").exists();
+    let phase = if probe {
+        assert!(sksl);
+        assert_eq!(
+            src.parent().unwrap().canonicalize().unwrap(),
+            env::current_dir().unwrap().canonicalize().unwrap()
+        );
+        "shader-probe"
+    } else if sksl {
+        "shader-sksl"
+    } else {
+        "shader-vulkan"
+    };
     OpenOptions::new()
         .create(true)
         .append(true)
@@ -167,18 +178,36 @@ fn compile_shader(args: &[String]) {
         .unwrap()
         .write_all(format!("{phase}\n").as_bytes())
         .unwrap();
-    if let Ok(address) = env::var("FAKE_SHADER_BARRIER") {
-        hold_connection(&address, b'S');
+    let mode = env::var("FAKE_SHADER_MODE").unwrap_or_default();
+    if probe && mode == "stall-probe" {
+        std::thread::sleep(Duration::from_secs(8));
+    }
+    if mode == "reject-iplr" {
+        eprintln!("Unknown flag: --iplr");
+        std::process::exit(2);
     }
     let output = option("--sl=");
+    if mode == "bad-iplr" {
+        fs::write(output, "uncompiled GLSL").unwrap();
+        return;
+    }
+    if !probe
+        && let Ok(address) = env::var("FAKE_SHADER_BARRIER")
+    {
+        hold_connection(&address, b'S');
+    }
     fs::write(option("--spirv="), "compiler sidecar").unwrap();
-    let mode = env::var("FAKE_SHADER_MODE").unwrap_or_default();
-    if sksl && matches!(mode.as_str(), "retry" | "fail") {
+    let source = shader_source(fs::read_to_string(src).unwrap(), &includes);
+    if source.starts_with("#error") {
+        eprintln!("invalid project shader");
+        std::process::exit(3);
+    }
+    if !probe && sksl && matches!(mode.as_str(), "retry" | "fail") {
         fs::write(output, "partial shader").unwrap();
         eprintln!("first SkSL error");
         std::process::exit(2);
     }
-    if mode == "fail" {
+    if !probe && mode == "fail" {
         eprintln!("second Vulkan error");
         std::process::exit(3);
     }
@@ -188,12 +217,11 @@ fn compile_shader(args: &[String]) {
     } else {
         b"vulkan "
     });
-    bytes.extend(shader_source(src, &includes).bytes());
+    bytes.extend(source.bytes());
     fs::write(output, bytes).unwrap();
 }
 
-fn shader_source(path: &Path, includes: &[&Path]) -> String {
-    let source = fs::read_to_string(path).unwrap();
+fn shader_source(source: String, includes: &[&Path]) -> String {
     if let Some(name) = source
         .strip_prefix("#include <")
         .and_then(|rest| rest.split_once('>'))
@@ -201,10 +229,10 @@ fn shader_source(path: &Path, includes: &[&Path]) -> String {
     {
         let dependency = std::iter::once(Path::new("."))
             .chain(includes.iter().copied())
-            .map(|directory| directory.join(name))
-            .find(|path| path.is_file())
+            .filter_map(|directory| fs::read_to_string(directory.join(name)).ok())
+            .find(|text| !text.is_empty())
             .unwrap();
-        shader_source(&dependency, includes)
+        shader_source(dependency, includes)
     } else {
         source
     }

@@ -231,11 +231,15 @@ fn pinned(cache: &Path, dir: &Path) -> Result<Bundle> {
 }
 
 pub(super) fn hash_file(path: &Path) -> Result<Fingerprint> {
+    hash_file_until(path, None)
+}
+
+pub(super) fn hash_file_until(path: &Path, deadline: Option<Instant>) -> Result<Fingerprint> {
     let mut file = File::open(path)?;
     let mut sha = Sha256::new();
     let mut buf = [0; 64 * 1024];
     loop {
-        process::check(None)?;
+        process::check(deadline)?;
         let count = file.read(&mut buf)?;
         if count == 0 {
             break;
