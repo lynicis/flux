@@ -39,6 +39,12 @@ fn main() {
     };
     let record = env::var_os("FAKE_SDK_RECORD").unwrap();
     append_entry(Path::new(&record), format!("{phase}\n").as_bytes());
+    if let Some(pids) = env::var_os("FAKE_SDK_PROCESS_LOG") {
+        append_entry(
+            Path::new(&pids),
+            format!("{phase} {}\n", std::process::id()).as_bytes(),
+        );
+    }
     if phase == "suite-worker"
         && let Some(order) = env::var_os("FAKE_SDK_SUITE_ORDER")
     {

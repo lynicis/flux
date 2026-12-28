@@ -158,23 +158,7 @@ impl Identity {
             let image = PathBuf::from("/proc/self/exe");
             #[cfg(not(target_os = "linux"))]
             let image = std::env::current_exe()?;
-            let mut file = File::open(image)?;
-            let mut sha = Sha256::new(&SHA256);
-            let mut bytes = [0; 65536];
-            loop {
-                process::check(None)?;
-                let count = file.read(&mut bytes)?;
-                if count == 0 {
-                    break;
-                }
-                sha.update(&bytes[..count]);
-            }
-            let build = sha
-                .finish()
-                .as_ref()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>();
+            let build = build_identity(&image)?;
             let _ = BUILD.set(build.clone());
             build
         };
@@ -184,6 +168,26 @@ impl Identity {
             protocol: PROTOCOL,
         })
     }
+}
+
+fn build_identity(image: &Path) -> Result<String> {
+    let mut file = File::open(image)?;
+    let mut sha = Sha256::new(&SHA256);
+    let mut bytes = [0; 65536];
+    loop {
+        process::check(None)?;
+        let count = file.read(&mut bytes)?;
+        if count == 0 {
+            break;
+        }
+        sha.update(&bytes[..count]);
+    }
+    Ok(sha
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 fn project_id(root: &Path) -> String {
@@ -531,7 +535,13 @@ fn connect_or_spawn(root: &Path, id: u64, verbose: bool) -> Result<Channel> {
             }
         }
     }
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut child = spawn_daemon(&std::env::current_exe()?, root)?;
+    // Once spawned, the daemon can admit other clients before this handshake finishes.
+    wait_for_daemon(&mut child, &endpoint, &identity, id)
+}
+
+fn spawn_daemon(binary: &Path, root: &Path) -> Result<Child> {
+    let mut command = Command::new(binary);
     command
         .arg(COMMAND)
         .current_dir(root)
@@ -559,9 +569,7 @@ fn connect_or_spawn(root: &Path, id: u64, verbose: bool) -> Result<Channel> {
         command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
     process::check(None)?;
-    let mut child = command.spawn().context("starting Compiler Daemon")?;
-    // Once spawned, the daemon can admit other clients before this handshake finishes.
-    wait_for_daemon(&mut child, &endpoint, &identity, id)
+    command.spawn().context("starting Compiler Daemon")
 }
 
 fn wait_for_daemon(
@@ -1038,6 +1046,10 @@ impl Server<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "daemon/qualification.rs"]
+mod qualification;
 
 #[cfg(test)]
 mod tests {

@@ -11,8 +11,12 @@ mod compile_errors;
 mod daemon;
 #[path = "fixtures/flutter_runner/hooks.rs"]
 mod hooks;
+#[path = "fixtures/flutter_runner/oracle.rs"]
+mod oracle;
 #[path = "fixtures/flutter_runner/parity.rs"]
 mod parity;
+#[path = "fixtures/flutter_runner/qualification_hooks.rs"]
+mod release_hooks;
 use parity::Execution;
 
 fn flux(root: &Path) -> Command {

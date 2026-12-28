@@ -82,3 +82,83 @@ On controlled hosts collect at least **100 observations per operation per OS**. 
 Record combined peak and idle resident memory for the Compiler Daemon and `frontend_server`, including after 100 incremental edits and repeated selection changes. Confirmed leaks and orphaned processes block release. Memory totals remain advisory until representative measurements support a budget.
 
 Retain a machine-readable artifact and Markdown summary per release: Flux commit, Flutter/Dart versions, host OS, architecture and hardware, fixture revisions, selections, concurrency, execution modes, raw timings, medians, p95, speedups, parity results, fallback counts, lifecycle timings and memory. Publish only sanitized summaries of private workloads; omit private source, absolute paths and individual `garage-app` test details.
+
+## Run qualification
+
+Qualification is opt-in and does not enable direct execution for users. Work from a clean checkout of the candidate commit with the exact Flutter SDK on `PATH` and `FLUTTER_ROOT` set. Keep all results for that commit together, outside the tracked tree. A failed check or missing artifact blocks qualification; a green public report alone is not a release decision.
+
+### Public native jobs and smoke
+
+In Actions, choose **Flutter runner public release qualification** for the candidate revision. It reuses the PR correctness jobs on Linux, macOS and Windows: Flutter **3.50.4** (current) and **3.47.9** (previous) are the exact pins in the [official SDK archive](https://docs.flutter.dev/install/archive). It also runs 100 seeded lifetime races and the full public comparison on each OS. Public benchmark speeds are advisory. Download the `flutter-qualification-*` evidence directories; retain the raw references, process evidence and seeds as well as the report. Do not confuse the direct-only data-asset fixture with stock parity: the separate positive stock check must pass in a release run.
+
+To run a small public smoke locally, seed public dependencies once outside the timed copies, then run the real release-build CLI smoke:
+
+```sh
+export FLUX_DEV_FLUTTER_RUNNER=1
+export FLUX_QUALIFICATION_OUT="$(mktemp -d)"
+seed="$(mktemp -d)"
+cp tests/fixtures/flutter_runner/live_pubspec.yaml "$seed/pubspec.yaml"
+(cd "$seed" && flutter pub get)
+cargo test --locked --release --test test_benchmark flutter_runner_public_smoke -- --ignored --exact
+```
+
+`$FLUX_QUALIFICATION_OUT/smoke` is diagnostic evidence, not release evidence. On a dedicated native host, substitute `flutter_runner_public_qualification` for the full public comparison. To run the lifetime stress locally in a fresh evidence directory:
+
+```sh
+cargo test --locked --release --test flutter_test \
+  daemon::release_races::daemon_release_randomized -- --ignored --exact
+```
+
+Set `FLUX_QUALIFICATION_SEED` to the decimal `base_seed` from `races.json` to replay the seeded schedule. `FLUX_QUALIFICATION_RACE_SMOKE=1` runs one iteration per race family and is not a release result. On Windows set the same environment variables via `$env:NAME = 'value'` in PowerShell, create the evidence directory with `New-Item -ItemType Directory`, and run the Cargo commands on one line.
+
+### Controlled daemon evidence
+
+On **each** native OS, reserve a quiet host, seed the public dependencies as above and keep the same SDK, binary and evidence directory for these two checks. Do not run benchmarks, builds or other large workloads on that host during measurement.
+
+```sh
+export FLUX_QUALIFICATION_CONTROLLED=1
+cargo build --locked --release --bin flux
+export FLUX_QUALIFICATION_BIN="$PWD/target/release/flux"
+cargo test --locked --release --lib daemon_qualification_controlled_operations_and_memory -- --ignored
+cargo test --locked --release --lib daemon_qualification_real_idle_expiry -- --ignored
+```
+
+Use `target/release/flux.exe` on Windows, or the corresponding executable if Cargo's target directory is customized. The idle check actually waits ten minutes. It probes health and runs a disk hit before expiry; these must not extend the deadline. The operation timings exclude compilation and queues. The memory check retains sampled combined peak RSS, idle checkpoints, frontend turnovers and any surviving PIDs, with 100 transitive edits and 20 selection changes. `FLUX_QUALIFICATION_LIFECYCLE_SMOKE=1` scales the operation/memory check to two observations and two edits/selection changes; never submit it as qualification.
+
+Review the raw RSS timeline/checkpoints for sustained growth across repeated work; follow up with native profiling if the trend is unexplained. RSS totals are advisory, not a memory ceiling or proof of allocation leaks. A confirmed leak, a survivor or an unresolved trend blocks release. For a reviewed, passing run, save `memory-review.json` beside `lifecycle.json`:
+
+```json
+{
+  "os": "macos",
+  "lifecycle_sha256": "SHA-256 of the reviewed lifecycle.json file",
+  "reviewer": "reviewer's name",
+  "result": "no_confirmed_leak",
+  "notes": "Observation from the RSS checkpoints and any follow-up profiling"
+}
+```
+
+Use `linux`, `macos` or `windows` for `os`. Obtain the digest with `python -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' /path/to/lifecycle.json`. Keep reviewer notes and raw control logs with the local evidence.
+
+### Controlled private benchmark and release decision
+
+On the controlled reference host, cache the dependencies of `garage-app` revision `8bb755f7f1e` in the selected SDK's package cache. Seed from a disposable export if necessary, not by running package setup in the original checkout. Point `FLUX_QUALIFICATION_GARAGE_REPO` at the local Git repository and `FLUX_QUALIFICATION_GARAGE_EDITS` at a local JSON file. Set `FLUX_QUALIFICATION_OUT` to a new, access-restricted **local** directory, separate from hosted artifacts.
+
+The JSON has `suite` and `library` entries with the fields `path`, `before` and `after`. Use exact, complete lines (including indentation; no newline). `suite.path` is `test/ui/features/dashboard/widgets/vehicle_header_test.dart`; `library.path` is an actual transitively used Dart file under `lib/`. Each edit must yield different case names or outcomes in two independently passing Flutter JSON references. If existing case names do not depend on the library value, use the optional `prepare` list of the same three-field entries: insert a harmless revision constant into the transitively imported library (on one existing line), and interpolate it into an existing case title. Then alternate only that constant for the library edit and only one case-title line for the suite edit. The harness applies preparation to every disposable copy, before setup and timing. Keep all original cases and the real dashboard wait; do not replace a test with a revision sentinel.
+
+```sh
+export FLUX_QUALIFICATION_CONTROLLED=1
+export FLUX_QUALIFICATION_GARAGE_REPO=/path/to/local/garage-app
+export FLUX_QUALIFICATION_GARAGE_EDITS=/path/to/local/garage-edits.json
+cargo test --locked --release --test test_benchmark flutter_runner_garage_qualification -- --ignored --exact
+```
+
+Each pair uses separate disposable project copies; JSON references run outside those copies, and fresh cold copies have no project build output or resident compiler. The timed commands use normal reporters. The private gate checks warm-single, resident suite and library edits, and warm-full independently at default concurrency; equal-worker, cold and dashboard speeds are reported without thresholds. Parity and actual compiler mode are mandatory for every sample. Never upload the `private` directory or the edits file: raw reporter output and references may identify private cases.
+
+For the release decision, put the downloaded public artifact directories, the three native controlled evidence directories and the `private` benchmark directory under one access-restricted evidence root. Run:
+
+```sh
+python .github/scripts/flutter_runner_qualification.py validate /path/to/evidence \
+  --commit "$(git rev-parse HEAD)" --summary /path/to/release-report.md
+```
+
+The validator recomputes the gates from the samples, checks the native matrix and hardware/SDK identities, and writes Markdown plus sanitized JSON next to it. Exit zero in this **full** mode and `qualified: true` are required before changing the default. Publish only these sanitized summaries for the private workloads.

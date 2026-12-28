@@ -6,6 +6,9 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
+#[path = "release_races.rs"]
+mod release_races;
+
 fn clean(root: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_flux"))
         .arg("-C")

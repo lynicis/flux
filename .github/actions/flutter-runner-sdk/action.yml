@@ -1,0 +1,46 @@
+name: Flutter runner SDK setup
+description: Verify an exact stable SDK and seed the public fixture dependencies outside tests and timings.
+inputs:
+  flutter-version:
+    description: Exact stable Flutter SDK version
+    required: true
+  evidence:
+    description: Absolute new public evidence directory
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: subosito/flutter-action@v2
+      with:
+        channel: stable
+        flutter-version: ${{ inputs.flutter-version }}
+        cache: true
+        pub-cache: true
+    - if: runner.os == 'Windows'
+      uses: ilammy/msvc-dev-cmd@v1
+    - if: runner.os == 'Linux'
+      shell: bash
+      run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libglu1-mesa
+    - name: Verify pinned SDK and populate offline fixture dependencies
+      shell: pwsh
+      env:
+        PINNED_FLUTTER: ${{ inputs.flutter-version }}
+        QUALIFICATION_EVIDENCE: ${{ inputs.evidence }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $PSNativeCommandUseErrorActionPreference = $true
+        New-Item -ItemType Directory $env:QUALIFICATION_EVIDENCE | Out-Null
+        "FLUX_PARITY_ARTIFACT_DIR=$env:QUALIFICATION_EVIDENCE" >> $env:GITHUB_ENV
+        "FLUX_QUALIFICATION_OUT=$env:QUALIFICATION_EVIDENCE" >> $env:GITHUB_ENV
+        $version = flutter --version --machine | Out-String
+        $version | Set-Content (Join-Path $env:QUALIFICATION_EVIDENCE sdk.json) -Encoding utf8
+        $identity = ConvertFrom-Json $version
+        if ($identity.frameworkVersion -ne $env:PINNED_FLUTTER -or $identity.channel -ne 'stable') {
+          throw "Unexpected Flutter SDK: $version"
+        }
+        flutter precache
+        $seed = Join-Path $env:RUNNER_TEMP flutter-runner-pub
+        New-Item -ItemType Directory -Force $seed | Out-Null
+        Copy-Item tests/fixtures/flutter_runner/live_pubspec.yaml (Join-Path $seed pubspec.yaml)
+        Set-Location $seed
+        flutter pub get

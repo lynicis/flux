@@ -1,7 +1,5 @@
+use super::oracle::{oracle, oracle_defines};
 use super::*;
-use ::flux::{CaseName, flutter_option_takes_value};
-use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::Output;
 
@@ -198,64 +196,17 @@ pub(super) fn compare(
     let (direct, proof) = evidence(&mut flux, &file("flux.json"));
     fs::write(file("flux.stdout"), &direct.stdout).unwrap();
     fs::write(file("flux.stderr"), &direct.stderr).unwrap();
-    let values = defines.into_iter().chain(flavor.as_deref());
-    let expected = oracle(reference.path(), &reference_output.stdout, values);
     assert_eq!(
         direct.status.code(),
         reference_output.status.code(),
         "{label}: {direct:?}, oracle: {reference_output:?}"
     );
+    let values = defines.into_iter().chain(flavor.as_deref());
+    let expected = oracle(reference.path(), &reference_output.stdout, values);
     assert_execution(&proof, execution, direct.status.code().unwrap(), label);
-
-    let mut selected = strings(&proof["selected"], |entry| &entry["path"]);
-    selected.sort_unstable();
-    assert_eq!(
-        selected,
-        expected
-            .suites
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-        "{label}"
-    );
-
-    let mut uncompiled = strings(&proof["uncompiled"], |entry| entry);
-    uncompiled.sort_unstable();
-    assert_eq!(
-        uncompiled,
-        expected
-            .uncompiled
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-        "{label}"
-    );
-    let mut launches = strings(&proof["worker_launches"], |entry| entry);
-    launches.sort_unstable();
-    assert_eq!(
-        launches,
-        expected
-            .suites
-            .difference(&expected.uncompiled)
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-        "{label}: skipped or replayed Test Bootstrap"
-    );
-
-    let mut cases = proof["cases"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| {
-            (
-                row["suite"].as_str().unwrap().to_owned(),
-                CaseName::deserialize(&row["name"]).unwrap(),
-                row["outcome"].as_str().unwrap(),
-            )
-        })
-        .collect::<Vec<_>>();
-    cases.sort_unstable();
-    assert_eq!(cases, expected.cases, "{label}");
+    expected
+        .compare(&proof)
+        .unwrap_or_else(|error| panic!("{label}: {error:#}"));
     Compared {
         direct,
         proof,
@@ -359,166 +310,4 @@ fn copy_project(source: &Path, destination: &Path, root: &Path) {
             fs::copy(path, copy).unwrap();
         }
     }
-}
-
-fn strings(rows: &Value, field: impl Fn(&Value) -> &Value) -> Vec<&str> {
-    rows.as_array()
-        .unwrap()
-        .iter()
-        .map(|row| field(row).as_str().unwrap())
-        .collect()
-}
-
-fn oracle_defines<'a>(root: &Path, flutter: &'a Command) -> (Vec<&'a str>, Option<String>) {
-    let mut values = Vec::new();
-    let mut flavor = None;
-    let mut args = flutter.get_args().skip(4);
-    while let Some(arg) = args.next() {
-        let arg = arg.to_str().unwrap();
-        if arg == "--" {
-            break;
-        }
-        let (name, inline) = arg
-            .split_once('=')
-            .map_or((arg, None), |(name, value)| (name, Some(value)));
-        let mut value = || inline.or_else(|| args.next()?.to_str()).unwrap();
-        match name {
-            "--dart-define" => {
-                if let Some((_, value)) = value().split_once('=') {
-                    values.push(value);
-                }
-            }
-            "--flavor" => flavor = Some(value().to_owned()),
-            _ if inline.is_none() && flutter_option_takes_value(arg.as_ref()) => {
-                args.next();
-            }
-            _ => {}
-        }
-    }
-    let flavor = flavor.or_else(|| {
-        let manifest: Value =
-            serde_norway::from_reader(fs::File::open(root.join("pubspec.yaml")).unwrap()).unwrap();
-        manifest["flutter"]["default-flavor"]
-            .as_str()
-            .map(str::to_owned)
-    });
-    (values, flavor)
-}
-
-#[derive(Default)]
-struct Oracle {
-    suites: BTreeSet<String>,
-    uncompiled: BTreeSet<String>,
-    cases: Vec<(String, CaseName, &'static str)>,
-}
-
-fn oracle<'a>(root: &Path, stdout: &[u8], values: impl Iterator<Item = &'a str> + Clone) -> Oracle {
-    let root = root.canonicalize().unwrap();
-    let mut suites = BTreeMap::new();
-    let mut running = BTreeMap::new();
-    let mut suite_count = None;
-    let mut done = false;
-    let mut started = false;
-    let mut result = Oracle::default();
-    for line in std::str::from_utf8(stdout)
-        .unwrap()
-        .lines()
-        .filter(|line| !line.is_empty())
-    {
-        let event: Value =
-            serde_json::from_str(line).unwrap_or_else(|error| panic!("{error}: {line}"));
-        let id = |id: &Value| id.as_u64().unwrap();
-        match event["type"].as_str().unwrap() {
-            "start" => {
-                assert!(!started);
-                started = true;
-            }
-            "suite" => {
-                let row = &event["suite"];
-                let raw = row["path"].as_str().unwrap();
-                let path = if raw.starts_with("file://") {
-                    url::Url::parse(raw).unwrap().to_file_path().unwrap()
-                } else {
-                    root.join(raw)
-                };
-                let relative = path
-                    .canonicalize()
-                    .unwrap()
-                    .strip_prefix(&root)
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned();
-                let relative = if cfg!(windows) {
-                    relative.replace('\\', "/")
-                } else {
-                    relative
-                };
-                assert!(
-                    result.suites.insert(relative.clone()),
-                    "Flutter reported the same suite twice: {raw}"
-                );
-                assert!(
-                    suites
-                        .insert(id(&row["id"]), (relative, format!("loading {raw}")))
-                        .is_none()
-                );
-            }
-            "allSuites" => assert!(suite_count.replace(id(&event["count"])).is_none()),
-            "testStart" => {
-                let row = &event["test"];
-                let (path, load_name) = &suites[&id(&row["suiteID"])];
-                let name = row["name"].as_str().unwrap();
-                let loading = row["groupIDs"].as_array().unwrap().is_empty() && name == load_name;
-                assert!(
-                    running
-                        .insert(
-                            id(&row["id"]),
-                            (
-                                path.clone(),
-                                CaseName::normalize(name, values.clone()),
-                                loading
-                            ),
-                        )
-                        .is_none()
-                );
-            }
-            "testDone" => {
-                let (path, name, loading) = running
-                    .remove(&id(&event["testID"]))
-                    .expect("completion for unknown test");
-                let outcome = match (
-                    event["result"].as_str().unwrap(),
-                    event["skipped"].as_bool().unwrap(),
-                ) {
-                    ("success", false) => "passed",
-                    ("success", true) => "skipped",
-                    ("failure" | "error", false) => "failed",
-                    state => panic!("unknown Flutter test outcome: {state:?}"),
-                };
-                if loading {
-                    if outcome == "failed" {
-                        result.uncompiled.insert(path);
-                    }
-                } else if !event["hidden"].as_bool().unwrap() {
-                    result.cases.push((path, name, outcome));
-                }
-            }
-            "done" => {
-                assert!(!done);
-                done = true;
-            }
-            "group" | "error" | "print" | "debug" => {}
-            kind => panic!("unknown Flutter JSON event: {kind}"),
-        }
-    }
-    assert!(
-        started && done && running.is_empty() && suite_count == Some(suites.len() as u64),
-        "incomplete Flutter JSON reference"
-    );
-    // Flutter can charge a compiler restart to a neighboring loader that subsequently runs.
-    for (path, _, _) in &result.cases {
-        result.uncompiled.remove(path);
-    }
-    result.cases.sort_unstable();
-    result
 }
