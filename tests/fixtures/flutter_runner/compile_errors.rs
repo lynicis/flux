@@ -1,4 +1,4 @@
-use super::{DirectSdk, direct_live_command, direct_live_project, flux};
+use super::{DirectSdk, direct_live_command, direct_live_project, flux, parity};
 use std::fs;
 
 #[test]
@@ -88,14 +88,32 @@ fn direct_live_compile_error_in_one_suite_keeps_healthy_results() {
     .unwrap();
     write_healthy_suite(root);
 
-    let output = direct_live_command(root, &sdk)
-        .arg("test")
-        .output()
-        .unwrap();
+    let parity::Compared {
+        direct: output,
+        reference,
+        oracle,
+        ..
+    } = parity::compare(
+        root,
+        &sdk,
+        "compile-isolation",
+        &["test"],
+        "stateless",
+        |_, _| {},
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stock = String::from_utf8_lossy(&oracle.stderr);
+    let diagnostic = "Error: Method not found: 'missingSuiteSymbol'.";
     assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert!(stderr.contains("missingSuiteSymbol"), "{output:?}");
+    assert!(
+        stderr.contains(diagnostic) && stock.contains(diagnostic),
+        "{stderr}\n{stock}"
+    );
+    assert_eq!(
+        fs::read(reference.path().join("healthy")).unwrap(),
+        b"ran\n"
+    );
     assert!(
         stderr.contains("': Error: this is source text'"),
         "{output:?}"

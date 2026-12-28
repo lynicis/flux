@@ -1,5 +1,7 @@
 use super::{
-    SdkArtifacts, Suite, compiler, process,
+    SdkArtifacts, Suite, compiler,
+    evidence::Compiler,
+    process,
     source_paths::{changed_at, record_route},
 };
 use crate::flutter_test::lifecycle;
@@ -31,6 +33,7 @@ pub(super) struct Selection<'a> {
 }
 
 pub(super) struct Kernel {
+    pub source: Compiler,
     path: PathBuf,
     _pin: Option<File>,
 }
@@ -44,7 +47,13 @@ impl Kernel {
         self._pin.is_some()
     }
 
-    pub(super) fn take(root: &Path, workspace: &Path, path: PathBuf, cached: bool) -> Result<Self> {
+    pub(super) fn take(
+        root: &Path,
+        workspace: &Path,
+        path: PathBuf,
+        cached: bool,
+        source: Compiler,
+    ) -> Result<Self> {
         let state = lifecycle::state_dir(root);
         if cached {
             let dir = path.parent().context("missing cached kernel generation")?;
@@ -63,6 +72,7 @@ impl Kernel {
                 "missing cached kernel"
             );
             Ok(Self {
+                source,
                 path,
                 _pin: Some(pin),
             })
@@ -76,6 +86,7 @@ impl Kernel {
             let private = workspace.join("test.dill");
             fs::rename(path, &private)?;
             Ok(Self {
+                source,
                 path: private,
                 _pin: None,
             })
@@ -249,6 +260,7 @@ pub(super) fn prepare(
             }
             (
                 Kernel {
+                    source: Compiler::Stateless,
                     path: compiled.kernel,
                     _pin: None,
                 },
@@ -347,6 +359,7 @@ impl Cache<'_> {
             eprintln!("flux: Flutter kernel cache hit");
         }
         Ok(Some(Kernel {
+            source: Compiler::Disk,
             path,
             _pin: Some(pin),
         }))
@@ -450,6 +463,7 @@ impl Cache<'_> {
         }
         Ok((
             Kernel {
+                source: Compiler::Stateless,
                 path: dir.join("test.dill"),
                 _pin: Some(pin),
             },

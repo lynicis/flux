@@ -12,7 +12,7 @@ mod source_paths;
 mod websocket;
 mod worker;
 
-use super::launch::Gate;
+use super::{evidence, launch::Gate};
 use crate::{package_config, pubspec::Pubspec, scripts::ScriptExit};
 use anyhow::{Context, Result, ensure};
 use bundle::Bundle;
@@ -471,23 +471,47 @@ impl Direct {
             .context("creating private Flutter test workspace")
     }
 
+    pub(super) fn record_selection(&self, evidence: &evidence::Evidence) {
+        evidence.record(|report| {
+            report.selected = self
+                .suites
+                .iter()
+                .map(|suite| {
+                    let relative =
+                        |path: &Path| evidence::path(path.strip_prefix(&self.root).unwrap_or(path));
+                    evidence::Selection {
+                        path: relative(&suite.path),
+                        configuration: suite.config.as_deref().map(relative),
+                    }
+                })
+                .collect();
+        });
+    }
+
     pub(super) fn execute(
         mut self,
         no_cache: bool,
         no_daemon: bool,
         verbose: bool,
         launch: &Arc<Gate>,
+        evidence: &evidence::Evidence,
     ) -> Result<()> {
         let start = Instant::now();
         let workspace = self.workspace()?;
-        let reporter = reporter::Reporter::new(self.request.expanded, self.suites.len());
+        let reporter = reporter::Reporter::new(
+            self.request.expanded,
+            self.suites.len(),
+            evidence,
+            &self.request.defines,
+        );
         let suites = std::mem::take(&mut self.suites);
         let filtered = self.request.filters()?;
-        let mut driver = daemon::Driver::new(no_daemon);
+        let mut driver = daemon::Driver::new(no_daemon, evidence);
         let mut failures = isolation::CompileFailures::default();
         let prepared = process::prepare(
             launch,
             || {
+                let _phase = evidence.phase("compiler");
                 self.compile_runnable(
                     suites,
                     workspace.path(),
@@ -498,6 +522,7 @@ impl Direct {
                 )
             },
             || {
+                let _phase = evidence.phase("bundle");
                 Bundle::prepare(
                     &self.root,
                     &self.sdk,
@@ -505,6 +530,7 @@ impl Direct {
                     self.request.flavor.as_deref(),
                     no_cache,
                     verbose,
+                    evidence,
                 )
                 .context("preparing Flutter Test Bundle")
             },
@@ -520,6 +546,12 @@ impl Direct {
         let (compiled, bundle) = prepared?;
         failures.report(&reporter);
         if let Some((suites, kernel)) = compiled {
+            evidence.record(|report| report.compiler = Some(kernel.source));
+            evidence.cache(
+                "kernel_storage",
+                if kernel.cached() { "pinned" } else { "private" },
+            );
+            let _phase = evidence.phase("workers");
             self.run_suites(
                 (&suites, kernel.path()),
                 &bundle,

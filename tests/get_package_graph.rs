@@ -329,13 +329,17 @@ fn flux_test_loads_the_asset_and_native_hook_with_sdk_and_warm_metadata() {
         "#[unsafe(no_mangle)]\npub extern \"C\" fn graph_greeting() -> i32 { 42 }\n",
     )
     .unwrap();
-    succeeds(
-        Command::new("rustc")
-            .args(["--edition", "2024", "--crate-type", "cdylib"])
-            .arg(native_source)
-            .arg("-o")
-            .arg(package.join(format!("native{}", std::env::consts::DLL_SUFFIX))),
-    );
+    let mut rustc = Command::new("rustc");
+    rustc
+        .args(["--edition", "2024", "--crate-type", "cdylib"])
+        .arg(native_source)
+        .arg("-o")
+        .arg(package.join(format!("native{}", std::env::consts::DLL_SUFFIX)));
+    if cfg!(target_os = "macos") {
+        // The installer rewrites the dylib ID to its final absolute generation path.
+        rustc.arg("-Clink-arg=-Wl,-headerpad_max_install_names");
+    }
+    succeeds(&mut rustc);
 
     let run = |args: &[&str]| {
         succeeds(
@@ -383,7 +387,12 @@ fn flux_test_loads_the_asset_and_native_hook_with_sdk_and_warm_metadata() {
     assert_eq!(fs::read(&graph).unwrap(), installed);
     let restored = fs::read(&config).unwrap();
     let results = run(&[]);
-    assert!(results.contains("All tests passed!"), "{results}");
+    let expected = if option_env!("FLUX_DEV_FLUTTER_RUNNER") == Some("1") {
+        "3 passed, 0 failed, 0 skipped"
+    } else {
+        "All tests passed!"
+    };
+    assert!(results.contains(expected), "{results}");
     assert_eq!(fs::read(&graph).unwrap(), installed);
     assert_eq!(fs::read(&config).unwrap(), restored);
 }

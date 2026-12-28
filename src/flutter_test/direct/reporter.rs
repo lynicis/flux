@@ -1,3 +1,4 @@
+use super::evidence;
 use anyhow::Error;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
@@ -26,16 +27,25 @@ struct Summary {
     errors: usize,
 }
 
-pub(super) struct Reporter {
+pub(super) struct Reporter<'a> {
+    evidence: &'a evidence::Evidence,
+    defines: &'a [String],
     expanded: bool,
     redraw: bool,
     suites: usize,
     summary: Mutex<Summary>,
 }
 
-impl Reporter {
-    pub(super) fn new(expanded: bool, suites: usize) -> Self {
+impl<'a> Reporter<'a> {
+    pub(super) fn new(
+        expanded: bool,
+        suites: usize,
+        evidence: &'a evidence::Evidence,
+        defines: &'a [String],
+    ) -> Self {
         Self {
+            evidence,
+            defines,
             expanded,
             redraw: !expanded && io::stdout().is_terminal() && std::env::var_os("CI").is_none(),
             suites,
@@ -49,13 +59,35 @@ impl Reporter {
         self.progress(&summary);
     }
 
+    pub(super) fn launched(&self, path: &Path) {
+        self.evidence
+            .record(|report| report.worker_launches.push(evidence::path(path)));
+    }
+
     pub(super) fn case(&self, path: &Path, name: &str, outcome: Outcome) {
-        if self.expanded {
-            let status = match outcome {
-                Outcome::Passed => "passed",
-                Outcome::Failed => "failed",
-                Outcome::Skipped => "skipped",
+        let status = match outcome {
+            Outcome::Passed => "passed",
+            Outcome::Failed => "failed",
+            Outcome::Skipped => "skipped",
+        };
+        self.evidence.record(|report| {
+            // A suite can interpolate a define into its own case name.
+            let name = if self.defines.iter().any(|define| {
+                define
+                    .split_once('=')
+                    .is_some_and(|(_, value)| !value.is_empty() && name.contains(value))
+            }) {
+                "[redacted]".into()
+            } else {
+                name.to_owned()
             };
+            report.cases.push(evidence::Case {
+                suite: evidence::path(path),
+                name,
+                outcome: status,
+            });
+        });
+        if self.expanded {
             println!("{}: {name}: {status}", path.display());
         }
     }
@@ -105,6 +137,8 @@ impl Reporter {
     }
 
     pub(super) fn uncompiled(&self, path: &Path) {
+        self.evidence
+            .record(|report| report.uncompiled.push(evidence::path(path)));
         let mut summary = self.summary.lock().unwrap_or_else(|e| e.into_inner());
         summary.completed += 1;
         summary.errors += 1;

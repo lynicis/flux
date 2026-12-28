@@ -4,6 +4,7 @@ use super::{
     DirectSdk, KERNEL_DEPENDENCY_FIXTURES, accept_runner_barrier, direct_live_command,
     direct_live_project,
 };
+use serde_json::json;
 use std::{
     fs,
     io::Read,
@@ -508,6 +509,7 @@ fn direct_native_keeps_old_library_until_worker_exit() {
     let prior_bundle = manifest();
     let prior = installed_library(&prior_bundle);
 
+    super::assert_clean_refuses(&sdk.root);
     let refresh = command().arg("--no-cache").output().unwrap();
     assert!(refresh.status.success(), "{refresh:?}");
     let next = installed_library(&manifest());
@@ -721,8 +723,10 @@ fn direct_hooks_close_fallback_before_cancelling_daemon_compile() {
         hook.local_addr().unwrap().to_string(),
     )
     .unwrap();
+    let proof_path = sdk.record.with_extension("late.json");
     let child = sdk
         .command()
+        .env("FLUX_TEST_EVIDENCE", &proof_path)
         .env_remove("CI")
         .env(
             "FAKE_SDK_COMPILER_BARRIER",
@@ -764,6 +768,12 @@ fn direct_hooks_close_fallback_before_cancelling_daemon_compile() {
     assert!(!diagnostic.contains("recovering statelessly"));
     assert_eq!(entries, b"build\n");
     assert!(!launches.contains("suite-worker"));
+    assert_eq!(sdk.delegations(), 0);
+    let proof: serde_json::Value = serde_json::from_slice(&fs::read(proof_path).unwrap()).unwrap();
+    assert_eq!(proof["route"], "direct");
+    assert_eq!(proof["hook_launches"], json!(["example"]));
+    assert_eq!(proof["worker_launches"], json!([]));
+    assert_eq!(proof["recoveries"], 0);
 }
 
 #[test]
@@ -849,6 +859,7 @@ fn direct_hooks_delegate_if_sdk_cannot_compile_a_disposable_hook() {
     );
     assert!(!sdk.root.join(".dart_tool/hook-entries").exists());
     assert!(!sdk.launches().contains("suite-worker"));
+    assert_eq!(sdk.delegations(), 1);
 }
 
 #[test]
@@ -1136,7 +1147,6 @@ fn find_generated_data(path: &Path) -> Option<PathBuf> {
     None
 }
 
-#[cfg(unix)]
 #[test]
 #[ignore = "requires Flutter, cached hooks and code_assets, and the host C toolchain"]
 fn direct_live_native_loads_a_linked_source_built_batch() {
@@ -1153,12 +1163,13 @@ fn direct_live_native_loads_a_linked_source_built_batch() {
     fs::create_dir(root.join("hook")).unwrap();
     fs::write(
         root.join("support.c"),
-        "int flux_support(void) { return 40; }\n",
+        "#ifdef _WIN32\n__declspec(dllexport)\n#endif\nint flux_support(void) { return 40; }\n",
     )
     .unwrap();
     fs::write(
         root.join("answer.c"),
-        "int flux_support(void);\nint flux_answer(void) { return flux_support() + 2; }\n",
+        "#ifdef _WIN32\n__declspec(dllimport)\n#endif\nint flux_support(void);\n\
+         #ifdef _WIN32\n__declspec(dllexport)\n#endif\nint flux_answer(void) { return flux_support() + 2; }\n",
     )
     .unwrap();
     fs::write(
@@ -1169,17 +1180,27 @@ import 'package:code_assets/code_assets.dart';
 import 'package:hooks/hooks.dart';
 
 void main(List<String> args) async => build(args, (input, output) async {
+  File('build-entries').writeAsStringSync('entered\n', mode: FileMode.append, flush: true);
   final apple = Platform.isMacOS;
-  final suffix = apple ? 'dylib' : 'so';
+  final windows = Platform.isWindows;
+  final suffix = windows ? 'dll' : apple ? 'dylib' : 'so';
   final support = input.outputDirectory.resolve('libflux_support.$suffix');
   final answer = input.outputDirectory.resolve('libflux_answer.$suffix');
-  final cc = input.config.code.cCompiler?.compiler.toFilePath() ?? 'cc';
+  final supportImport = input.outputDirectory.resolve('support.lib').toFilePath();
+  final cc = input.config.code.cCompiler?.compiler.toFilePath() ?? (windows ? 'cl.exe' : 'cc');
   final sysroot = apple
       ? (Process.runSync('xcrun', ['--show-sdk-path', '--sdk', 'macosx']).stdout as String).trim()
       : null;
   Future<void> compile(String source, Uri destination, List<String> libraries) async {
     final filename = destination.pathSegments.last;
-    final result = await Process.run(cc, [
+    final result = await Process.run(cc, windows ? [
+      // The fixture uses no CRT, so the hook needn't inherit the user's LIB or INCLUDE.
+      '/nologo', '/LD', '/GS-', '/Zl', source,
+      '/Fo${input.outputDirectory.resolve('$source.obj').toFilePath()}',
+      '/Fe${destination.toFilePath()}',
+      '/link', '/NOENTRY', '/NODEFAULTLIB', ...libraries,
+      '/IMPLIB:${input.outputDirectory.resolve(source == 'support.c' ? 'support.lib' : 'answer.lib').toFilePath()}',
+    ] : [
       if (apple) ...[
         '-isysroot', sysroot!, '-mmacos-version-min=13',
         '-dynamiclib', '-Wl,-headerpad_max_install_names', '-Wl,-install_name,@rpath/$filename',
@@ -1195,7 +1216,7 @@ void main(List<String> args) async => build(args, (input, output) async {
     ));
   }
   await compile('support.c', support, []);
-  await compile('answer.c', answer, [support.toFilePath()]);
+  await compile('answer.c', answer, [windows ? supportImport : support.toFilePath()]);
 });
 "#,
     )
@@ -1228,21 +1249,30 @@ void main() {
 "#,
     )
     .unwrap();
-    let direct = direct_live_command(root, &sdk).output().unwrap();
-    assert_live_native_passed(&direct);
-    let reference = Command::new(sdk.join("bin/flutter"))
-        .current_dir(root)
-        .args(["test", "--no-pub", "test/widget_test.dart"])
-        .output()
-        .unwrap();
-    assert!(reference.status.success(), "{reference:?}");
+    let result = super::parity::compare(
+        root,
+        &sdk,
+        "native-linked",
+        &["test/widget_test.dart"],
+        "stateless",
+        |_, _| {},
+    );
+    assert_live_native_passed(&result.direct);
+    assert_eq!(result.proof["hook_launches"], json!(["example"]));
+    for project in [root, result.reference.path()] {
+        assert_eq!(
+            fs::read(project.join("build-entries")).unwrap(),
+            b"entered\n"
+        );
+    }
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires Flutter, cached sqlite3 3.9.3 and objective_c 9.6.4, and Xcode"]
 fn direct_live_native_loads_sqlite_and_rebuilds_added_objective_c_source() {
-    let (dir, sdk) = direct_live_project();
+    let _fixture = KERNEL_DEPENDENCY_FIXTURES.lock().unwrap();
+    let (dir, sdk) = super::direct_live_project_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
     let root = dir.path();
     let pubspec = root.join("pubspec.yaml");
     let spec = fs::read_to_string(&pubspec).unwrap().replace(
@@ -1321,39 +1351,56 @@ void main() {
 }
 "#,
     ).unwrap();
-    let first = direct_live_command(root, &sdk).output().unwrap();
-    assert_live_native_passed(&first);
+    let first = super::parity::compare(
+        root,
+        &sdk,
+        "native-sqlite-system",
+        &["test/widget_test.dart"],
+        "stateless",
+        |_, _| {},
+    );
+    assert_live_native_passed(&first.direct);
 
     fs::write(
         objective.join("src/flux_extra.m"),
         "#import <Foundation/Foundation.h>\nint flux_objc_value(void) { return [@23 intValue]; }\n",
     )
     .unwrap();
-    let updated = direct_live_command(root, &sdk).output().unwrap();
-    assert_live_native_passed(&updated);
+    let updated = super::parity::compare(
+        root,
+        &sdk,
+        "native-objc-edit",
+        &["test/widget_test.dart"],
+        "disk",
+        |_, _| {},
+    );
+    assert_live_native_passed(&updated.direct);
 
     fs::write(&pubspec, spec.replace("source: system", "source: process")).unwrap();
-    let process = direct_live_command(root, &sdk)
-        .env("FLUX_FIXTURE_SQLITE_PROCESS", "1")
-        .output()
-        .unwrap();
-    assert_live_native_passed(&process);
-    let reference = Command::new(sdk.join("bin/flutter"))
-        .current_dir(root)
-        .env("FLUX_FIXTURE_SQLITE_PROCESS", "1")
-        .args(["test", "--no-pub", "test/widget_test.dart"])
-        .output()
-        .unwrap();
-    assert!(reference.status.success(), "{reference:?}");
+    let process = super::parity::compare(
+        root,
+        &sdk,
+        "native-sqlite-process",
+        &["test/widget_test.dart"],
+        "stateless",
+        |flux, flutter| {
+            flux.env("FLUX_FIXTURE_SQLITE_PROCESS", "1");
+            flutter.env("FLUX_FIXTURE_SQLITE_PROCESS", "1");
+        },
+    );
+    assert_live_native_passed(&process.direct);
 }
 
-#[cfg(unix)]
 fn get_live_dependencies(root: &Path, sdk: &Path) {
-    let result = Command::new(sdk.join("bin/flutter"))
-        .current_dir(root)
-        .args(["pub", "get", "--offline"])
-        .output()
-        .unwrap();
+    let result = Command::new(sdk.join(if cfg!(windows) {
+        "bin/flutter.bat"
+    } else {
+        "bin/flutter"
+    }))
+    .current_dir(root)
+    .args(["pub", "get", "--offline"])
+    .output()
+    .unwrap();
     assert!(
         result.status.success(),
         "{result:?}\n{}",
@@ -1361,7 +1408,6 @@ fn get_live_dependencies(root: &Path, sdk: &Path) {
     );
 }
 
-#[cfg(unix)]
 fn assert_live_native_passed(output: &std::process::Output) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -1382,12 +1428,12 @@ import 'package:hooks/hooks.dart';
 import 'package:data_assets/data_assets.dart';
 
 void main(List<String> args) async => await build(args, (input, output) async {
+  Directory('.dart_tool').createSync();
+  File('.dart_tool/build-mark').writeAsStringSync('ran\n', mode: FileMode.append, flush: true);
   final file = File.fromUri(input.outputDirectory.resolve('route.txt'));
   file.writeAsStringSync('from dependency');
   output.assets.data.add(DataAsset(package: input.packageName, name: 'route.txt', file: file.uri),
     routing: const ToBuildHooks());
-  Directory('.dart_tool').createSync();
-  File('.dart_tool/build-mark').writeAsStringSync('ran\n', mode: FileMode.append);
 });
 "#;
 
@@ -1399,6 +1445,8 @@ import 'package:code_assets/code_assets.dart';
 import 'package:data_assets/data_assets.dart';
 
 void main(List<String> args) async => await build(args, (input, output) async {
+  Directory('.dart_tool').createSync();
+  File('.dart_tool/build-mark').writeAsStringSync('ran\n', mode: FileMode.append, flush: true);
   final wire = jsonDecode(File(args.single.substring('--config='.length)).readAsStringSync());
   final config = input.config;
   final arch = AbiName[Platform.version.split('"')[1]];
@@ -1416,8 +1464,6 @@ void main(List<String> args) async => await build(args, (input, output) async {
   final file = File.fromUri(input.outputDirectory.resolve('final.txt'));
   file.writeAsStringSync('$text + bundled');
   output.assets.data.add(DataAsset(package: input.packageName, name: 'generated/final%23data.txt', file: file.uri));
-  Directory('.dart_tool').createSync();
-  File('.dart_tool/build-mark').writeAsStringSync('ran\n', mode: FileMode.append);
 });
 
 const AbiName = {
@@ -1494,11 +1540,19 @@ void main() {
     )
     .unwrap();
 
-    let output = direct_live_command(root, &sdk)
-        .env("FLUX_TEST_HOOK_SECRET", "must not reach hook")
-        .output()
-        .unwrap();
+    // Stable Flutter does not request Dart data assets; this is a direct SDK check, not parity.
+    let scratch = tempfile::tempdir().unwrap();
+    let artifacts = std::env::var_os("FLUX_PARITY_ARTIFACT_DIR")
+        .map_or_else(|| scratch.path().to_owned(), PathBuf::from);
+    fs::create_dir_all(&artifacts).unwrap();
+    let (output, proof) = super::parity::evidence(
+        direct_live_command(root, &sdk).env("FLUX_TEST_HOOK_SECRET", "must not reach hook"),
+        &artifacts.join("hook-data-direct-only.flux.json"),
+    );
     assert!(output.status.success(), "{output:?}");
+    super::parity::assert_execution(&proof, "stateless", 0, "hook data (direct only)");
+    assert_eq!(proof["hook_launches"], json!(["z_route", "a_bundle"]));
+    assert_eq!(proof["worker_launches"], json!(["test/widget_test.dart"]));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("using flutter test"));
     for package in ["z_route", "a_bundle"] {
         assert_eq!(

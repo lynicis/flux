@@ -1,4 +1,4 @@
-use super::{Bundle, Output, hooks, native, process};
+use super::{Bundle, Evidence, Output, hooks, native, process};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -58,12 +58,22 @@ pub(super) fn prepare(
     cache: &Path,
     refresh: bool,
     verbose: bool,
+    evidence: &Evidence,
     discover: impl FnOnce() -> Result<(BTreeMap<String, Output>, hooks::Hooks, native::Installation)>,
 ) -> Result<Bundle> {
     let _writer = writer(cache)?;
     // Keep hooks pinned until their data has been copied, and native libraries until worker exit.
     let (outputs, _hooks, native) = discover()?;
-    let mut bundle = assemble(cache, refresh, verbose, &outputs)?;
+    let _phase = evidence.phase("assembly");
+    let mut bundle = assemble(cache, refresh, verbose, &outputs, evidence)?;
+    evidence.cache(
+        "bundle_storage",
+        if bundle._pin.is_some() {
+            "pinned"
+        } else {
+            "private"
+        },
+    );
     bundle.native = Some(native);
     Ok(bundle)
 }
@@ -73,6 +83,7 @@ fn assemble(
     refresh: bool,
     verbose: bool,
     outputs: &BTreeMap<String, Output>,
+    evidence: &Evidence,
 ) -> Result<Bundle> {
     let mut inputs = BTreeMap::new();
     for (key, output) in outputs {
@@ -95,6 +106,7 @@ fn assemble(
         && manifest.version == VERSION
     {
         let Some(files) = output_files(dir) else {
+            evidence.cache_miss("bundle", refresh);
             return rebuild(cache, outputs, inputs, None, &reusable, verbose);
         };
         let exact_tree = files.len() == inputs.len() && manifest.entries.len() == inputs.len();
@@ -117,10 +129,12 @@ fn assemble(
             if verbose {
                 eprintln!("flux: Flutter Test Bundle cache hit");
             }
+            evidence.cache("bundle", "hit");
             reap(cache);
             return Ok(bundle);
         }
     }
+    evidence.cache_miss("bundle", refresh);
     rebuild(
         cache,
         outputs,

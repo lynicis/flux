@@ -1,0 +1,105 @@
+name: Flutter runner correctness
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flutter-runner-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUX_DEV_FLUTTER_RUNNER: '1'
+  NO_PROXY: 127.0.0.1,localhost
+  FLUTTER_SUPPRESS_ANALYTICS: 'true'
+
+jobs:
+  hermetic:
+    name: Flutter runner hermetic (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: flutter-hermetic
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Deterministic SDK, launch, cache and lifecycle checks
+        run: cargo test --locked --test flutter_test -- direct_ daemon_ clean_refuses ctrl_c forwards_original flutter_option_values admits_root_dev rejects_stale_locations rejects_missing_graph --test-threads=1
+      - name: Idle daemon clock and protocol checks
+        run: cargo test --locked --lib flutter_test::direct::daemon::tests
+      - name: Graph repair checks
+        run: cargo test --locked --test get_package_graph -- get_ warm_get
+
+  live:
+    name: Flutter runner stable SDK (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    env:
+      FLUTTER_PR_VERSION: '3.50.4'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: flutter-live
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_PR_VERSION }}
+          cache: true
+          pub-cache: true
+      - if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libglu1-mesa
+      - name: Verify pinned SDK and populate offline fixture dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $artifacts = Join-Path $env:RUNNER_TEMP flutter-runner-evidence
+          New-Item -ItemType Directory -Force $artifacts | Out-Null
+          "FLUX_PARITY_ARTIFACT_DIR=$artifacts" >> $env:GITHUB_ENV
+          $version = flutter --version --machine | Out-String
+          $version | Set-Content (Join-Path $artifacts sdk.json)
+          $identity = ConvertFrom-Json $version
+          if ($identity.frameworkVersion -ne $env:FLUTTER_PR_VERSION -or $identity.channel -ne 'stable') {
+            throw "Unexpected Flutter SDK: $version"
+          }
+          flutter precache
+          $seed = Join-Path $env:RUNNER_TEMP flutter-runner-pub
+          New-Item -ItemType Directory -Force $seed | Out-Null
+          Copy-Item tests/fixtures/flutter_runner/live_pubspec.yaml (Join-Path $seed pubspec.yaml)
+          Set-Location $seed
+          flutter pub get
+      - name: Flutter JSON references and direct execution contracts
+        run: cargo test --locked --test flutter_test -- --ignored --test-threads=1 --skip direct_live_hooks_bundle_data direct_live_ daemon_live_
+      - name: SDK and warm-restored package graph
+        run: cargo test --locked --test get_package_graph flux_test_loads_the_asset_and_native_hook_with_sdk_and_warm_metadata -- --ignored --exact
+      - name: Hook data (direct SDK check only; stock stable parity unavailable)
+        run: cargo test --locked --test flutter_test hooks::direct_live_hooks_bundle_data_from_a_root_dev_dependency -- --ignored --exact
+      - name: Retain public fixture evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flutter-runner-evidence-${{ matrix.os }}
+          path: ${{ runner.temp }}/flutter-runner-evidence

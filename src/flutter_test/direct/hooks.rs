@@ -4,6 +4,7 @@ mod toolchain;
 use super::{
     SdkArtifacts,
     bundle::{Unsupported, cache, hook_data_key},
+    evidence::Evidence,
     process, source_paths,
 };
 use crate::package_config::{PackageGraph, TestPackages};
@@ -87,6 +88,7 @@ impl Hooks {
         admitted: &TestPackages,
         refresh: bool,
         verbose: bool,
+        evidence: &Evidence,
     ) -> Result<Self> {
         let mut has_hooks = false;
         for package in admitted.roots.values() {
@@ -96,6 +98,7 @@ impl Hooks {
             }
         }
         if !has_hooks {
+            evidence.cache("hooks", "not_required");
             return Ok(Self::default());
         }
         let tool = root.join(".dart_tool");
@@ -149,6 +152,7 @@ impl Hooks {
             if verbose {
                 eprintln!("flux: Flutter build hooks cache hit");
             }
+            evidence.cache("hooks", "hit");
             return Ok(Self {
                 data,
                 native,
@@ -157,6 +161,7 @@ impl Hooks {
             });
         }
 
+        evidence.cache_miss("hooks", refresh);
         let defines = user_defines(&pubspec_bytes)?;
         probe(sdk, &stage, &sdk_digest, refresh, &environment)?;
         let workspace = cache::generation(&stage)?;
@@ -232,12 +237,11 @@ impl Hooks {
                 .arg(option("--packages=", &package_config))
                 .arg(&kernel)
                 .arg(option("--config=", &input));
-            run(
-                &mut dart,
-                &dir,
-                deadline,
-                process::Process::spawn_build_hook,
-            )
+            run(&mut dart, &dir, deadline, |command| {
+                let child = process::Process::spawn_build_hook(command)?;
+                evidence.record(|report| report.hook_launches.push(hook.name.to_owned()));
+                Ok(child)
+            })
             .with_context(|| format!("running build hook for {}", hook.name))?;
             let result = read_output(&output, hook.name)?;
             validate_output(hook.name, &result, &mut data, &mut outputs)

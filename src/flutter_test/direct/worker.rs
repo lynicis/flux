@@ -32,7 +32,7 @@ pub(super) enum Mode<'a> {
         deadline: Instant,
         expected_case: &'a str,
     },
-    Suite(&'a Reporter, &'a Path, &'a Gate),
+    Suite(&'a Reporter<'a>, &'a Path, &'a Gate),
 }
 
 impl Mode<'_> {
@@ -87,6 +87,7 @@ impl Worker<'_> {
             .env("UNIT_TEST_ASSETS", &self.bundle.assets)
             .env("APP_NAME", self.app)
             .env_remove("FLUTTER_TEST_IMPELLER")
+            .env_remove("FLUX_TEST_EVIDENCE")
             .stdin(Stdio::null());
         #[cfg(windows)]
         if let Some(path) = self.bundle.worker_path()? {
@@ -103,7 +104,11 @@ impl Worker<'_> {
         let startup = probe_deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(15));
         let mut child = match mode {
             Mode::Probe { .. } => Process::spawn(&mut command)?,
-            Mode::Suite(_, _, launch) => Process::spawn_project(&mut command, launch)?,
+            Mode::Suite(reporter, path, launch) => {
+                let child = Process::spawn_project(&mut command, launch)?;
+                reporter.launched(path);
+                child
+            }
         };
         let stream = loop {
             process::check(Some(startup))?;

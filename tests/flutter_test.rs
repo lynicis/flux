@@ -10,6 +10,8 @@ mod compile_errors;
 mod daemon;
 #[path = "fixtures/flutter_runner/hooks.rs"]
 mod hooks;
+#[path = "fixtures/flutter_runner/parity.rs"]
+mod parity;
 
 fn flux(root: &Path) -> Command {
     fs::create_dir_all(root.join("test")).unwrap();
@@ -45,8 +47,8 @@ fn launcher(bin: &Path, unix: &str, windows: &str) {
 fn fake_flutter(bin: &Path) {
     launcher(
         bin,
-        "#!/bin/sh\n[ -f pubspec.yaml ] || exit 91\nprintf '%s\\n' \"$@\"\necho 'flutter output' >&2\nexit 7\n",
-        "@echo off\r\nif not exist pubspec.yaml exit /b 91\r\n:next\r\nif \"%~1\"==\"\" goto done\r\necho %~1\r\nshift\r\ngoto next\r\n:done\r\necho flutter output 1>&2\r\nexit /b 7\r\n",
+        "#!/bin/sh\n[ -f pubspec.yaml ] || exit 91\nif [ -n \"$FAKE_SDK_DELEGATION\" ]; then printf 'flutter\\n' >> \"$FAKE_SDK_DELEGATION\" || exit 92; fi\nprintf '%s\\n' \"$@\"\necho 'flutter output' >&2\nexit 7\n",
+        "@echo off\r\nif not exist pubspec.yaml exit /b 91\r\nif defined FAKE_SDK_DELEGATION echo flutter>>\"%FAKE_SDK_DELEGATION%\"\r\n:next\r\nif \"%~1\"==\"\" goto done\r\necho %~1\r\nshift\r\ngoto next\r\n:done\r\necho flutter output 1>&2\r\nexit /b 7\r\n",
     );
 }
 
@@ -199,15 +201,32 @@ fn direct_live_flutter_reports_failure_without_replaying_registration() {
         "import 'dart:io';\n\
          import 'package:flutter_test/flutter_test.dart';\n\
          void main() {\n\
-           File('registrations').writeAsStringSync('registered\\n', mode: FileMode.append);\n\
+           File('registrations').writeAsStringSync('registered\\n', mode: FileMode.append, flush: true);\n\
            test('Flux intentional failure', () => expect(1, 2));\n\
          }\n",
     )
     .unwrap();
 
-    let output = direct_live_command(root, &sdk).output().unwrap();
+    let parity::Compared {
+        direct: output,
+        reference,
+        oracle,
+        ..
+    } = parity::compare(
+        root,
+        &sdk,
+        "case-failure",
+        &["test/widget_test.dart"],
+        "stateless",
+        |_, _| {},
+    );
     let stderr = String::from_utf8_lossy(&output.stderr).replace('\\', "/");
     assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&oracle.stdout).contains("Expected: <2>"));
+    assert_eq!(
+        fs::read(reference.path().join("registrations")).unwrap(),
+        b"registered\n"
+    );
     assert!(
         stderr.contains("direct Flutter execution (stateless)"),
         "{output:?}"
@@ -244,7 +263,7 @@ fn direct_live_selection_uses_nearest_configs_defines_flavor_and_goldens() {
                 "import 'dart:async';\n\
                  import 'dart:io';\n\
                  Future<void> testExecutable(FutureOr<void> Function() main) async {{\n\
-                   File('config-{marker}').writeAsStringSync('$pid\\n', mode: FileMode.append);\n\
+                   File('config-{marker}').writeAsStringSync('$pid\\n', mode: FileMode.append, flush: true);\n\
                    await main();\n\
                  }}\n",
             ),
@@ -258,6 +277,9 @@ fn direct_live_selection_uses_nearest_configs_defines_flavor_and_goldens() {
                  import 'package:flutter/widgets.dart';\n\
                  import 'package:flutter_test/flutter_test.dart';\n\
                  void main() {{\n\
+                   File('register-{marker}').writeAsStringSync('registered\\n', mode: FileMode.append, flush: true);\n\
+                   test('duplicate case', () {{}});\n\
+                   test('duplicate case', () {{}});\n\
                    testWidgets('draw {marker}', (tester) async {{\n\
                      expect(const String.fromEnvironment('API_VALUE'), 'a,b=with spaces');\n\
                      expect(appFlavor, File('expected-flavor').readAsStringSync());\n\
@@ -270,45 +292,71 @@ fn direct_live_selection_uses_nearest_configs_defines_flavor_and_goldens() {
         .unwrap();
     }
 
-    for (flavor, args) in [
-        ("local", &["--update-goldens"][..]),
-        ("explicit", &["--flavor=explicit"][..]),
-    ] {
+    for (iteration, (flavor, option)) in [
+        ("local", "--update-goldens"),
+        ("explicit", "--flavor=explicit"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         fs::write(root.join("expected-flavor"), flavor).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_flux"));
-        let output = command
-            .env("FLUTTER_ROOT", &sdk)
-            .env("CI", "true")
-            .arg("-C")
-            .arg(root)
-            .args(["-v", "test", "--dart-define", "API_VALUE=a,b=with spaces"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.contains("direct Flutter execution"), "{stderr}");
-        assert!(!stderr.contains("a,b=with spaces"), "{stderr}");
-    }
-    let main = fs::read_to_string(root.join("config-top")).unwrap();
-    let nested = fs::read_to_string(root.join("config-nested")).unwrap();
-    assert_eq!(main.lines().count(), 2);
-    assert_eq!(nested.lines().count(), 2);
-    assert_ne!(
-        main.lines().next(),
-        nested.lines().next(),
-        "suites shared a process"
-    );
-    for folder in ["test", "test/nested"] {
-        let golden = fs::read(root.join(folder).join("goldens/image.png")).unwrap();
-        assert!(golden.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let result = parity::compare(
+            root,
+            &sdk,
+            flavor,
+            &[
+                "--dart-define",
+                "API_VALUE=a,b=with spaces",
+                option,
+                "test",
+                "test/nested",
+                "./test/golden_test.dart",
+            ],
+            "stateless",
+            |_, _| {},
+        );
+        assert!(result.direct.status.success(), "{:?}", result.direct);
+        assert_eq!(
+            result.proof["selected"],
+            json!([
+                {"path":"test/golden_test.dart", "configuration":"test/flutter_test_config.dart"},
+                {"path":"test/nested/golden_test.dart", "configuration":"test/nested/flutter_test_config.dart"},
+            ])
+        );
+        assert_eq!(result.proof["cases"].as_array().unwrap().len(), 6);
+        assert!(!result.proof.to_string().contains("a,b=with spaces"));
+        for project in [root, result.reference.path()] {
+            let main = fs::read_to_string(project.join("config-top")).unwrap();
+            let nested = fs::read_to_string(project.join("config-nested")).unwrap();
+            assert_eq!(main.lines().count(), iteration + 1);
+            assert_eq!(nested.lines().count(), iteration + 1);
+            assert_ne!(
+                main.lines().last(),
+                nested.lines().last(),
+                "suites shared a process"
+            );
+            let registrations = "registered\n".repeat(iteration + 1);
+            for marker in ["top", "nested"] {
+                assert_eq!(
+                    fs::read_to_string(project.join(format!("register-{marker}"))).unwrap(),
+                    registrations
+                );
+            }
+        }
+        for folder in ["test", "test/nested"] {
+            let key = Path::new(folder).join("goldens/image.png");
+            let golden = fs::read(root.join(&key)).unwrap();
+            assert!(golden.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert_eq!(golden, fs::read(result.reference.path().join(key)).unwrap());
+        }
     }
 }
 
 #[test]
 #[ignore = "requires the installed Flutter SDK and populated pub cache; build with FLUX_DEV_FLUTTER_RUNNER=1"]
 fn direct_live_filters_full_case_names_before_running_group_hooks() {
-    let (dir, sdk) = direct_live_project();
+    let _fixture = KERNEL_DEPENDENCY_FIXTURES.lock().unwrap();
+    let (dir, sdk) = direct_live_project_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
     let root = dir.path();
     fs::write(
         root.join("test/widget_test.dart"),
@@ -331,17 +379,24 @@ void main() {
 "#,
     )
     .unwrap();
-    let output = direct_live_command(root, &sdk)
-        .args([
-            "--reporter=expanded",
+    let output = parity::compare(
+        root,
+        &sdk,
+        "filters",
+        &[
+            "test/widget_test.dart",
             "--name",
             r"^vehicles (?=\[fleet\])",
-            "-n",
+            "--name",
             "car|skipped",
             "--plain-name=[fleet]",
-        ])
-        .output()
-        .unwrap();
+        ],
+        "stateless",
+        |direct, _| {
+            direct.arg("--reporter=expanded");
+        },
+    )
+    .direct;
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("vehicles [fleet] active car"), "{stdout}");
@@ -350,15 +405,25 @@ void main() {
     assert!(!stdout.contains("bicycle"), "{stdout}");
     assert!(!stdout.contains("unselected"), "{stdout}");
 
-    let skipped = direct_live_command(root, &sdk)
-        .args(["--plain-name", "skipped"])
-        .output()
-        .unwrap();
+    let skipped = parity::compare(
+        root,
+        &sdk,
+        "skipped",
+        &["test/widget_test.dart", "--plain-name", "skipped"],
+        "disk",
+        |_, _| {},
+    )
+    .direct;
     assert!(skipped.status.success(), "{skipped:?}");
-    let unmatched = direct_live_command(root, &sdk)
-        .args(["--plain-name", "no match"])
-        .output()
-        .unwrap();
+    let unmatched = parity::compare(
+        root,
+        &sdk,
+        "unmatched",
+        &["test/widget_test.dart", "--plain-name", "no match"],
+        "disk",
+        |_, _| {},
+    )
+    .direct;
     assert_eq!(unmatched.status.code(), Some(79), "{unmatched:?}");
     assert_eq!(
         fs::read_to_string(root.join("setup")).unwrap(),
@@ -373,7 +438,15 @@ fn direct_live_reports_no_cases_in_a_discovered_suite() {
     let root = dir.path();
     fs::write(root.join("test/widget_test.dart"), "void main() {}\n").unwrap();
 
-    let output = direct_live_command(root, &sdk).output().unwrap();
+    let output = parity::compare(
+        root,
+        &sdk,
+        "empty-case-suite",
+        &["test/widget_test.dart"],
+        "stateless",
+        |_, _| {},
+    )
+    .direct;
     assert_eq!(output.status.code(), Some(79), "{output:?}");
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("No tests were found."), "{stdout}");
@@ -706,23 +779,24 @@ void main() {
     let direct = root.join("direct");
     fs::create_dir(&stock).unwrap();
     fs::create_dir(&direct).unwrap();
-    let run = direct_live_command(root, &sdk)
-        .env("BUNDLE_CAPTURE", &direct)
-        .output()
-        .unwrap();
+    let run = parity::compare(
+        root,
+        &sdk,
+        "assets-default",
+        &["test/widget_test.dart"],
+        "stateless",
+        |flux, flutter| {
+            flux.env("BUNDLE_CAPTURE", &direct);
+            flutter.env("BUNDLE_CAPTURE", &stock);
+        },
+    )
+    .direct;
     assert!(run.status.success(), "{run:?}");
     assert!(
         String::from_utf8_lossy(&run.stderr).contains("direct Flutter execution (stateless)"),
         "{run:?}"
     );
     assert!(!root.join("build").exists());
-    let reference = Command::new(&flutter)
-        .current_dir(root)
-        .args(["test", "--no-pub", "test/widget_test.dart"])
-        .env("BUNDLE_CAPTURE", &stock)
-        .output()
-        .unwrap();
-    assert!(reference.status.success(), "{reference:?}");
     for key in ["AssetManifest.bin", "FontManifest.json"] {
         assert_eq!(
             fs::read(direct.join(key)).unwrap(),
@@ -745,29 +819,23 @@ void main() {
     assert!(text.ends_with("additional license text\n--------------------------------------------------------------------------------\npackage additional license"));
     assert!(!text.contains("base license"));
 
-    let blue = direct_live_command(root, &sdk)
-        .args(["--flavor", "blue"])
-        .env("BUNDLE_CAPTURE", &direct)
-        .output()
-        .unwrap();
+    let blue = parity::compare(
+        root,
+        &sdk,
+        "assets-explicit",
+        &["test/widget_test.dart", "--flavor", "blue"],
+        "stateless",
+        |flux, flutter| {
+            flux.env("BUNDLE_CAPTURE", &direct);
+            flutter.env("BUNDLE_CAPTURE", &stock);
+        },
+    )
+    .direct;
     assert!(blue.status.success(), "{blue:?}");
     assert!(
         String::from_utf8_lossy(&blue.stderr).contains("direct Flutter execution"),
         "{blue:?}"
     );
-    let reference = Command::new(&flutter)
-        .current_dir(root)
-        .args([
-            "test",
-            "--no-pub",
-            "test/widget_test.dart",
-            "--flavor",
-            "blue",
-        ])
-        .env("BUNDLE_CAPTURE", &stock)
-        .output()
-        .unwrap();
-    assert!(reference.status.success(), "{reference:?}");
     assert_eq!(
         fs::read(direct.join("AssetManifest.bin")).unwrap(),
         fs::read(stock.join("AssetManifest.bin")).unwrap()
@@ -782,7 +850,8 @@ const SHADER_SOURCE: &str = "#version 460 core\n\
 #[test]
 #[ignore = "requires the installed Flutter SDK and populated pub cache; build with FLUX_DEV_FLUTTER_RUNNER=1"]
 fn direct_live_shaders_match_flutter_at_framework_project_and_package_keys() {
-    let (dir, sdk) = direct_live_project();
+    let _fixture = KERNEL_DEPENDENCY_FIXTURES.lock().unwrap();
+    let (dir, sdk) = direct_live_project_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
     let root = dir.path();
     let stock = root.join("stock-shaders");
     let direct = root.join("direct-shaders");
@@ -876,29 +945,26 @@ void main() {
         .output()
         .unwrap();
     assert!(setup.status.success(), "{setup:?}");
-    let run_direct = || {
-        direct_live_command(root, &sdk)
-            .env("SHADER_CAPTURE", &direct)
-            .output()
-            .unwrap()
+    let compare = |name, compiler| {
+        parity::compare(
+            root,
+            &sdk,
+            name,
+            &["test/widget_test.dart"],
+            compiler,
+            |flux, flutter| {
+                flux.env("SHADER_CAPTURE", &direct);
+                flutter.env("SHADER_CAPTURE", &stock);
+            },
+        )
     };
-    let run = run_direct();
+    let run = compare("shaders-cold", "stateless").direct;
     assert!(run.status.success(), "{run:?}");
     assert!(
         String::from_utf8_lossy(&run.stderr).contains("direct Flutter execution"),
         "{run:?}"
     );
     assert!(!root.join("build/unit_test_assets").exists());
-    let run_stock = || {
-        let reference = Command::new(&flutter)
-            .current_dir(root)
-            .args(["test", "--no-pub", "test/widget_test.dart"])
-            .env("SHADER_CAPTURE", &stock)
-            .output()
-            .unwrap();
-        assert!(reference.status.success(), "{reference:?}");
-    };
-    run_stock();
     for index in ["0", "1", "2", "3"] {
         let bytes = fs::read(direct.join(index)).unwrap();
         assert_eq!(bytes.get(4..8), Some(b"IPLR".as_slice()));
@@ -908,20 +974,15 @@ void main() {
         );
     }
     let original = fs::read(direct.join("2")).unwrap();
-    let warm = run_direct();
-    assert!(warm.status.success(), "{warm:?}");
-    assert!(
-        String::from_utf8_lossy(&warm.stderr).contains("Flutter Test Bundle cache hit"),
-        "{warm:?}"
-    );
+    let warm = compare("shaders-warm", "disk");
+    assert!(warm.direct.status.success(), "{:?}", warm.direct);
+    assert_eq!(warm.proof["cache"]["bundle"], json!(["hit"]));
 
     fs::create_dir(root.join("includes")).unwrap();
     fs::write(root.join("includes/color.glsl"), "#define COLOR 0.50\n").unwrap();
-    let shadowed = run_direct();
+    // The independent Flutter workspace avoids its cached transitive includes.
+    let shadowed = compare("shaders-edited", "disk").direct;
     assert!(shadowed.status.success(), "{shadowed:?}");
-    // Flutter's incremental test bundle does not watch transitive shader includes.
-    fs::remove_dir_all(root.join("build/unit_test_assets")).unwrap();
-    run_stock();
     let updated = fs::read(direct.join("2")).unwrap();
     assert!(
         updated != original,
@@ -1112,6 +1173,10 @@ impl DirectSdk {
         command
             .env("FLUTTER_ROOT", &self.sdk)
             .env("FAKE_SDK_RECORD", &self.record)
+            .env(
+                "FAKE_SDK_DELEGATION",
+                self.record.with_extension("delegations"),
+            )
             .arg("test/widget_test.dart")
             .arg("-v");
         command
@@ -1129,6 +1194,31 @@ impl DirectSdk {
     fn launches(&self) -> String {
         fs::read_to_string(&self.record).unwrap_or_default()
     }
+
+    fn delegations(&self) -> usize {
+        match fs::read_to_string(self.record.with_extension("delegations")) {
+            Ok(log) => log.lines().count(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => panic!("reading Flutter delegation markers: {error}"),
+        }
+    }
+}
+
+fn assert_clean_refuses(root: &Path) {
+    let graph = root.join(".dart_tool/package_graph.json");
+    let before = fs::read(&graph).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_flux"))
+        .arg("-C")
+        .arg(root)
+        .args(["clean", "--all"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("active"),
+        "{result:?}"
+    );
+    assert_eq!(fs::read(graph).unwrap(), before);
 }
 
 #[test]
@@ -1627,6 +1717,7 @@ fn direct_bundle_and_kernel_prepare_concurrently_and_workers_wait_for_both() {
                 Some(name.as_str()) != generation.file_name().and_then(|name| name.to_str())
             })
     });
+    assert_clean_refuses(&sdk.root);
     let workers_before_kernel = sdk
         .launches()
         .lines()
@@ -2481,26 +2572,43 @@ fn daemon_live_executes_suite_and_transitive_edits_from_standalone_kernels() {
     };
     fs::write(&helper, "const answer = 'a';\n").unwrap();
     fs::write(&suite, suite_source('1')).unwrap();
-    let run = || {
-        direct_live_command(root, &sdk)
-            .env_remove("CI")
-            .env_remove("GITHUB_ACTIONS")
-            .env_remove("GITLAB_CI")
-            .env_remove("TF_BUILD")
-            .output()
-            .unwrap()
+    let run = |label, mode| {
+        parity::compare(
+            root,
+            &sdk,
+            label,
+            &["test/widget_test.dart"],
+            mode,
+            |flux, _| {
+                for key in ["CI", "GITHUB_ACTIONS", "GITLAB_CI", "TF_BUILD"] {
+                    flux.env_remove(key);
+                }
+            },
+        )
     };
 
-    let initial = run();
+    let initial = run("daemon-cold", "daemon_full");
+    assert_eq!(
+        fs::read(initial.reference.path().join("results")).unwrap(),
+        b"a1"
+    );
     fs::write(&suite, suite_source('2')).unwrap();
-    let edited_suite = run();
+    let edited_suite = run("daemon-suite-edit", "daemon_incremental");
+    assert_eq!(
+        fs::read(edited_suite.reference.path().join("results")).unwrap(),
+        b"a1a2"
+    );
     let mtime = fs::metadata(&helper).unwrap().modified().unwrap();
     fs::write(&helper, "const answer = 'b';\n").unwrap();
     fs::File::open(&helper)
         .unwrap()
         .set_modified(mtime)
         .unwrap();
-    let edited_library = run();
+    let edited_library = run("daemon-library-edit", "daemon_incremental");
+    assert_eq!(
+        fs::read(edited_library.reference.path().join("results")).unwrap(),
+        b"a1a2b2"
+    );
     let clean = Command::new(env!("CARGO_BIN_EXE_flux"))
         .arg("-C")
         .arg(root)
@@ -2508,17 +2616,8 @@ fn daemon_live_executes_suite_and_transitive_edits_from_standalone_kernels() {
         .output()
         .unwrap();
     assert!(clean.status.success(), "{clean:?}");
-    assert!(
-        initial.status.success()
-            && String::from_utf8_lossy(&initial.stderr).contains("Compiler Daemon built"),
-        "{initial:?}"
-    );
-    for result in [edited_suite, edited_library] {
-        assert!(
-            result.status.success()
-                && String::from_utf8_lossy(&result.stderr).contains("incrementally rebuilt"),
-            "{result:?}"
-        );
+    for result in [initial.direct, edited_suite.direct, edited_library.direct] {
+        assert!(result.status.success(), "{result:?}");
     }
     assert_eq!(fs::read_to_string(root.join("results")).unwrap(), "a1a2b2");
 }
@@ -2990,6 +3089,7 @@ fn direct_delegates_once_if_incremental_dependency_reporting_is_missing() {
         ["test", "--no-pub", "test/widget_test.dart",]
     );
     assert_eq!(fixture.launches(), "probe-compiler\n");
+    assert_eq!(fixture.delegations(), 1);
     assert!(
         !fixture
             .root
@@ -3046,12 +3146,15 @@ fn direct_worker_crash_never_delegates_after_launch() {
         return;
     }
     let fixture = DirectSdk::new();
-    let output = fixture
-        .command()
-        .env("FAKE_SDK_MODE", "crash-worker")
-        .output()
-        .unwrap();
+    let (output, proof) = parity::evidence(
+        fixture.command().env("FAKE_SDK_MODE", "crash-worker"),
+        &fixture.record.with_extension("crash.json"),
+    );
     assert_eq!(output.status.code(), Some(1), "{output:?}");
+    parity::assert_execution(&proof, "stateless", 1, "crash before first case");
+    assert_eq!(proof["cases"], json!([]));
+    assert_eq!(proof["worker_launches"], json!(["test/widget_test.dart"]));
+    assert_eq!(fixture.delegations(), 0);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("flutter_tester exited before connecting"),
@@ -3108,6 +3211,7 @@ fn direct_unsupported_request_and_forced_flutter_never_probe_the_sdk() {
         assert_eq!(stdout.lines().collect::<Vec<_>>(), expected);
     }
     assert!(fixture.launches().is_empty());
+    assert_eq!(fixture.delegations(), 4);
 }
 
 #[test]
@@ -3256,19 +3360,54 @@ fn direct_worker_descendant_does_not_outlive_flux() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn direct_ctrl_c_drains_the_probe_or_suite_before_clean_can_proceed() {
     use std::time::{Duration, Instant};
+    #[cfg(windows)]
+    use {
+        std::os::windows::{
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+            process::CommandExt,
+        },
+        windows_sys::Win32::{
+            Foundation::WAIT_OBJECT_0,
+            System::{
+                Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent},
+                Threading::{
+                    CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP, OpenProcess, PROCESS_SYNCHRONIZE,
+                    WaitForSingleObject,
+                },
+            },
+        },
+    };
 
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
     }
+    #[cfg(windows)]
+    if std::env::var_os("FLUX_FIXTURE_PRIVATE_CONSOLE").is_none() {
+        // An isolated console works even when the CI host has no attached terminal.
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "direct_ctrl_c_drains_the_probe_or_suite_before_clean_can_proceed",
+            ])
+            .env("FLUX_FIXTURE_PRIVATE_CONSOLE", "1")
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        return;
+    }
     for phase in ["stall-probe", "stall-worker"] {
         let fixture = DirectSdk::new();
-        let mut flux = fixture
-            .command()
+        let proof = fixture.record.with_extension("cancelled.json");
+        let mut command = fixture.command();
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        let mut flux = command
             .env("FAKE_SDK_MODE", phase)
+            .env("FLUX_TEST_EVIDENCE", &proof)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -3277,7 +3416,7 @@ fn direct_ctrl_c_drains_the_probe_or_suite_before_clean_can_proceed() {
         let deadline = Instant::now() + Duration::from_secs(5);
         let pid = loop {
             if let Ok(contents) = fs::read_to_string(&marker)
-                && let Ok(pid) = contents.parse::<libc::pid_t>()
+                && let Ok(pid) = contents.parse::<u32>()
             {
                 break pid;
             }
@@ -3298,22 +3437,50 @@ fn direct_ctrl_c_drains_the_probe_or_suite_before_clean_can_proceed() {
                 .output()
                 .unwrap()
         };
-        let blocked = clean();
+        assert_clean_refuses(&fixture.root);
+        #[cfg(unix)]
         // SAFETY: signal only the positive child PID just returned by spawn.
         assert_eq!(
             unsafe { libc::kill(flux.id() as libc::pid_t, libc::SIGINT) },
             0
         );
+        #[cfg(windows)]
+        let sdk_child = unsafe {
+            // Keep a handle to the child that entered the barrier, not a reusable PID.
+            let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            assert!(!handle.is_null());
+            let handle = OwnedHandle::from_raw_handle(handle);
+            assert_ne!(GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, flux.id()), 0);
+            handle
+        };
+        let retired = wait_runner_condition(|| flux.try_wait().unwrap().is_some());
+        if !retired {
+            flux.kill().unwrap();
+        }
         let stopped = flux.wait_with_output().unwrap();
-        assert!(!blocked.status.success(), "{blocked:?}");
+        assert!(retired, "interrupted Flux did not exit: {stopped:?}");
         assert_eq!(stopped.status.code(), Some(130), "{stopped:?}");
         assert!(!String::from_utf8_lossy(&stopped.stderr).contains("using flutter test"));
-        // SAFETY: signal zero checks existence without signalling the recorded SDK PID.
-        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        #[cfg(unix)]
+        {
+            // SAFETY: signal zero checks existence without signalling the recorded SDK PID.
+            assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+        }
+        #[cfg(windows)]
+        // SAFETY: the child process handle remains valid until its scope ends.
         assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH)
+            unsafe { WaitForSingleObject(sdk_child.as_raw_handle(), 0) },
+            WAIT_OBJECT_0
         );
+        let proof: Value = serde_json::from_slice(&fs::read(proof).unwrap()).unwrap();
+        assert_eq!(proof["exit_code"], 130);
+        assert_eq!(proof["recoveries"], 0);
+        assert_eq!(proof["cases"], json!([]));
+        assert_eq!(fixture.delegations(), 0);
         assert!(fixture.root.join(".dart_tool/package_config.json").exists());
         let cleaned = clean();
         assert!(cleaned.status.success(), "{cleaned:?}");

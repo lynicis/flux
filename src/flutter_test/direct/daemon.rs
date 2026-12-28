@@ -7,7 +7,11 @@ use unix as transport;
 #[cfg(windows)]
 use windows as transport;
 
-use super::{compiler, kernel_cache, process};
+use super::{
+    compiler,
+    evidence::{Compiler, Evidence},
+    kernel_cache, process,
+};
 use crate::flutter_test::lifecycle::{project_guard, state_dir};
 use anyhow::{Context, Result, bail, ensure};
 use kernel_cache::{CompilationLock, Kernel, Selection};
@@ -36,13 +40,14 @@ const START: &str = "daemon-startup.lock";
 const OWNER: &str = "daemon-owner.lock";
 const COMMAND: &str = "__flux_compiler_daemon_v1";
 
-pub(super) struct Driver {
+pub(super) struct Driver<'a> {
     pub(super) used: bool,
     enabled: bool,
+    evidence: &'a Evidence,
 }
 
-impl Driver {
-    pub(super) fn new(no_daemon: bool) -> Self {
+impl<'a> Driver<'a> {
+    pub(super) fn new(no_daemon: bool, evidence: &'a Evidence) -> Self {
         let ci = std::env::var_os("CI").is_some_and(|value| {
             let value = value.to_string_lossy();
             !value.is_empty()
@@ -56,6 +61,7 @@ impl Driver {
         Self {
             used: false,
             enabled: !no_daemon && !ci && !provider,
+            evidence,
         }
     }
 
@@ -66,6 +72,7 @@ impl Driver {
         mut selection: Selection<'_>,
     ) -> Result<Kernel> {
         if let Some(kernel) = kernel_cache::lookup(root, &selection)? {
+            self.evidence.cache("kernel", "hit");
             return Ok(kernel);
         }
         if self.enabled {
@@ -87,11 +94,17 @@ impl Driver {
             match result {
                 Ok((result, used)) => {
                     self.used |= used;
+                    if used {
+                        self.evidence.cache_miss("kernel", selection.refresh);
+                    } else {
+                        self.evidence.cache("kernel", "hit");
+                    }
                     return result;
                 }
                 Err(error) => {
                     process::check(None)?;
                     self.enabled = false;
+                    self.evidence.record(|report| report.recoveries += 1);
                     if selection.verbose {
                         eprintln!(
                             "flux: Compiler Daemon unavailable; recovering statelessly ({error:#})"
@@ -103,8 +116,9 @@ impl Driver {
         let lock = CompilationLock::open(root)?;
         let _compilation = lock.acquire()?;
         let packages = kernel_cache::packages(root);
-        Ok(
+        let prepared =
             kernel_cache::prepare(root, &selection, workspace, None, false, |bootstrap, _| {
+                self.evidence.cache_miss("kernel", selection.refresh);
                 compiler::compile(
                     &selection.sdk,
                     root,
@@ -117,9 +131,11 @@ impl Driver {
                         probe: false,
                     },
                 )
-            })?
-            .kernel,
-        )
+            })?;
+        if matches!(prepared.kernel.source, Compiler::Disk) {
+            self.evidence.cache("kernel", "hit");
+        }
+        Ok(prepared.kernel)
     }
 }
 
@@ -398,7 +414,12 @@ fn request(
         let reply = peer.client_receive(id, None, check)?;
         match reply {
             Reply::Built { path, cached, mode } => {
-                let kernel = Kernel::take(root, workspace, path, cached)?;
+                let source = match mode {
+                    CompileMode::Disk => Compiler::Disk,
+                    CompileMode::Full => Compiler::DaemonFull,
+                    CompileMode::Incremental => Compiler::DaemonIncremental,
+                };
+                let kernel = Kernel::take(root, workspace, path, cached, source)?;
                 peer.send(id, Request::Accept, Instant::now() + SHUTDOWN, check)?;
                 ensure!(
                     matches!(

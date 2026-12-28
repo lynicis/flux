@@ -1,4 +1,6 @@
-use super::{Bundle, Direct, compiler, hooks, process, worker, write_bootstrap};
+use super::{
+    Bundle, Direct, compiler, evidence::Evidence, hooks, process, worker, write_bootstrap,
+};
 use crate::{cache, pubspec::Pubspec};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -15,7 +17,12 @@ const CAPABILITIES: &str =
     "v5:incremental-deps,headless-empty-bundle,remote-listener-selection,retry,tester-abi";
 
 impl Direct {
-    pub(in crate::flutter_test) fn probe(&self, refresh: bool, verbose: bool) -> Result<()> {
+    pub(in crate::flutter_test) fn probe(
+        &self,
+        refresh: bool,
+        verbose: bool,
+        evidence: &Evidence,
+    ) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(25);
         let packages = ProbePackages::resolve(self)?;
         let identity = packages.identity(self, deadline)?;
@@ -31,8 +38,10 @@ impl Direct {
             if verbose {
                 eprintln!("flux: Flutter SDK probe cache hit");
             }
+            evidence.cache("sdk_probe", "hit");
             return Ok(());
         }
+        evidence.cache_miss("sdk_probe", refresh);
         let workspace = self.workspace()?;
         let dir = workspace.path();
         let config = dir.join("package_config.json");

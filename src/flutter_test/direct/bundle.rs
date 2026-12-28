@@ -2,7 +2,7 @@ pub(super) mod cache;
 mod native;
 mod shader;
 
-use super::{SdkArtifacts, hooks, process};
+use super::{SdkArtifacts, evidence::Evidence, hooks, process};
 use crate::package_config::{GraphPackage, PackageGraph, TestPackages};
 use anyhow::{Context, Result, ensure};
 use flate2::{Compression, write::GzEncoder};
@@ -86,18 +86,25 @@ impl Bundle {
         flavor: Option<&str>,
         refresh: bool,
         verbose: bool,
+        evidence: &Evidence,
     ) -> Result<Self> {
         let scope = serde_json::to_vec(&(&sdk.root, flavor))?;
         let scope = format!("{:x}", Sha256::digest(scope));
         let cache = root.join(".dart_tool/flux_test/bundles/assets").join(scope);
-        cache::prepare(&cache, refresh, verbose, || {
+        cache::prepare(&cache, refresh, verbose, evidence, || {
             let mut inventory = Inventory::discover(root, sdk, &packages.roots, flavor)?;
             // Shader tool incompatibility must be known before any build hook can run.
             let compiler = inventory.admit_shaders(root, sdk, refresh, verbose)?;
-            let hooks = hooks::Hooks::prepare(root, sdk, packages, refresh, verbose)?;
+            let hooks = {
+                let _phase = evidence.phase("hooks");
+                hooks::Hooks::prepare(root, sdk, packages, refresh, verbose, evidence)?
+            };
             inventory.add_hook_data(&hooks.data)?;
-            let native = native::prepare(root, sdk, &hooks.native, refresh, verbose)
-                .context("installing Flutter native assets")?;
+            let native = {
+                let _phase = evidence.phase("native");
+                native::prepare(root, sdk, &hooks.native, refresh, verbose, evidence)
+                    .context("installing Flutter native assets")?
+            };
             inventory
                 .outputs(sdk, compiler, Some(&native.manifest))
                 .map(|outputs| (outputs, hooks, native))

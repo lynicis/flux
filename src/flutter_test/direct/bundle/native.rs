@@ -1,7 +1,7 @@
 #[cfg(target_os = "macos")]
 mod apple;
 
-use super::{SdkArtifacts, cache, hooks, process};
+use super::{Evidence, SdkArtifacts, cache, hooks, process};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -155,6 +155,7 @@ pub(super) fn prepare(
     assets: &[hooks::Code],
     refresh: bool,
     verbose: bool,
+    evidence: &Evidence,
 ) -> Result<Installation> {
     let scope = Sha256::digest(serde_json::to_vec(&sdk.root)?);
     let stage = root
@@ -181,8 +182,10 @@ pub(super) fn prepare(
         if verbose {
             eprintln!("flux: Flutter native installation cache hit");
         }
+        evidence.cache("native", "hit");
         return Ok(installed);
     }
+    evidence.cache_miss("native", refresh);
 
     // Mach-O load commands contain these absolute paths; publish only the pointer.
     let generation = cache::generation(&stage)?;

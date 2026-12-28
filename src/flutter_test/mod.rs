@@ -3,6 +3,7 @@
 mod arguments;
 mod cancellation;
 mod direct;
+mod evidence;
 mod launch;
 pub(crate) mod lifecycle;
 
@@ -20,6 +21,26 @@ pub(crate) fn compiler_daemon() -> Result<()> {
 }
 
 pub(crate) fn run(root: &Path, args: &[OsString], verbose: bool) -> Result<()> {
+    let evidence = evidence::Evidence::open()?;
+    let result = run_with_evidence(root, args, verbose, &evidence);
+    if let Err(write_error) = evidence.write(&result) {
+        if result.is_ok() {
+            return Err(write_error);
+        }
+        eprintln!("flux: {write_error:#}");
+    }
+    result
+}
+
+fn run_with_evidence(
+    root: &Path,
+    args: &[OsString],
+    verbose: bool,
+    evidence: &evidence::Evidence,
+) -> Result<()> {
+    use evidence::Route;
+
+    let admission = evidence.phase("admission");
     let _guard = lifecycle::project_guard(root, false)?;
     let cancellation = cancellation::Cancellation::install().context("handling Ctrl+C")?;
     let packages = package_config::test_package_roots(root).map_err(|_| {
@@ -30,7 +51,10 @@ pub(crate) fn run(root: &Path, args: &[OsString], verbose: bool) -> Result<()> {
         .context("could not find Flutter; set FLUTTER_ROOT or add flutter to PATH")?;
     let flutter = std::path::absolute(&flutter).context("resolving Flutter launcher")?;
     let mut command = Command::new(&flutter);
-    command.current_dir(root).args(["test", "--no-pub"]);
+    command
+        .current_dir(root)
+        .args(["test", "--no-pub"])
+        .env_remove("FLUX_TEST_EVIDENCE");
     let mut forced = false;
     let mut no_cache = false;
     let mut no_daemon = false;
@@ -57,17 +81,27 @@ pub(crate) fn run(root: &Path, args: &[OsString], verbose: bool) -> Result<()> {
     let launch = Arc::new(launch::Gate::default());
     // Only explicitly opted-in developer builds include this route, regardless of optimization.
     let reason = if forced {
+        drop(admission);
         "--flutter requested".into()
     } else if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        drop(admission);
         "direct execution is not enabled".into()
     } else {
-        match direct::admit(root, &flutter, command.get_args().skip(2), packages) {
+        evidence.record(|report| report.route = Some(Route::Direct));
+        let admitted = direct::admit(root, &flutter, command.get_args().skip(2), packages);
+        drop(admission);
+        match admitted {
             Ok(run) => {
+                run.record_selection(evidence);
                 #[cfg(target_os = "linux")]
                 let _subreaper = cancellation::Subreaper::install()
                     .context("adopting orphaned Flutter SDK processes")?;
-                match run.probe(no_cache, verbose) {
-                    Ok(()) => match run.execute(no_cache, no_daemon, verbose, &launch) {
+                let probe = {
+                    let _phase = evidence.phase("probe");
+                    run.probe(no_cache, verbose, evidence)
+                };
+                match probe {
+                    Ok(()) => match run.execute(no_cache, no_daemon, verbose, &launch, evidence) {
                         Err(error) if error.is::<direct::UnsupportedBundle>() => {
                             cancellation::Cancellation::check()?;
                             format!("{error:#}")
@@ -95,6 +129,8 @@ pub(crate) fn run(root: &Path, args: &[OsString], verbose: bool) -> Result<()> {
         }
     };
     launch.delegate(&reason)?;
+    evidence.record(|report| report.route = Some(Route::FlutterFallback));
+    let _phase = evidence.phase("delegation");
     if verbose {
         eprintln!("flux: using flutter test --no-pub ({reason})");
     }

@@ -451,7 +451,18 @@ fn daemon_crash_gets_only_one_stateless_attempt_before_workers() {
     for (mode, succeeds) in [("crash-once", true), ("crash-always", false)] {
         let sdk = DirectSdk::new();
         fs::write(sdk.root.join("crash-compiler"), "").unwrap();
-        let output = resident(&sdk).env("FAKE_SDK_MODE", mode).output().unwrap();
+        let (output, proof) = super::parity::evidence(
+            resident(&sdk).env("FAKE_SDK_MODE", mode),
+            &sdk.record.with_extension("recovery.json"),
+        );
+        assert_eq!(proof["route"], "direct");
+        assert_eq!(proof["recoveries"], 1);
+        if succeeds {
+            assert_eq!(proof["compiler"], "stateless");
+        } else {
+            assert_eq!(proof["compiler"], serde_json::Value::Null);
+        }
+        assert_eq!(sdk.delegations(), 0);
         let idle_cleanup = clean(&sdk.root);
         assert!(idle_cleanup.status.success(), "{idle_cleanup:?}");
         assert_eq!(output.status.success(), succeeds, "{output:?}");

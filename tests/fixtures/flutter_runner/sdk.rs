@@ -38,13 +38,7 @@ fn main() {
         (false, false) => "suite-worker",
     };
     let record = env::var_os("FAKE_SDK_RECORD").unwrap();
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&record)
-        .unwrap()
-        .write_all(format!("{phase}\n").as_bytes())
-        .unwrap();
+    append_entry(Path::new(&record), format!("{phase}\n").as_bytes());
     if phase == "suite-worker"
         && let Some(order) = env::var_os("FAKE_SDK_SUITE_ORDER")
     {
@@ -313,13 +307,7 @@ fn hook_dart(args: &[String]) {
         return;
     }
     let controls = cwd.join(".dart_tool");
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(controls.join("hook-entries"))
-        .unwrap()
-        .write_all(b"build\n")
-        .unwrap();
+    append_entry(&controls.join("hook-entries"), b"build\n");
     let mode = fs::read_to_string(controls.join("hook-mode")).unwrap_or_default();
     if mode.starts_with("hold") {
         let address = fs::read_to_string(controls.join("hook-barrier")).unwrap();
@@ -390,6 +378,16 @@ fn hook_dart(args: &[String]) {
         ),
     )
     .unwrap();
+}
+
+fn append_entry(path: &Path, entry: &[u8]) {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    file.write_all(entry).unwrap();
+    file.sync_data().unwrap();
 }
 
 fn wait_for(path: &Path) {
@@ -650,6 +648,12 @@ fn tester(args: &[String], probe: bool, lose_protocol: bool, parallel: bool) {
         });
         let discovery = discovery.replace("fixture case", &format!("Flux SDK probe ABI {abi}"));
         send(&mut socket, 1, discovery.as_bytes());
+    } else if let Ok(name) = env::var("FAKE_SDK_CASE_NAME") {
+        send(
+            &mut socket,
+            1,
+            discovery.replace("fixture case", &name).as_bytes(),
+        );
     } else {
         send(&mut socket, 1, discovery.as_bytes());
     }
