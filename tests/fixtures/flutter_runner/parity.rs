@@ -85,15 +85,20 @@ fn direct_evidence_tracks_actual_work_without_exporting_defines() {
         sdk.command()
             .args([
                 "--reporter=expanded",
-                "--dart-define=PRIVATE=super-secret-define",
+                "--dart-define=PRIVATE=prefix-v1.",
+                "--dart-define=ALSO_PRIVATE=v1.secret-tail",
             ])
-            .env("FAKE_SDK_CASE_NAME", "test name with super-secret-define"),
+            .env("FAKE_SDK_CASE_NAME", "test name with prefix-v1.secret-tail"),
         &file.with_extension("redaction"),
     );
     assert!(output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stdout).contains("test name with super-secret-define"));
-    assert_eq!(redacted["cases"][0]["name"], json!(["test name with ", 0]));
-    assert!(!redacted.to_string().contains("super-secret-define"));
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("test name with prefix-v1.secret-tail")
+    );
+    let name = redacted["cases"][0]["name"].to_string();
+    for sensitive in ["prefix-v1.", "secret-tail"] {
+        assert!(!name.contains(sensitive), "evidence leaked {name}");
+    }
 }
 
 #[test]

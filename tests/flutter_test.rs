@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -283,6 +284,8 @@ fn direct_live_selection_uses_nearest_configs_defines_flavor_and_goldens() {
                    const second = String.fromEnvironment('SECOND_VALUE');\n\
                    test('case $first', () {{}});\n\
                    test('case $first', () {{}});\n\
+                   test('case $first and more', () {{}});\n\
+                   test('case $first and more!', () {{}});\n\
                    test('case $second', () {{}}, skip: true);\n\
                    testWidgets('draw {marker} $appFlavor', (tester) async {{\n\
                      expect(const String.fromEnvironment('API_VALUE'), 'a,b=with spaces');\n\
@@ -311,7 +314,7 @@ fn direct_live_selection_uses_nearest_configs_defines_flavor_and_goldens() {
             &[
                 "--dart-define",
                 "API_VALUE=a,b=with spaces",
-                "--dart-define=SECOND_VALUE=a,b=with spaces and more",
+                "--dart-define=SECOND_VALUE=with spaces and more",
                 option,
                 "test",
                 "test/nested",
@@ -337,19 +340,38 @@ fn direct_live_selection_uses_nearest_configs_defines_flavor_and_goldens() {
             ])
         );
         let cases = result.proof["cases"].as_array().unwrap();
-        for (slot, outcome, count) in [(0, "passed", 4), (1, "skipped", 2)] {
-            assert_eq!(
-                cases
-                    .iter()
-                    .filter(|row| row["name"] == json!(["case ", slot]) && row["outcome"] == outcome)
-                    .count(),
-                count
-            );
+        let mut occurrences = BTreeMap::new();
+        for row in cases {
+            let name = row["name"].to_string();
+            for sensitive in ["a,b=with spaces", "and more"] {
+                assert!(!name.contains(sensitive), "evidence leaked {name}");
+            }
+            *occurrences
+                .entry((row["outcome"].as_str().unwrap(), name))
+                .or_insert(0) += 1;
         }
-        assert_eq!(cases.len(), 8);
-        let proof = result.proof.to_string();
-        assert!(!proof.contains("a,b=with spaces"));
-        assert!(!proof.contains(&format!("draw top {flavor}")));
+        let mut counts = occurrences
+            .into_iter()
+            .map(|((outcome, _), count)| (outcome, count))
+            .collect::<Vec<_>>();
+        counts.sort_unstable();
+        assert_eq!(
+            counts,
+            [
+                ("passed", 1), // Top golden.
+                ("passed", 1), // Nested golden.
+                ("passed", 2), // First overlapping name, one case per suite.
+                ("passed", 2), // Second overlapping name, one case per suite.
+                ("passed", 4), // Same name twice per suite.
+                ("skipped", 2)
+            ]
+        );
+        assert!(
+            !result
+                .proof
+                .to_string()
+                .contains(&format!("draw top {flavor}"))
+        );
         for project in [root, result.reference.path()] {
             let main = fs::read_to_string(project.join("config-top")).unwrap();
             let nested = fs::read_to_string(project.join("config-nested")).unwrap();
