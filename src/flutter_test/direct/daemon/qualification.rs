@@ -212,7 +212,7 @@ impl Config {
     }
 }
 
-struct Running(Child);
+struct Running(DaemonChild);
 
 impl Running {
     fn settle(&mut self, deadline: Instant) -> Result<()> {

@@ -4,6 +4,7 @@ use super::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -154,6 +155,50 @@ pub(super) fn entry_uri(bootstrap: &Path) -> Result<Url> {
     Ok(Url::parse(&crate::package_config::file_uri(bootstrap)?)?)
 }
 
+fn snapshot_argument(path: &Path) -> Result<Cow<'_, Path>> {
+    let argument = snapshot_spelling(path);
+    if let Cow::Owned(converted) = &argument {
+        // Normal Win32 paths can resolve differently from verbatim paths.
+        ensure!(
+            converted
+                .canonicalize()
+                .context("resolving the Dart snapshot argument")?
+                == path.canonicalize().context("resolving the SDK snapshot")?,
+            "the Dart snapshot argument resolves to a different file than the SDK snapshot"
+        );
+    }
+    Ok(argument)
+}
+
+// The Dart VM rejects verbatim paths in its snapshot argument before the frontend starts.
+fn snapshot_spelling(path: &Path) -> Cow<'_, Path> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use std::path::{Component, Prefix};
+
+        let mut components = path.components();
+        if let Some(Component::Prefix(component)) = components.next() {
+            let rooted = matches!(components.next(), Some(Component::RootDir));
+            let (skip, prefix): (usize, &[u16]) = match component.kind() {
+                Prefix::VerbatimDisk(_) if rooted => (4, &[]),
+                Prefix::VerbatimUNC(server, share) if !server.is_empty() && !share.is_empty() => {
+                    (8, &[b'\\' as u16; 2])
+                }
+                _ => return Cow::Borrowed(path),
+            };
+            let wide: Vec<_> = prefix
+                .iter()
+                .copied()
+                .chain(path.as_os_str().encode_wide().skip(skip))
+                .collect();
+            return Cow::Owned(PathBuf::from(OsString::from_wide(&wide)));
+        }
+    }
+    Cow::Borrowed(path)
+}
+
 pub(super) struct Frontend {
     child: Option<Process>,
     commands: ChildStdin,
@@ -171,6 +216,7 @@ impl Frontend {
         defines: &[String],
         _daemon_locks: Option<[&File; 2]>,
     ) -> Result<Self> {
+        let snapshot = snapshot_argument(&sdk.snapshot)?;
         let kernel = workspace.join("bootstrap.dill");
         let incremental = workspace.join("bootstrap.dill.incremental.dill");
         let stdout_path = workspace.join("compiler.out");
@@ -179,7 +225,7 @@ impl Frontend {
         let mut command = Command::new(&sdk.runtime);
         command
             .current_dir(cwd)
-            .arg(&sdk.snapshot)
+            .arg(snapshot.as_os_str())
             .arg("--sdk-root")
             .arg(sdk.patched.join(""))
             .arg("--output-dill")
@@ -417,4 +463,59 @@ fn result(
         }
     }
     bail!("frontend_server truncated its result\n{diagnostics}")
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_argument_rejects_a_different_file_after_conversion() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let snapshot = root.join("frontend.snapshot");
+        let verbatim_only = root.join("frontend.snapshot.");
+        fs::write(&snapshot, b"regular").unwrap();
+        fs::write(&verbatim_only, b"verbatim only").unwrap();
+
+        let argument = snapshot_argument(&snapshot).unwrap();
+        assert_ne!(argument.as_os_str(), snapshot.as_os_str());
+        assert_eq!(argument.canonicalize().unwrap(), snapshot);
+        assert_eq!(
+            fs::read(snapshot_spelling(&verbatim_only)).unwrap(),
+            b"regular"
+        );
+        assert_eq!(fs::read(&verbatim_only).unwrap(), b"verbatim only");
+        assert!(snapshot_argument(&verbatim_only).is_err());
+    }
+
+    #[test]
+    fn snapshot_argument_removes_only_verbatim_drive_and_unc_prefixes() {
+        for (path, expected) in [
+            (
+                r"\\?\c:\Flutter SDK\éditions\frontend.snapshot",
+                r"c:\Flutter SDK\éditions\frontend.snapshot",
+            ),
+            (
+                r"\\?\UNC\server\共享\frontend.snapshot",
+                r"\\server\共享\frontend.snapshot",
+            ),
+            (r"C:\sdk\frontend.snapshot", r"C:\sdk\frontend.snapshot"),
+            (
+                r"\\server\sdk\frontend.snapshot",
+                r"\\server\sdk\frontend.snapshot",
+            ),
+            (
+                r"\\?\Volume{guid}\frontend.snapshot",
+                r"\\?\Volume{guid}\frontend.snapshot",
+            ),
+            (r"\\.\pipe\frontend", r"\\.\pipe\frontend"),
+            (r"\\?\UNC\server", r"\\?\UNC\server"),
+        ] {
+            assert_eq!(
+                snapshot_spelling(Path::new(path)).as_os_str(),
+                std::ffi::OsStr::new(expected),
+            );
+        }
+    }
 }

@@ -22,13 +22,18 @@ use std::cell::RefCell;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
+use std::process::Child as DaemonChild;
+#[cfg(any(unix, test))]
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, TryLockError as TryMutexError};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use transport::{Endpoint, Stream};
+#[cfg(windows)]
+use windows::DaemonChild;
 
 const CONNECT: Duration = Duration::from_millis(500);
 const READY: Duration = Duration::from_secs(3);
@@ -542,17 +547,18 @@ fn connect_or_spawn(root: &Path, id: u64, verbose: bool) -> Result<Channel> {
     wait_for_daemon(&mut child, &endpoint, &identity, id)
 }
 
-fn spawn_daemon(binary: &Path, root: &Path) -> Result<Child> {
-    let mut command = Command::new(binary);
-    command
-        .arg(COMMAND)
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+fn spawn_daemon(binary: &Path, root: &Path) -> Result<DaemonChild> {
+    process::check(None)?;
     #[cfg(unix)]
-    {
+    let child = {
         use std::os::unix::process::CommandExt;
+        let mut command = Command::new(binary);
+        command
+            .arg(COMMAND)
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         // SAFETY: setsid is async-signal-safe and detaches the daemon from the invoking terminal.
         unsafe {
             command.pre_exec(|| {
@@ -563,19 +569,15 @@ fn spawn_daemon(binary: &Path, root: &Path) -> Result<Child> {
                 }
             });
         }
-    }
+        command.spawn()
+    };
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
-        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-    }
-    process::check(None)?;
-    command.spawn().context("starting Compiler Daemon")
+    let child = windows::spawn(binary, root);
+    child.context("starting Compiler Daemon")
 }
 
 fn wait_for_daemon(
-    child: &mut Child,
+    child: &mut DaemonChild,
     endpoint: &Endpoint,
     identity: &Identity,
     id: u64,
@@ -1090,7 +1092,7 @@ mod tests {
         let _held = lock.acquire().unwrap();
         let identity = Identity::new(&root).unwrap();
         let endpoint = Endpoint::new(&identity.project).unwrap();
-        let mut daemon = Command::new(std::env::current_exe().unwrap())
+        let daemon = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 concat!(
@@ -1106,6 +1108,9 @@ mod tests {
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
+        #[cfg(windows)]
+        let daemon = DaemonChild::from(daemon);
+        let mut daemon = daemon;
         let result = (|| -> Result<()> {
             let id = 1;
             let mut peer = wait_for_daemon(&mut daemon, &endpoint, &identity, id)?;

@@ -1,11 +1,15 @@
 use std::ffi::c_void;
 use std::io::{self, Read, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::process::ExitStatusExt;
+use std::path::{Component, Path, Prefix};
+use std::process::ExitStatus;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_DATA, ERROR_PIPE_BUSY,
     ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ,
-    GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
@@ -16,15 +20,162 @@ use windows_sys::Win32::Security::{
     TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, READ_CONTROL,
-    ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, GetFullPathNameW, OPEN_EXISTING,
+    PIPE_ACCESS_DUPLEX, READ_CONTROL, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+    WriteFile,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
     PIPE_NOWAIT, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, SetNamedPipeHandleState,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{
+    CREATE_NEW_PROCESS_GROUP, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
+    GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, PROCESS_INFORMATION, STARTUPINFOW,
+    WaitForSingleObject,
+};
+#[cfg(test)]
+use windows_sys::Win32::System::Threading::{INFINITE, TerminateProcess};
+
+pub(super) struct DaemonChild {
+    process: OwnedHandle,
+    #[cfg(test)]
+    id: u32,
+}
+
+impl DaemonChild {
+    pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        if !self.wait_for_exit(0)? {
+            return Ok(None);
+        }
+        let mut code = 0;
+        // SAFETY: the process handle is live and the exit code output is writable.
+        if unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(ExitStatus::from_raw(code)))
+    }
+
+    fn wait_for_exit(&self, milliseconds: u32) -> io::Result<bool> {
+        // SAFETY: this owned process handle remains live for the wait.
+        match unsafe { WaitForSingleObject(self.process.as_raw_handle(), milliseconds) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn id(&self) -> u32 {
+        self.id
+    }
+
+    #[cfg(test)]
+    pub(super) fn kill(&mut self) -> io::Result<()> {
+        // SAFETY: this is a live process handle with terminate access.
+        if unsafe { TerminateProcess(self.process.as_raw_handle(), 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait(&mut self) -> io::Result<()> {
+        self.wait_for_exit(INFINITE).map(|_| ())
+    }
+}
+
+#[cfg(test)]
+impl From<std::process::Child> for DaemonChild {
+    fn from(child: std::process::Child) -> Self {
+        Self {
+            id: child.id(),
+            process: child.into(),
+        }
+    }
+}
+
+pub(super) fn spawn(binary: &Path, root: &Path) -> io::Result<DaemonChild> {
+    let application: Vec<_> = binary.as_os_str().encode_wide().chain([0]).collect();
+    let mut command_line: Vec<_> = "\""
+        .encode_utf16()
+        .chain(application[..application.len() - 1].iter().copied())
+        .chain("\" ".encode_utf16())
+        .chain(super::COMMAND.encode_utf16())
+        .chain([0])
+        .collect();
+    let mut directory: Vec<_> = root.as_os_str().encode_wide().chain([0]).collect();
+    let directory = process_directory(root, &mut directory);
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut info = PROCESS_INFORMATION::default();
+    // Redirecting stdio to NUL still lets Rust Command inherit the caller's pipe writers.
+    // SAFETY: the strings are NUL terminated, the command line is writable, and
+    // successful creation transfers ownership of both returned handles.
+    unsafe {
+        if CreateProcessW(
+            application.as_ptr(),
+            command_line.as_mut_ptr(),
+            null(),
+            null(),
+            0, // bInheritHandles
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT,
+            null(),
+            directory.as_ptr(),
+            &startup,
+            &mut info,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let _initial_thread = OwnedHandle::from_raw_handle(info.hThread);
+        Ok(DaemonChild {
+            process: OwnedHandle::from_raw_handle(info.hProcess),
+            #[cfg(test)]
+            id: info.dwProcessId,
+        })
+    }
+}
+
+fn process_directory<'a>(root: &Path, path: &'a mut [u16]) -> &'a [u16] {
+    let Some(Component::Prefix(prefix)) = root.components().next() else {
+        return path;
+    };
+    let (start, unc) = match prefix.kind() {
+        Prefix::VerbatimDisk(_) => (r"\\?\".len(), false),
+        Prefix::VerbatimUNC(..) => (r"\\?\UN".len(), true),
+        _ => return path,
+    };
+    if unc {
+        path[start] = u16::from(b'\\');
+    }
+    // Match Rust Command: Windows prefers a non-verbatim cwd, but only strip the prefix
+    // if Windows would resolve the resulting path without changing it.
+    let candidate = &path[start..];
+    let mut normalized = Vec::with_capacity(candidate.len());
+    // SAFETY: the candidate remains NUL terminated and the buffer has the specified capacity.
+    let count = unsafe {
+        GetFullPathNameW(
+            candidate.as_ptr(),
+            candidate.len() as u32,
+            normalized.as_mut_ptr(),
+            null_mut(),
+        )
+    };
+    if count as usize == candidate.len() - 1 {
+        // SAFETY: a successful call with room for the terminator initialized exactly this length.
+        unsafe { normalized.set_len(candidate.len()) };
+        if normalized == candidate {
+            return &path[start..];
+        }
+    }
+    if unc {
+        path[start] = u16::from(b'C');
+    }
+    path
+}
 
 pub(super) struct Endpoint {
     name: Vec<u16>,

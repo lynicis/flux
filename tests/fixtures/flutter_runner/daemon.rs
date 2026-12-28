@@ -28,6 +28,79 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+#[cfg(windows)]
+#[test]
+fn daemon_does_not_keep_the_clients_stdout_pipe_open() {
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let fixture = super::KERNEL_DEPENDENCY_FIXTURES.lock().unwrap();
+    let sdk = DirectSdk::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
+    let evidence = sdk.record.with_extension("evidence.json");
+    let log = sdk.record.with_extension("stderr");
+    let mut child = resident(&sdk)
+        .env("FLUX_TEST_EVIDENCE", &evidence)
+        .stdout(Stdio::piped())
+        .stderr(File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    // Waiting for the client process must not depend on reaching EOF.
+    let status = child.wait();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut pipe_error = None;
+    wait_runner_condition(|| {
+        let mut available = 0;
+        // SAFETY: the pipe handle is live, and only the available-byte output is requested.
+        let open = unsafe {
+            PeekNamedPipe(
+                stdout.as_raw_handle(),
+                null_mut(),
+                0,
+                null_mut(),
+                &mut available,
+                null_mut(),
+            )
+        };
+        pipe_error = if open == 0 {
+            Some(io::Error::last_os_error())
+        } else if available != 0 {
+            io::copy(
+                &mut stdout.by_ref().take(u64::from(available)),
+                &mut io::sink(),
+            )
+            .err()
+        } else {
+            None
+        };
+        pipe_error.is_some()
+    });
+    let cleanup = clean(&sdk.root);
+    let proof = File::open(evidence).map(serde_json::from_reader::<_, serde_json::Value>);
+    let error_log =
+        (!status.as_ref().is_ok_and(|status| status.success())).then(|| fs::read_to_string(log));
+    drop(sdk);
+    drop(fixture);
+    assert!(cleanup.status.success(), "{cleanup:?}");
+    assert!(
+        status.as_ref().is_ok_and(|status| status.success()),
+        "{status:?}: {error_log:?}"
+    );
+    let proof = proof.unwrap().unwrap();
+    assert_eq!(proof["route"], "direct");
+    assert_eq!(proof["compiler"], "daemon_full");
+    assert_eq!(
+        pipe_error.as_ref().and_then(io::Error::raw_os_error),
+        Some(ERROR_BROKEN_PIPE as i32),
+        "client stdout did not reach EOF before cleaning: {pipe_error:?}"
+    );
+}
+
 #[test]
 fn daemon_concurrent_startup_serializes_compilation_without_serializing_workers() {
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
