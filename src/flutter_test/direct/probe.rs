@@ -42,14 +42,25 @@ impl Direct {
         write_bootstrap(dir, &config, imports, body)?;
         fs::write(dir.join("probe_marker.dart"), "const probeReady = false;\n")?;
         let bundle = Bundle::probe(dir, &self.sdk)?;
-        let kernel = compiler::compile(&self.sdk, dir, dir, &config, &[], deadline, true)
-            .map_err(|_| anyhow::anyhow!("compiler did not complete the probe protocol"))?;
+        let compiled = compiler::compile(
+            &self.sdk,
+            dir,
+            compiler::Job {
+                bootstrap: &dir.join("bootstrap.dart"),
+                workspace: dir,
+                packages: &config,
+                defines: &[],
+                deadline,
+                probe: true,
+            },
+        )
+        .map_err(|_| anyhow::anyhow!("compiler did not complete the probe protocol"))?;
         let mut result = super::reporter::Results::default();
         worker::Worker {
             sdk: &self.sdk,
             cwd: dir,
             bundle: &bundle,
-            kernel: &kernel,
+            kernel: &compiled.kernel,
             packages: &config,
             suite: &dir.join("bootstrap.dart"),
             app: "flux_sdk_probe",

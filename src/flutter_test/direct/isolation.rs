@@ -1,4 +1,4 @@
-use super::{Direct, Suite, compiler, reporter::Reporter};
+use super::{Direct, Suite, compiler, kernel_cache::Kernel, reporter::Reporter};
 use anyhow::Result;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -28,16 +28,18 @@ impl Direct {
         &self,
         mut batch: Vec<Suite>,
         workspace: &Path,
-        start: Instant,
+        deadline: Instant,
+        refresh: bool,
+        verbose: bool,
         failures: &mut CompileFailures,
-    ) -> Result<Option<(Vec<Suite>, PathBuf)>> {
+    ) -> Result<Option<(Vec<Suite>, Kernel)>> {
         let mut suites = Vec::new();
         let mut pending = Vec::new();
         let mut attempt = None;
         let mut healthy_kernel = None;
         loop {
             let dir = attempt.as_ref().map_or(workspace, TempDir::path);
-            match self.compile_selection(&batch, dir, start) {
+            match self.compile_selection(&batch, dir, deadline, refresh, verbose) {
                 Ok(kernel) => {
                     if suites.is_empty() {
                         suites = batch;
@@ -99,7 +101,7 @@ impl Direct {
         // Keep one shared kernel even when healthy suites came from different halves.
         drop(attempt);
         let dir = tempfile::tempdir_in(workspace)?;
-        let kernel = self.compile_selection(&suites, dir.path(), start)?;
+        let kernel = self.compile_selection(&suites, dir.path(), deadline, refresh, verbose)?;
         let _ = dir.keep();
         Ok(Some((suites, kernel)))
     }
