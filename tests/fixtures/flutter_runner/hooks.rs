@@ -1277,10 +1277,10 @@ fn direct_live_native_loads_a_linked_source_built_batch() {
     let (dir, sdk) = direct_live_project();
     let root = dir.path();
     let pubspec = root.join("pubspec.yaml");
-    let spec = fs::read_to_string(&pubspec).unwrap().replace(
-        "dev_dependencies:",
-        "  hooks: 2.2.0\n  code_assets: 2.2.0\ndev_dependencies:",
-    );
+    let native = super::live::dependencies(&sdk, &["hooks", "code_assets"]);
+    let spec = fs::read_to_string(&pubspec)
+        .unwrap()
+        .replace("dev_dependencies:", &format!("{native}dev_dependencies:"));
     fs::write(pubspec, spec).unwrap();
     get_live_dependencies(root, &sdk);
 
@@ -1393,15 +1393,16 @@ void main() {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "requires Flutter, cached sqlite3 3.9.3 and objective_c 9.6.4, and Xcode"]
+#[ignore = "requires Flutter, cached sqlite3 and objective_c, and Xcode"]
 fn direct_live_native_loads_sqlite_and_rebuilds_added_objective_c_source() {
     let _fixture = KERNEL_DEPENDENCY_FIXTURES.lock().unwrap();
     let (dir, sdk) = super::direct_live_project_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
     let root = dir.path();
     let pubspec = root.join("pubspec.yaml");
+    let native = super::live::dependencies(&sdk, &["sqlite3", "objective_c"]);
     let spec = fs::read_to_string(&pubspec).unwrap().replace(
         "dev_dependencies:",
-        "  sqlite3: 3.9.3\n  objective_c: 9.6.4\n  ffi: any\ndev_dependencies:",
+        &format!("{native}  ffi: any\ndev_dependencies:"),
     ) + "\nhooks:\n  user_defines:\n    sqlite3:\n      source: system\n      name: /usr/lib/libsqlite3.dylib\n";
     fs::write(&pubspec, &spec).unwrap();
     get_live_dependencies(root, &sdk);
@@ -1552,7 +1553,6 @@ fn assert_live_native_passed(output: &std::process::Output) {
 }
 
 const PACKAGES: &str = "environment:\n  sdk: '>=3.4.0 <4.0.0'\n";
-const HOOK_DEPS: &str = "  hooks: 2.2.0\n  data_assets: 0.20.0\n  code_assets: 2.2.0\n";
 
 const ROUTED_HOOK: &str = r#"
 import 'dart:io';
@@ -1607,12 +1607,12 @@ const AbiName = {
 };
 "#;
 
-fn hook_package(root: &Path, name: &str, dependencies: &str, hook: &str) {
+fn hook_package(root: &Path, name: &str, pins: &str, dependencies: &str, hook: &str) {
     let package = root.join(name);
     fs::create_dir_all(package.join("hook")).unwrap();
     fs::write(
         package.join("pubspec.yaml"),
-        format!("name: {name}\n{PACKAGES}dependencies:\n{HOOK_DEPS}{dependencies}"),
+        format!("name: {name}\n{PACKAGES}dependencies:\n{pins}{dependencies}"),
     )
     .unwrap();
     fs::write(package.join("hook/build.dart"), hook).unwrap();
@@ -1624,7 +1624,7 @@ fn hook_package(root: &Path, name: &str, dependencies: &str, hook: &str) {
 }
 
 #[test]
-#[ignore = "requires installed Flutter and cached hooks 2.2.0, data_assets 0.20.0 and code_assets 2.2.0"]
+#[ignore = "requires installed Flutter and cached hooks, data_assets and code_assets"]
 fn direct_live_hooks_bundle_data_from_a_root_dev_dependency() {
     let (dir, sdk) = direct_live_project();
     let root = dir.path();
@@ -1635,20 +1635,22 @@ fn direct_live_hooks_bundle_data_from_a_root_dev_dependency() {
     let dart_enabled = if data_enabled { "true" } else { "false" };
     let unreachable_hook =
         "import 'dart:io'; void main() { File('build-mark').writeAsStringSync('ran'); exit(92); }";
-    hook_package(root, "negative", "", unreachable_hook);
-    hook_package(root, "z_route", "", ROUTED_HOOK);
+    let pins = super::live::dependencies(&sdk, &["hooks", "data_assets", "code_assets"]);
+    hook_package(root, "negative", &pins, "", unreachable_hook);
+    hook_package(root, "z_route", &pins, "", ROUTED_HOOK);
     hook_package(
         root,
         "a_bundle",
+        &pins,
         "  z_route:\n    path: ../z_route\ndev_dependencies:\n  negative:\n    path: ../negative\n",
         &CONSUMING_HOOK.replace("__DATA_ENABLED__", dart_enabled),
     );
-    let spec = format!(
-        "name: example\n{PACKAGES}dependencies:\n  flutter:\n    sdk: flutter\n\
-         dev_dependencies:\n  flutter_test:\n    sdk: flutter\n  a_bundle:\n    path: a_bundle\n\
-         hooks:\n  user_defines:\n    a_bundle:\n      tag: fixture tag\nflutter: {{}}\n"
-    );
-    fs::write(root.join("pubspec.yaml"), spec).unwrap();
+    let manifest = root.join("pubspec.yaml");
+    let spec = fs::read_to_string(&manifest).unwrap().replace(
+        "dev_dependencies:\n",
+        "dev_dependencies:\n  a_bundle:\n    path: a_bundle\n",
+    ) + "hooks:\n  user_defines:\n    a_bundle:\n      tag: fixture tag\n";
+    fs::write(manifest, spec).unwrap();
     let get = Command::new(sdk.join(if cfg!(windows) {
         "bin/flutter.bat"
     } else {

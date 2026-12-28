@@ -41,6 +41,8 @@ runs:
         flutter precache
         $seed = Join-Path $env:RUNNER_TEMP flutter-runner-pub
         New-Item -ItemType Directory -Force $seed | Out-Null
-        Copy-Item tests/fixtures/flutter_runner/live_pubspec.yaml (Join-Path $seed pubspec.yaml)
+        $manifest = "tests/fixtures/flutter_runner/live_pubspec-$env:PINNED_FLUTTER.yaml"
+        if (-not (Test-Path $manifest)) { $manifest = 'tests/fixtures/flutter_runner/live_pubspec.yaml' }
+        Copy-Item $manifest (Join-Path $seed pubspec.yaml)
         Set-Location $seed
         flutter pub get

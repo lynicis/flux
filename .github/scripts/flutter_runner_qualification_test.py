@@ -30,6 +30,67 @@ class ReleaseValidator(unittest.TestCase):
                     self.assertEqual(('--release' in command), release,
                                      f'cargo profile mismatch for --release={release}: {command}')
 
+    def test_stock_hook_data_requires_a_successful_absence_check_on_both_runners(self):
+        key = 'packages/qualification_data/qualified.txt'
+        stock = {
+            'input': {'package_name': 'qualification_data', 'config': {
+                'build_asset_types': ['code_assets/code'], 'linking_enabled': False}},
+            'output': {'status': 'success'},
+            'lookup': {'key': key, 'listed': False, 'variants': None, 'contents': None,
+                       'error': f'Unable to load asset: "{key}".\nThe asset does not exist or has empty data.'},
+        }
+        settings = {'enable-native-assets': '(Not set)', 'enable-dart-data-assets': '(Not set) (Unavailable)'}
+        qualification.check_hook_observations(settings, stock, stock)
+        for field, change in [
+            ('input', {'config': {'build_asset_types': [], 'linking_enabled': False}}),
+            ('output', {'status': 'failure'}),
+            ('output', {'assets': [{'type': 'data_assets/data'}]}),
+            ('lookup', {'listed': True}),
+            ('lookup', {'variants': []}),
+            ('lookup', {'error': 'Permission denied'}),
+            ('lookup', {'error': 'Unable to load asset: "wrong".\nThe asset does not exist'}),
+        ]:
+            changed = {**stock, field: {**stock[field], **change}}
+            for runners in [(changed, stock), (stock, changed)]:
+                with self.subTest(field=field, change=change), self.assertRaises(ValueError):
+                    qualification.check_hook_observations(settings, *runners)
+        for state in ['(Not set)', 'false', 'unknown']:
+            with self.subTest(state=state), self.assertRaises(ValueError):
+                qualification.check_hook_observations({**settings, 'enable-dart-data-assets': state}, stock, stock)
+
+    def test_stable_support_requires_verified_emission_content_and_single_variant(self):
+        key = 'packages/qualification_data/qualified.txt'
+        settings = {'enable-native-assets': '(Not set)', 'enable-dart-data-assets': '(Not set)'}
+        stock = {
+            'input': {'package_name': 'qualification_data', 'config': {
+                'build_asset_types': ['code_assets/code', 'data_assets/data'], 'linking_enabled': False}},
+            'output': {'status': 'success', 'assets': [{'type': 'data_assets/data', 'encoding': {
+                'package': 'qualification_data', 'name': 'qualified.txt', 'file': '/out/qualified.txt'}}]},
+            'lookup': {'key': key, 'listed': True, 'variants': [key],
+                       'contents': 'data from a root dev dependency', 'error': None},
+        }
+        qualification.check_hook_observations(settings, stock, stock)
+        for field, change in [
+            ('output', {'assets': []}),
+            ('lookup', {'contents': 'stale'}),
+            ('lookup', {'variants': [key, key]}),
+            ('lookup', {'error': 'Unable to load asset'}),
+        ]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                changed = {**stock, field: {**stock[field], **change}}
+                qualification.check_hook_observations(settings, changed, changed)
+
+    def test_direct_only_or_delegated_proof_is_not_stock_parity(self):
+        case = {'suite': 'test/widget_test.dart', 'name': 'matches stock hook data availability', 'outcome': 'passed'}
+        direct = dict(version=1, exit_code=0, compiler='stateless', route='direct', recoveries=0,
+                      hook_launches=['qualification_data'], selected=[{'path': 'test/widget_test.dart', 'configuration': None}],
+                      worker_launches=['test/widget_test.dart'], uncompiled=[], cases=[case])
+        qualification.check_stock_invocation(direct)
+        for change in [dict(route='flutter_fallback'), dict(exit_code=1), dict(hook_launches=['z_route', 'a_bundle']),
+                       dict(worker_launches=[]), dict(cases=[case, case]), dict(cases=[{**case, 'outcome': 'skipped'}])]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                qualification.check_stock_invocation({**direct, **change})
+
     def test_missing_native_evidence_is_not_a_successful_release(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

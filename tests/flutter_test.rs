@@ -11,6 +11,8 @@ mod compile_errors;
 mod daemon;
 #[path = "fixtures/flutter_runner/hooks.rs"]
 mod hooks;
+#[path = "fixtures/flutter_runner/live.rs"]
+mod live;
 #[path = "fixtures/flutter_runner/oracle.rs"]
 mod oracle;
 #[path = "fixtures/flutter_runner/parity.rs"]
@@ -1069,12 +1071,15 @@ fn direct_live_project_in(parent: &Path) -> (tempfile::TempDir, std::path::PathB
         .unwrap();
     let root = dir.path();
     fs::create_dir(root.join("test")).unwrap();
+    let protocol = live::dependencies(&sdk, &["meta", "stack_trace"]);
     fs::write(
         root.join("pubspec.yaml"),
-        "name: example\nenvironment:\n  sdk: '>=3.4.0 <4.0.0'\n\
-         dependencies:\n  flutter:\n    sdk: flutter\n\
-         dev_dependencies:\n  flutter_test:\n    sdk: flutter\n\
-         flutter: {}\n",
+        format!(
+            "name: example\nenvironment:\n  sdk: '>=3.4.0 <4.0.0'\n\
+             dependencies:\n  flutter:\n    sdk: flutter\n\
+             dev_dependencies:\n  flutter_test:\n    sdk: flutter\n\
+             {protocol}flutter: {{}}\n"
+        ),
     )
     .unwrap();
     let setup = Command::new(sdk.join(if cfg!(windows) {

@@ -4,6 +4,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "fixtures/flutter_runner/live.rs"]
+mod live;
+
 struct Project {
     dir: tempfile::TempDir,
 }
@@ -303,11 +306,16 @@ fn flux_test_loads_the_asset_and_native_hook_with_sdk_and_warm_metadata() {
     });
     let app = project.app();
     let package = project.root().join("assets_and_hook");
+    let protocol = live::dependencies(&sdk, &["meta", "stack_trace"]);
+    let native = live::dependencies(&sdk, &["hooks", "code_assets"]);
     for (manifest, extra) in [
-        (app.join("pubspec.yaml"), "  flutter_test: {sdk: flutter}\n"),
+        (
+            app.join("pubspec.yaml"),
+            format!("  flutter_test: {{sdk: flutter}}\n{protocol}"),
+        ),
         (
             package.join("pubspec.yaml"),
-            "dependencies:\n  hooks: ^2.2.0\n  code_assets: ^2.1.0\n",
+            format!("dependencies:\n{native}"),
         ),
     ] {
         fs::OpenOptions::new()

@@ -5,6 +5,8 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  meta: 1.19.0
+  stack_trace: 1.12.2
   hooks: 2.2.0
   code_assets: 2.2.0
   data_assets: 0.20.0

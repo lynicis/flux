@@ -11,7 +11,7 @@ on:
         type: string
         default: '3.50.4'
       release-checks:
-        description: Retain native release correctness receipts and require positive stock hook-data parity
+        description: Retain release receipts and require direct parity with stock hook-data availability
         type: boolean
         default: false
 

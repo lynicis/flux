@@ -1,6 +1,9 @@
 name: Flutter runner public release qualification
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  push:
+    branches: ['qualification/flutter-test-runner']
 
 permissions:
   contents: read

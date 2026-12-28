@@ -108,7 +108,12 @@ pub(super) struct Compiler {
 }
 
 impl Compiler {
-    pub(super) fn admit(root: &Path, sdk: &SdkArtifacts, refresh: bool, verbose: bool) -> Result<Self> {
+    pub(super) fn admit(
+        root: &Path,
+        sdk: &SdkArtifacts,
+        refresh: bool,
+        verbose: bool,
+    ) -> Result<Self> {
         let deadline = Instant::now() + Duration::from_secs(5);
         let host = sdk
             .tester
@@ -129,7 +134,8 @@ impl Compiler {
                 && library.is_dir(),
             "shader compiler and include library must be inside the selected SDK"
         );
-        let identity = compiler_identity(root, &executable, &library, &sdk.versions, Some(deadline))?;
+        let identity =
+            compiler_identity(root, &executable, &library, &sdk.versions, Some(deadline))?;
         let compiler = Self {
             root: root.to_owned(),
             executable,
@@ -173,7 +179,10 @@ impl Compiler {
                 validate_output(&dir.join("shader"), &source)?;
                 break;
             }
-            ensure!(sksl, "impellerc rejected the tester shader probe ({status})");
+            ensure!(
+                sksl,
+                "impellerc rejected the tester shader probe ({status})"
+            );
         }
         self.check_identity_until(Some(deadline))?;
         if let Err(error) = crate::cache::atomic_write(&record, key)

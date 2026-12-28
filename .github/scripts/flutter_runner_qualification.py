@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import re
@@ -114,6 +115,79 @@ def host(obj, os):
     return obj
 
 
+def check_hook_observations(settings, flutter, flux):
+    key = 'packages/qualification_data/qualified.txt'
+    state = settings['enable-dart-data-assets']
+    need(settings['enable-native-assets'] == '(Not set)' and state in ('(Not set)', '(Not set) (Unavailable)'),
+         'unknown or overridden stock asset settings')
+    enabled = state == '(Not set)'
+    types = ['code_assets/code', 'data_assets/data'] if enabled else ['code_assets/code']
+    for hook in (flutter, flux):
+        config = hook['input']['config']
+        need(hook['input']['package_name'] == 'qualification_data' and config['linking_enabled'] is False
+             and config['build_asset_types'] == types, 'hook input disagrees with stock asset settings')
+        output, lookup = hook['output'], hook['lookup']
+        need(output['status'] == 'success' and output.get('assets_for_build', []) == []
+             and output.get('assets_for_linking', {}) == {}, 'hook failed or routed unexpected assets')
+        assets = output.get('assets', [])
+        need(lookup['key'] == key and lookup['listed'] is enabled, 'wrong hook asset manifest entry')
+        if enabled:
+            need(len(assets) == 1 and assets[0]['type'] == 'data_assets/data', 'missing hook data output')
+            asset = assets[0]['encoding']
+            need(asset['package'] == 'qualification_data' and asset['name'] == 'qualified.txt'
+                 and positive_text(asset, 'file') and lookup['variants'] == [key] and lookup['error'] is None
+                 and lookup['contents'] == 'data from a root dev dependency', 'invalid bundled hook asset')
+        else:
+            need(assets == [] and lookup['variants'] is None and lookup['contents'] is None
+                 and isinstance(lookup['error'], str)
+                 and lookup['error'].startswith(f'Unable to load asset: "{key}".\nThe asset does not exist'),
+                 'unavailable hook asset did not produce a verified missing-key lookup')
+
+
+def check_stock_invocation(proof):
+    suite = 'test/widget_test.dart'
+    need(proof['version'] == 1 and proof['route'] == 'direct' and proof['compiler'] == 'stateless'
+         and proof['exit_code'] == 0 and proof['recoveries'] == 0 and proof['hook_launches'] == ['qualification_data']
+         and proof['selected'] == [{'path': suite, 'configuration': None}] and proof['uncompiled'] == []
+         and proof['worker_launches'] == [suite] and proof['cases'] == [
+             {'suite': suite, 'name': 'matches stock hook data availability', 'outcome': 'passed'}],
+         'missing successful direct stock hook comparison')
+
+
+def hook_receipts(directory, data):
+    def artifact(ext):
+        return directory / f'release-stock-hook-data.{ext}'
+
+    receipt = read(artifact('json'))
+    raw = read(directory / 'sdk.json')
+    need(raw['channel'] == 'stable' and positive_text(data, 'arch')
+         and all(receipt['sdk'][key] == raw[key] for key in
+                 ('channel', 'frameworkVersion', 'dartSdkVersion', 'frameworkRevision', 'engineRevision'))
+         and sdk(data, raw['frameworkVersion']) == (raw['frameworkVersion'], raw['dartSdkVersion'],
+                                                  raw['frameworkRevision'], raw['engineRevision']),
+         'stock comparison used a different SDK')
+    need(all(re.fullmatch('[0-9a-f]{64}', receipt[key]) for key in ('flux_binary_sha256', 'fixture_sha256'))
+         and artifact('pubspec.lock').stat().st_size > 0, 'missing stock binary, fixture or lockfile')
+    commands = receipt['commands']
+    need(commands['flutter'] == ['test', '--no-pub', '--reporter', 'json', 'test/widget_test.dart']
+         and commands['flux'] == ['-C', commands['flux'][1], '-v', 'test', 'test/widget_test.dart'],
+         'unexpected stock comparison commands')
+    check_hook_observations(receipt['settings'], receipt['flutter'], receipt['flux'])
+    check_stock_invocation(read(artifact('flux.json')))
+    reference = [json.loads(line) for line in artifact('flutter.jsonl').read_text(encoding='utf-8').splitlines() if line]
+    need(artifact('flutter.exit').read_text(encoding='utf-8').strip() == 'Some(0)' and reference
+         and reference[0]['type'] == 'start' and reference[-1]['type'] == 'done' and reference[-1]['success'] is True
+         and [event['test']['name'] for event in reference if event['type'] == 'testStart' and event['test']['groupIDs']]
+         == ['matches stock hook data availability'], 'missing or failed stock Flutter reference')
+    direct_only = directory / 'hook-data-direct-only.flux.json'
+    proof = read(direct_only)
+    need(proof['route'] == 'direct' and proof['exit_code'] == 0 and proof['hook_launches'] == ['z_route', 'a_bundle'],
+         'missing distinct direct-only hook evidence')
+    files = [artifact(ext) for ext in ('json', 'pubspec.lock', 'flutter.jsonl', 'flutter.stderr', 'flutter.exit',
+                                       'flux.json', 'flux.stdout', 'flux.stderr')]
+    return {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in [*files, direct_only]}
+
+
 def correctness(path, os, version, commit):
     data = read(path)
     kind = 'hermetic' if version is None else 'live'
@@ -128,7 +202,8 @@ def correctness(path, os, version, commit):
         need(check['exit_code'] == 0 and check['passed_tests'] == passed and passed > 0,
              f'{name} did not pass native tests')
     if version is not None:
-        need(list(path.parent.glob('*.flutter.jsonl')) and list(path.parent.glob('*.flux.json')), 'missing independent Flutter references or invocation evidence')
+        need(data['checks']['stock_hook_data']['artifacts'] == hook_receipts(path.parent, data),
+             'stock hook artifacts changed after collection')
         return sdk(data, version)
     return None
 
@@ -353,11 +428,14 @@ def collect(args):
     for name, cargo in tests.items():
         with (directory / f'{name}.log').open('x', encoding='utf-8') as log:
             result = subprocess.run(['cargo', 'test', '--locked', *profile, *cargo], stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, encoding='utf-8', errors='replace', check=False)
+                                    stderr=subprocess.STDOUT, encoding='utf-8', errors='replace', check=False,
+                                    env={**os.environ, 'FLUX_PARITY_ARTIFACT_DIR': str(directory)})
             log.write(result.stdout)
         print(result.stdout, end='', flush=True)
         passed = sum(map(int, re.findall(r'test result: ok\. (\d+) passed; 0 failed;', result.stdout)))
         data['checks'][name] = {'exit_code': result.returncode, 'passed_tests': passed}
+    if 'stock_hook_data' in tests and all(check['exit_code'] == 0 for check in data['checks'].values()):
+        data['checks']['stock_hook_data']['artifacts'] = hook_receipts(directory, data)
     write(directory / f'correctness-{runner_os}-{version or args.kind}.json', data)
     return int(not all(check['exit_code'] == 0 and check['passed_tests'] > 0 for check in data['checks'].values()))
 
