@@ -311,6 +311,45 @@ fn direct_hooks_and_shaders_share_the_bundle_only_after_shader_admission() {
 }
 
 #[test]
+fn direct_native_rejects_incompatible_tester_abi_before_hooks() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let (_fixture, sdk) = hermetic_project();
+    let arch = if cfg!(target_arch = "x86_64") {
+        "arm64"
+    } else {
+        "x64"
+    };
+    let abi = format!("{}_{arch}", std::env::consts::OS);
+    let toolchain = fixture_native_library(&sdk);
+    let controls = sdk.root.join(".dart_tool");
+    let output = hook_command(&sdk, &controls.join("bundle-capture"))
+        .env("PATH", toolchain)
+        .env("FAKE_SDK_PROBE_ABI", &abi)
+        .output()
+        .unwrap();
+
+    assert!(
+        !controls.join("hook-entries").exists(),
+        "an incompatible tester must not start a project hook: {output:?}"
+    );
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        diagnostic.contains("using flutter test") && diagnostic.contains(&abi),
+        "{diagnostic}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["test", "--no-pub", "test/widget_test.dart"]
+    );
+    assert_eq!(sdk.launches(), "probe-compiler\nprobe-worker\n");
+}
+
+#[test]
 fn direct_native_manifest_preserves_loader_modes() {
     use serde_json::json;
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
@@ -486,6 +525,33 @@ fn direct_native_keeps_old_library_until_worker_exit() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn direct_native_installs_with_command_line_tools_without_a_platform_bundle() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let (_fixture, sdk) = hermetic_project();
+    let toolchain = fixture_native_library(&sdk);
+    let controls = sdk.root.join(".dart_tool");
+    let capture = controls.join("bundle-capture");
+    fs::write(controls.join("clt-only"), "").unwrap();
+    let run = || {
+        let output = hook_command(&sdk, &capture)
+            .env("PATH", &toolchain)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let bundle = PathBuf::from(fs::read_to_string(&capture).unwrap());
+        installed_library(&bundle.join("NativeAssetsManifest.json"))
+    };
+
+    let first = run();
+    assert_eq!(fs::read(&first).unwrap(), b"fixture library bytes");
+    assert_eq!(run(), first, "a CLT-only installation should be reusable");
+    assert_eq!(fs::read(controls.join("hook-entries")).unwrap(), b"build\n");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn direct_native_tracks_signing_tools_without_replaying_hooks() {
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
@@ -559,7 +625,13 @@ fn fixture_native_library(sdk: &DirectSdk) -> PathBuf {
             r#"#!/bin/sh
 case "$1" in
   --find) test -f "${0%/*}/$2" && printf '%s/%s\n' "${0%/*}" "$2" ;;
-  --show-sdk-path|--show-sdk-platform-path) printf '%s/sdk\n' "${0%/*}" ;;
+  --show-sdk-path) printf '%s/sdk\n' "${0%/*}" ;;
+  --show-sdk-platform-path)
+    if test -f .dart_tool/clt-only; then
+      printf "xcrun: error: unable to lookup item 'PlatformPath' from command line tools installation\n" >&2
+      exit 1
+    fi
+    printf '%s/sdk\n' "${0%/*}" ;;
   lipo) test "$2" = -create && test "$3" = -output && /bin/cp "$5" "$4" ;;
   otool) test "$2" = -D && printf '%s:\n@rpath/libtest.so\n' "$3" ;;
   install_name_tool) test "$2" = -id && test "$4" = -change && test "$6" = "$3" ;;

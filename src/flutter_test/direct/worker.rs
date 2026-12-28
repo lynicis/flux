@@ -28,7 +28,10 @@ pub(super) struct Worker<'a> {
 
 #[derive(Clone, Copy)]
 pub(super) enum Mode<'a> {
-    Probe(Instant),
+    Probe {
+        deadline: Instant,
+        expected_case: &'a str,
+    },
     Suite(&'a Reporter, &'a Path, &'a Gate),
 }
 
@@ -49,7 +52,7 @@ impl Mode<'_> {
 impl Worker<'_> {
     pub(super) fn run(&self, mode: Mode<'_>, results: &mut Results) -> Result<()> {
         let probe_deadline = match mode {
-            Mode::Probe(deadline) => Some(deadline),
+            Mode::Probe { deadline, .. } => Some(deadline),
             Mode::Suite(..) => None,
         };
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -99,7 +102,7 @@ impl Worker<'_> {
         }
         let startup = probe_deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(15));
         let mut child = match mode {
-            Mode::Probe(_) => Process::spawn(&mut command)?,
+            Mode::Probe { .. } => Process::spawn(&mut command)?,
             Mode::Suite(_, _, launch) => Process::spawn_project(&mut command, launch)?,
         };
         let stream = loop {
@@ -267,6 +270,14 @@ impl<'a> Runner<'a> {
 
     fn run_case(&mut self, value: &'a Value, hook: bool) -> Result<Outcome> {
         let name = text(value, "name")?;
+        if let Mode::Probe { expected_case, .. } = self.mode
+            && !hook
+        {
+            ensure!(
+                name == expected_case,
+                "unexpected SDK probe case {name:?}; expected {expected_case:?}"
+            );
+        }
         let channel = usize::try_from(
             value["channel"]
                 .as_u64()

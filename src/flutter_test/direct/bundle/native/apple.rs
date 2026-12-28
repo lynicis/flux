@@ -61,8 +61,13 @@ impl Tools {
             fingerprint(&mut digest, &path)?;
         }
         let sdk = locate(&["--show-sdk-path", "--sdk", "macosx"])?;
-        let platform = locate(&["--show-sdk-platform-path", "--sdk", "macosx"])?;
-        for dir in [&sdk, &platform] {
+        let platform = match locate(&["--show-sdk-platform-path", "--sdk", "macosx"]) {
+            Ok(path) => Some(path),
+            // Command Line Tools has an SDK and installers without an Xcode platform bundle.
+            Err(error) if error.is::<Unsupported>() => None,
+            Err(error) => return Err(error),
+        };
+        for dir in std::iter::once(&sdk).chain(platform.as_ref()) {
             feed(&mut digest, dir.as_os_str().as_encoded_bytes());
             feed(
                 &mut digest,

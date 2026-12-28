@@ -153,6 +153,7 @@ fn main() {
         }
         tester(
             &args,
+            probe,
             lose_protocol,
             phase == "suite-worker" && mode == "parallel-loss",
         )
@@ -585,7 +586,7 @@ fn compile(args: &[String], probe: bool, mode: &str) {
     }
 }
 
-fn tester(args: &[String], lose_protocol: bool, parallel: bool) {
+fn tester(args: &[String], probe: bool, lose_protocol: bool, parallel: bool) {
     assert_eq!(env::var("FLUTTER_TEST").unwrap(), "true");
     assert!(Path::new(&env::var_os("FONTCONFIG_FILE").unwrap()).is_file());
     let bundle = env::var("UNIT_TEST_ASSETS").unwrap();
@@ -637,7 +638,21 @@ fn tester(args: &[String], lose_protocol: bool, parallel: bool) {
     assert!(headers.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
     let initial = String::from_utf8(receive(&mut socket)).unwrap();
     assert!(initial.contains("\"type\":\"initial\""));
-    send(&mut socket, 1, br#"[0,{"type":"success","root":{"type":"group","name":"","metadata":{},"setUpAll":null,"tearDownAll":null,"entries":[{"type":"test","name":"fixture case","metadata":{},"channel":1}]}}]"#);
+    let discovery = r#"[0,{"type":"success","root":{"type":"group","name":"","metadata":{},"setUpAll":null,"tearDownAll":null,"entries":[{"type":"test","name":"fixture case","metadata":{},"channel":1}]}}]"#;
+    if probe {
+        let abi = env::var("FAKE_SDK_PROBE_ABI").unwrap_or_else(|_| {
+            let arch = match env::consts::ARCH {
+                "aarch64" => "arm64",
+                "x86_64" => "x64",
+                arch => arch,
+            };
+            format!("{}_{arch}", env::consts::OS)
+        });
+        let discovery = discovery.replace("fixture case", &format!("Flux SDK probe ABI {abi}"));
+        send(&mut socket, 1, discovery.as_bytes());
+    } else {
+        send(&mut socket, 1, discovery.as_bytes());
+    }
     assert_eq!(
         receive(&mut socket),
         br#"[2,{"channel":1,"command":"run"}]"#

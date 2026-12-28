@@ -1,4 +1,4 @@
-use super::{Bundle, Direct, compiler, process, worker, write_bootstrap};
+use super::{Bundle, Direct, compiler, hooks, process, worker, write_bootstrap};
 use crate::{cache, pubspec::Pubspec};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ use url::Url;
 
 // Version the exact compiler, bootstrap, engine and RemoteListener capability set.
 const CAPABILITIES: &str =
-    "v4:incremental-deps,headless-empty-bundle,remote-listener-selection,retry";
+    "v5:incremental-deps,headless-empty-bundle,remote-listener-selection,retry,tester-abi";
 
 impl Direct {
     pub(in crate::flutter_test) fn probe(&self, refresh: bool, verbose: bool) -> Result<()> {
@@ -37,8 +37,8 @@ impl Direct {
         let dir = workspace.path();
         let config = dir.join("package_config.json");
         fs::write(&config, &packages.config)?;
-        let imports = "import 'dart:ui' as ui;\nimport 'package:test_api/scaffolding.dart' as fixtures;\nimport 'probe_marker.dart';";
-        let body = "void runSuite() {\n  var attempts = 0;\n  fixtures.test('Flux SDK probe', () {\n    var asserts = false;\n    assert(asserts = true);\n    if (!probeReady || !asserts || ui.PlatformDispatcher.instance.views.isEmpty) {\n      throw StateError('SDK probe did not execute the updated Flutter kernel with asserts');\n    }\n    if (++attempts == 1) throw StateError('SDK probe checks case retry');\n  }, testOn: 'vm', retry: 1);\n  fixtures.test('Flux SDK probe browser', () => throw StateError('SDK probe ran a browser case'), testOn: 'browser');\n  fixtures.test('Unselected SDK probe', () => throw StateError('SDK probe ignored a name filter'));\n}";
+        let imports = "import 'dart:ffi' as ffi;\nimport 'dart:ui' as ui;\nimport 'package:test_api/scaffolding.dart' as fixtures;\nimport 'probe_marker.dart';";
+        let body = "void runSuite() {\n  var attempts = 0;\n  fixtures.test('Flux SDK probe ABI ${ffi.Abi.current()}', () {\n    var asserts = false;\n    assert(asserts = true);\n    if (!probeReady || !asserts || ui.PlatformDispatcher.instance.views.isEmpty) {\n      throw StateError('SDK probe did not execute the updated Flutter kernel with asserts');\n    }\n    if (++attempts == 1) throw StateError('SDK probe checks case retry');\n  }, testOn: 'vm', retry: 1);\n  fixtures.test('Flux SDK probe browser', () => throw StateError('SDK probe ran a browser case'), testOn: 'browser');\n  fixtures.test('Unselected SDK probe', () => throw StateError('SDK probe ignored a name filter'));\n}";
         write_bootstrap(dir, &config, imports, body)?;
         fs::write(dir.join("probe_marker.dart"), "const probeReady = false;\n")?;
         let bundle = Bundle::probe(dir, &self.sdk)?;
@@ -55,6 +55,11 @@ impl Direct {
             },
         )
         .map_err(|_| anyhow::anyhow!("compiler did not complete the probe protocol"))?;
+        let expected_case = format!(
+            "Flux SDK probe ABI {}_{}",
+            std::env::consts::OS,
+            hooks::tester_arch()
+        );
         let mut result = super::reporter::Results::default();
         worker::Worker {
             sdk: &self.sdk,
@@ -66,8 +71,14 @@ impl Direct {
             app: "flux_sdk_probe",
             filters: Some(r#"[["^Flux SDK probe"],[]]"#),
         }
-        .run(worker::Mode::Probe(deadline), &mut result)
-        .map_err(|_| anyhow::anyhow!("engine did not complete the probe protocol"))?;
+        .run(
+            worker::Mode::Probe {
+                deadline,
+                expected_case: &expected_case,
+            },
+            &mut result,
+        )
+        .context("engine did not complete the probe protocol")?;
         ensure!(
             result.passed == 1 && result.failed == 0 && result.skipped == 0,
             "probe case did not pass"
