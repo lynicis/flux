@@ -1,4 +1,4 @@
-use super::{Bundle, Output, process};
+use super::{Bundle, Output, hooks, process};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 const VERSION: u32 = 1;
 const GENERATION: &str = "generation-";
-type Fingerprint = [u8; 32];
+pub(in crate::flutter_test::direct) type Fingerprint = [u8; 32];
 
 #[derive(Deserialize, Serialize)]
 struct Manifest {
@@ -24,7 +24,7 @@ struct Entry {
     content: Fingerprint,
 }
 
-pub(super) struct Pin {
+pub(in crate::flutter_test::direct) struct Pin {
     lock: Option<File>,
     cache: PathBuf,
 }
@@ -40,25 +40,29 @@ impl Drop for Pin {
     }
 }
 
-pub(super) fn prepare(
-    cache: &Path,
-    refresh: bool,
-    verbose: bool,
-    discover: impl FnOnce() -> Result<BTreeMap<String, Output>>,
-) -> Result<Bundle> {
+pub(in crate::flutter_test::direct) fn writer(cache: &Path) -> Result<File> {
     fs::create_dir_all(cache)?;
     let writer = lock_file(&cache.join("writer.lock"))?;
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         process::check(Some(deadline))?;
         match writer.try_lock() {
-            Ok(()) => break,
+            Ok(()) => return Ok(writer),
             Err(TryLockError::WouldBlock) => std::thread::sleep(process::POLL),
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
     }
+}
+
+pub(super) fn prepare(
+    cache: &Path,
+    refresh: bool,
+    verbose: bool,
+    discover: impl FnOnce() -> Result<(BTreeMap<String, Output>, hooks::Hooks)>,
+) -> Result<Bundle> {
+    let _writer = writer(cache)?;
     // Discover under the writer lock so queued runs cannot publish stale membership.
-    let outputs = discover()?;
+    let (outputs, _hooks) = discover()?;
     let mut inputs = BTreeMap::new();
     for (key, output) in &outputs {
         let input = match output {
@@ -120,9 +124,7 @@ fn rebuild(
     reusable: &BTreeMap<String, Entry>,
     verbose: bool,
 ) -> Result<Bundle> {
-    let generation = tempfile::Builder::new()
-        .prefix(GENERATION)
-        .tempdir_in(cache)?;
+    let generation = generation(cache)?;
     let dir = generation.path();
     let mut entries = BTreeMap::new();
     for (key, input) in inputs {
@@ -158,9 +160,26 @@ fn rebuild(
             entries,
         })?,
     )?;
-    File::create(dir.join("pin.lock"))?;
     let bundle = pinned(cache, dir)?;
-    let name = dir
+    publish(cache, generation)?;
+    if verbose {
+        eprintln!("flux: prepared Flutter Test Bundle");
+    }
+    Ok(bundle)
+}
+
+pub(in crate::flutter_test::direct) fn generation(cache: &Path) -> Result<tempfile::TempDir> {
+    Ok(tempfile::Builder::new()
+        .prefix(GENERATION)
+        .tempdir_in(cache)?)
+}
+
+pub(in crate::flutter_test::direct) fn publish(
+    cache: &Path,
+    generation: tempfile::TempDir,
+) -> Result<()> {
+    let name = generation
+        .path()
         .file_name()
         .and_then(|name| name.to_str())
         .context("invalid bundle generation name")?;
@@ -168,29 +187,32 @@ fn rebuild(
     crate::cache::atomic_write(&cache.join("current"), name)?;
     let _ = generation.keep();
     reap(cache);
-    if verbose {
-        eprintln!("flux: prepared Flutter Test Bundle");
+    Ok(())
+}
+
+impl Pin {
+    pub(in crate::flutter_test::direct) fn acquire(cache: &Path, dir: &Path) -> Result<Self> {
+        let lock = lock_file(&dir.join("pin.lock"))?;
+        lock.try_lock_shared().map_err(|error| match error {
+            TryLockError::WouldBlock => anyhow::anyhow!("bundle generation pin is busy"),
+            TryLockError::Error(error) => error.into(),
+        })?;
+        Ok(Self {
+            lock: Some(lock),
+            cache: cache.to_owned(),
+        })
     }
-    Ok(bundle)
 }
 
 fn pinned(cache: &Path, dir: &Path) -> Result<Bundle> {
-    let lock = lock_file(&dir.join("pin.lock"))?;
-    lock.try_lock_shared().map_err(|error| match error {
-        TryLockError::WouldBlock => anyhow::anyhow!("bundle generation pin is busy"),
-        TryLockError::Error(error) => error.into(),
-    })?;
     Ok(Bundle {
         assets: dir.join("bundle"),
         font_config: dir.join("fonts.conf"),
-        _pin: Some(Pin {
-            lock: Some(lock),
-            cache: cache.to_owned(),
-        }),
+        _pin: Some(Pin::acquire(cache, dir)?),
     })
 }
 
-fn hash_file(path: &Path) -> Result<Fingerprint> {
+pub(in crate::flutter_test::direct) fn hash_file(path: &Path) -> Result<Fingerprint> {
     let mut file = File::open(path)?;
     let mut sha = Sha256::new();
     let mut buf = [0; 64 * 1024];
@@ -248,7 +270,7 @@ fn is_generation(name: &str) -> bool {
     })
 }
 
-fn current_path(cache: &Path) -> Option<PathBuf> {
+pub(in crate::flutter_test::direct) fn current_path(cache: &Path) -> Option<PathBuf> {
     let name = fs::read_to_string(cache.join("current")).ok()?;
     if !is_generation(&name) {
         return None;

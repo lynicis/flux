@@ -1,7 +1,7 @@
-mod cache;
+pub(super) mod cache;
 
-use super::{SdkArtifacts, process};
-use crate::package_config::{GraphPackage, PackageGraph};
+use super::{SdkArtifacts, hooks, process};
+use crate::package_config::{GraphPackage, PackageGraph, TestPackages};
 use anyhow::{Context, Result, ensure};
 use flate2::{Compression, write::GzEncoder};
 use serde::{Deserialize, Serialize};
@@ -56,7 +56,7 @@ impl Bundle {
     pub(super) fn prepare(
         root: &Path,
         sdk: &SdkArtifacts,
-        closure: &BTreeMap<String, PathBuf>,
+        packages: &TestPackages,
         flavor: Option<&str>,
         refresh: bool,
         verbose: bool,
@@ -65,7 +65,12 @@ impl Bundle {
         let scope = format!("{:x}", Sha256::digest(scope));
         let cache = root.join(".dart_tool/flux_test/bundles/assets").join(scope);
         cache::prepare(&cache, refresh, verbose, || {
-            Inventory::discover(root, sdk, closure, flavor)?.outputs(sdk)
+            let mut inventory = Inventory::discover(root, sdk, &packages.roots, flavor)?;
+            let hooks = hooks::Hooks::prepare(root, sdk, packages, refresh, verbose)?;
+            hooks.require_no_native_installation()?;
+            inventory.add_hook_data(&hooks.data)?;
+            // The cache writer will copy the sources before this hook workspace is released.
+            inventory.outputs(sdk).map(|outputs| (outputs, hooks))
         })
     }
 }
@@ -382,7 +387,11 @@ impl Inventory {
                 );
             }
             let name = (!family["family"].is_null())
-                .then(|| family["family"].as_str().context("font family must be a string"))
+                .then(|| {
+                    family["family"]
+                        .as_str()
+                        .context("font family must be a string")
+                })
                 .transpose()?;
             let mut fonts = Vec::new();
             for face in sequence(&family["fonts"], "font faces")? {
@@ -544,6 +553,19 @@ impl Inventory {
                 },
             );
         }
+    }
+
+    fn add_hook_data(&mut self, data: &[hooks::HookData]) -> Result<()> {
+        for asset in data {
+            let key = &asset.key;
+            ensure!(
+                !self.files.contains_key(key) && !self.variants.contains_key(key),
+                "hook data asset {key:?} conflicts with a pubspec asset"
+            );
+            self.add_entry(key.clone(), &asset.file, Kind::Regular, false);
+            self.variants.insert(key.clone(), vec![key.clone()]);
+        }
+        Ok(())
     }
 
     fn outputs(self, sdk: &SdkArtifacts) -> Result<BTreeMap<String, Output>> {
@@ -913,6 +935,15 @@ fn escaped_path(path: &str, literal: bool) -> Result<String> {
         "invalid relative asset path {path:?}"
     );
     Ok(escape_first_colon(normalized.join("/")))
+}
+
+pub(super) fn hook_data_key(package: &str, name: &str) -> Result<String> {
+    let encoded = encode_path(name, true);
+    ensure!(
+        !name.contains(['?', '#']) && hooks::valid_asset_name(&decode_path(&encoded)?),
+        "invalid hook data asset name {name:?}"
+    );
+    Ok(format!("packages/{package}/{encoded}"))
 }
 
 fn encode_relative(path: &str, uri: bool) -> String {

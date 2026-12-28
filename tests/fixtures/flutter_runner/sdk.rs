@@ -12,6 +12,12 @@ fn main() {
         hold_connection(&args[2], b'D');
         return;
     }
+    if args.get(1).is_some_and(|arg| arg == "compile")
+        || args.iter().any(|arg| arg.starts_with("--config="))
+    {
+        hook_dart(&args);
+        return;
+    }
     let mode = env::var("FAKE_SDK_MODE").unwrap_or_default();
     let compiler = args.iter().any(|arg| arg == "--incremental");
     let probe = if compiler {
@@ -107,6 +113,123 @@ fn main() {
             phase == "suite-worker" && mode == "parallel-loss",
         )
     }
+}
+
+fn hook_dart(args: &[String]) {
+    let parameter = |prefix: &str| {
+        args.iter()
+            .find_map(|argument| argument.strip_prefix(prefix))
+            .unwrap()
+    };
+    let cwd = env::current_dir().unwrap();
+    if args[1] == "compile" {
+        assert_eq!(args[2], "kernel");
+        if env::var_os("FAKE_SDK_HOOK_TOOLS_UNSUPPORTED").is_some() {
+            eprintln!("unsupported fixture Dart kernel option");
+            std::process::exit(64);
+        }
+        assert!(Path::new(parameter("--packages=")).is_file());
+        assert!(Path::new(args.last().unwrap()).is_file());
+        let escape = |path: &str| path.replace('\\', "\\\\").replace(' ', "\\ ");
+        let kernel = parameter("--output=");
+        fs::write(kernel, b"hook kernel").unwrap();
+        let source = args.last().unwrap();
+        let is_probe = Path::new(source).file_name().unwrap() == "hook_probe.dart";
+        let dep = if is_probe {
+            String::new()
+        } else {
+            if let Ok(address) = fs::read_to_string(cwd.join(".dart_tool/hook-compile-barrier")) {
+                hold_connection(&address, b'K');
+            }
+            let imported = cwd.parent().unwrap().join("imported path.dart");
+            format!(" {}", escape(imported.to_str().unwrap()))
+        };
+        fs::write(
+            parameter("--depfile="),
+            format!("{}: {}{dep}\n", escape(kernel), escape(source)),
+        )
+        .unwrap();
+        return;
+    }
+    assert!(Path::new(parameter("--packages=")).is_file());
+    assert!(Path::new(&args[2]).is_file());
+    let input = Path::new(parameter("--config="));
+    if input.file_name().unwrap() == "hook-probe-result" {
+        fs::write(input, "hooks protocol ok").unwrap();
+        return;
+    }
+    let controls = cwd.join(".dart_tool");
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(controls.join("hook-entries"))
+        .unwrap()
+        .write_all(b"build\n")
+        .unwrap();
+    let mode = fs::read_to_string(controls.join("hook-mode")).unwrap_or_default();
+    if mode.starts_with("hold") {
+        let address = fs::read_to_string(controls.join("hook-barrier")).unwrap();
+        hold_connection(&address, b'H');
+    }
+    if matches!(mode.as_str(), "fail" | "hold-fail") {
+        eprintln!("fixture hook failed");
+        std::process::exit(1);
+    }
+    if mode == "native" {
+        fs::write(
+            input.with_file_name("output.json"),
+            r#"{"timestamp":"2026-01-01 00:00:00.000","status":"success","assets":[{"type":"code_assets/code","encoding":{"id":"package:example/symbols","link_mode":{"type":"dynamic_loading_process"}}}]}"#,
+        )
+        .unwrap();
+        return;
+    }
+    let external = cwd.parent().unwrap().join("external input");
+    let imported = cwd.parent().unwrap().join("imported path.dart");
+    let mut contents = format!(
+        "{}:{}:{}",
+        fs::read_to_string(&external).unwrap(),
+        fs::read_to_string(imported).unwrap(),
+        if cwd.join("src/new.c").is_file() {
+            "new C"
+        } else {
+            "base"
+        }
+    );
+    if let Ok(tool) = fs::read_to_string(controls.join("expected-tool")) {
+        let wire = fs::read_to_string(input).unwrap();
+        assert!(
+            wire.contains("\"c_compiler\":") && wire.contains(&tool),
+            "{wire}"
+        );
+        contents.push(':');
+        contents.push_str(&fs::read_to_string(tool).unwrap());
+    }
+    let result = input.parent().unwrap();
+    let file = result.join("shared/generated.txt");
+    fs::write(&file, contents).unwrap();
+    let quote = |path: &Path| {
+        path.to_str()
+            .unwrap()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    };
+    if let Ok(output) = fs::read_to_string(controls.join("hook-output")) {
+        fs::write(
+            result.join("output.json"),
+            output.replace("$DATA", &quote(&file)),
+        )
+        .unwrap();
+        return;
+    }
+    fs::write(
+        result.join("output.json"),
+        format!(
+            r#"{{"timestamp":"2026-01-01 00:00:00.000","status":"success","assets":[{{"type":"data_assets/data","encoding":{{"package":"example","name":"generated.txt","file":"{}"}}}}],"dependencies":["{}"]}}"#,
+            quote(&file),
+            quote(&external)
+        ),
+    )
+    .unwrap();
 }
 
 fn wait_for(path: &Path) {

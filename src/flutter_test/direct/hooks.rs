@@ -1,0 +1,784 @@
+mod inputs;
+mod toolchain;
+
+use super::{
+    SdkArtifacts,
+    bundle::{Unsupported, cache, hook_data_key},
+    process,
+};
+use crate::package_config::{PackageGraph, TestPackages};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+const DATA: &str = "data_assets/data";
+const CODE: &str = "code_assets/code";
+const METADATA: &str = "hooks/metadata";
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct Asset {
+    #[serde(rename = "type")]
+    pub(super) kind: String,
+    pub(super) encoding: serde_json::Map<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct Output {
+    #[serde(rename = "timestamp")]
+    _timestamp: String,
+    status: Option<String>,
+    #[serde(default)]
+    assets: Vec<Asset>,
+    #[serde(default)]
+    assets_for_build: Vec<Asset>,
+    #[serde(default)]
+    assets_for_linking: BTreeMap<String, Vec<Asset>>,
+    #[serde(default)]
+    dependencies: Vec<PathBuf>,
+}
+
+pub(super) struct HookData {
+    pub(super) key: String,
+    pub(super) file: PathBuf,
+}
+
+#[derive(Default)]
+pub(super) struct Hooks {
+    pub(super) data: Vec<HookData>,
+    pub(super) native: Vec<Asset>,
+    _pin: Option<cache::Pin>,
+    _private: Option<TempDir>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Manifest {
+    version: u32,
+    basis: cache::Fingerprint,
+    inputs: inputs::Fingerprints,
+    outputs: inputs::Fingerprints,
+}
+
+const CACHE_VERSION: u32 = 1;
+
+struct Plan<'a> {
+    name: &'a str,
+    package: &'a Path,
+    edges: Vec<&'a str>,
+}
+
+impl Hooks {
+    pub(super) fn prepare(
+        root: &Path,
+        sdk: &SdkArtifacts,
+        admitted: &TestPackages,
+        refresh: bool,
+        verbose: bool,
+    ) -> Result<Self> {
+        let mut has_hooks = false;
+        for package in admitted.roots.values() {
+            if package.join("hook/build.dart").try_exists()? {
+                has_hooks = true;
+                break;
+            }
+        }
+        if !has_hooks {
+            return Ok(Self::default());
+        }
+        let tool = root.join(".dart_tool");
+        let environment = hook_environment();
+        let scope = Sha256::digest(serde_json::to_vec(&(&sdk.root, tester_config(None)))?);
+        let stage = tool
+            .join("flux_test/bundles/hooks")
+            .join(format!("{scope:x}"));
+        let _writer = cache::writer(&stage)?;
+        let pubspec = root.join("pubspec.yaml");
+        let package_config = tool.join("package_config.json");
+        let graph_path = tool.join("package_graph.json");
+        admitted.check_metadata(&tool)?;
+        let plan = plan(&admitted.roots, &admitted.graph)?;
+        let defines = user_defines(&pubspec)?;
+        let packages = plan.iter().map(|hook| hook.package);
+        let basis = |sdk_digest, config: &Value, tools: &toolchain::Toolchain| {
+            inputs::basis(
+                sdk_digest,
+                [&pubspec, &package_config, &graph_path],
+                config,
+                &environment,
+                packages.clone(),
+                &tools.inputs,
+            )
+        };
+        let sdk_digest = inputs::dart_identity(sdk)?;
+        let tools = toolchain::discover(root, &stage)?;
+        let config = tester_config(tools.compiler.as_ref());
+        let before = basis(sdk_digest, &config, &tools)?;
+        let previous = cache::current_path(&stage).and_then(|dir| {
+            let bytes = fs::read(dir.join("manifest.json")).ok()?;
+            let manifest: Manifest = serde_json::from_slice(&bytes).ok()?;
+            (manifest.version == CACHE_VERSION).then_some((dir, manifest))
+        });
+        if !refresh
+            && let Some((dir, manifest)) = &previous
+            && manifest.basis == before
+            && inputs::matches(&manifest.inputs)
+            && let Ok((data, native)) = cached_assets(dir, &plan, &manifest.outputs)
+            && let Ok(pin) = cache::Pin::acquire(&stage, dir)
+        {
+            process::check(None)?;
+            admitted.check_metadata(&tool)?;
+            if verbose {
+                eprintln!("flux: Flutter build hooks cache hit");
+            }
+            return Ok(Self {
+                data,
+                native,
+                _pin: Some(pin),
+                _private: None,
+            });
+        }
+
+        probe(sdk, &stage, &sdk_digest, refresh, &environment)?;
+        let workspace = cache::generation(&stage)?;
+        let started = std::time::SystemTime::now();
+        let previous_inputs = previous.as_ref().map(|(_, manifest)| &manifest.inputs);
+        let known_inputs = previous_inputs
+            .into_iter()
+            .flat_map(|inputs| inputs.keys())
+            .map(|path| Ok((path, inputs::fingerprint(path)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let mut observed = inputs::Fingerprints::new();
+        let mut outputs = inputs::Fingerprints::new();
+        let mut routes = BTreeMap::<&str, Vec<Asset>>::new();
+        let mut data = Vec::new();
+        let mut native = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        for hook in &plan {
+            process::check(Some(deadline))?;
+            let assets: BTreeMap<_, _> = hook
+                .edges
+                .iter()
+                .filter_map(|name| routes.get_key_value(name))
+                .collect();
+            for (&package, assets) in &assets {
+                for asset in *assets {
+                    validate_asset(asset, package, true).context("validating routed hook input")?;
+                }
+            }
+            let dir = workspace.path().join(hook.name);
+            let shared = dir.join("shared");
+            fs::create_dir_all(&shared)?;
+            let kernel = dir.join("hook.dill");
+            let depfile = dir.join("hook.dill.d");
+            let input = dir.join("input.json");
+            let output = dir.join("output.json");
+            let mut wire = json!({
+                "package_name": hook.name,
+                "package_root": hook.package,
+                "out_dir_shared": shared,
+                "out_file": output,
+                "config": config,
+                "assets": assets,
+            });
+            if let Some(defines) = defines.get(hook.name) {
+                wire["user_defines"] =
+                    json!({"workspace_pubspec": {"base_path": pubspec, "defines": defines}});
+            }
+            fs::write(&input, serde_json::to_vec(&wire)?)?;
+            let mut compiler = compile_command(sdk, root, &package_config, &kernel, &depfile);
+            compiler.arg(hook.package.join("hook/build.dart"));
+            run(&mut compiler, &dir, deadline, process::Process::spawn)
+                .with_context(|| format!("compiling build hook for {}", hook.name))?;
+            ensure!(
+                kernel.is_file() && depfile.is_file(),
+                "Dart did not produce the hook kernel and depfile for {}",
+                hook.name
+            );
+            for path in inputs::depfile(&depfile, root)? {
+                inputs::observe(&mut observed, path)?;
+            }
+            admitted.check_metadata(&tool)?;
+            let mut dart = Command::new(&sdk.dart);
+            dart.current_dir(hook.package)
+                .env_clear()
+                .envs(&environment)
+                .arg(option("--packages=", &package_config))
+                .arg(&kernel)
+                .arg(option("--config=", &input));
+            run(
+                &mut dart,
+                &dir,
+                deadline,
+                process::Process::spawn_build_hook,
+            )
+            .with_context(|| format!("running build hook for {}", hook.name))?;
+            let result = read_output(&output, hook.name)?;
+            validate_output(hook.name, &result, &mut data, &mut outputs)
+                .with_context(|| format!("validating build hook output for {}", hook.name))?;
+            inputs::observe(&mut outputs, output)?;
+            for path in result.dependencies {
+                ensure!(
+                    path.is_absolute(),
+                    "hook dependency must be an absolute path: {}",
+                    path.display()
+                );
+                inputs::observe(&mut observed, path)?;
+            }
+            native.extend(result.assets.into_iter().filter(|asset| asset.kind == CODE));
+            routes.insert(hook.name, result.assets_for_build);
+            for path in [
+                input,
+                kernel,
+                depfile,
+                dir.join("stdout.txt"),
+                dir.join("stderr.txt"),
+            ] {
+                fs::remove_file(path)?;
+            }
+        }
+        process::check(None)?;
+        admitted.check_metadata(&tool)?;
+        validate_destinations(&data, &native)?;
+        let finished_tools = toolchain::discover(root, &stage)?;
+        let stable = before
+            == basis(
+                inputs::dart_identity(sdk)?,
+                &tester_config(finished_tools.compiler.as_ref()),
+                &finished_tools,
+            )?
+            && inputs::matches(&observed)
+            && observed
+                .iter()
+                .all(|(path, digest)| match known_inputs.get(path) {
+                    Some(previous) => previous == digest,
+                    None => {
+                        fs::metadata(path)
+                            .and_then(|meta| meta.modified())
+                            .is_ok_and(|time| time <= started)
+                            || digest.is_none()
+                    }
+                });
+        ensure!(
+            inputs::matches(&outputs),
+            "hook output changed during preparation"
+        );
+        process::check(None)?;
+        if !stable {
+            return Ok(Self {
+                data,
+                native,
+                _pin: None,
+                _private: Some(workspace),
+            });
+        }
+        fs::write(
+            workspace.path().join("manifest.json"),
+            serde_json::to_vec(&Manifest {
+                version: CACHE_VERSION,
+                basis: before,
+                inputs: observed,
+                outputs,
+            })?,
+        )?;
+        let pin = cache::Pin::acquire(&stage, workspace.path())?;
+        cache::publish(&stage, workspace)?;
+        if verbose {
+            eprintln!("flux: prepared Flutter build hooks");
+        }
+        Ok(Self {
+            data,
+            native,
+            _pin: Some(pin),
+            _private: None,
+        })
+    }
+
+    pub(super) fn require_no_native_installation(&self) -> Result<()> {
+        if self.native.is_empty() {
+            Ok(())
+        } else {
+            Err(Unsupported("native hook assets require installation").into())
+        }
+    }
+}
+
+fn plan<'a>(
+    closure: &'a BTreeMap<String, PathBuf>,
+    graph: &'a PackageGraph,
+) -> Result<Vec<Plan<'a>>> {
+    let app = graph.roots.first().context("missing project package")?;
+    let edges: BTreeMap<_, Vec<_>> = graph
+        .packages
+        .iter()
+        .filter(|entry| closure.contains_key(&entry.name))
+        .map(|entry| {
+            let deps = entry.dependencies.iter().chain(
+                (&entry.name == app)
+                    .then_some(entry.dev_dependencies.iter())
+                    .into_iter()
+                    .flatten(),
+            );
+            (entry.name.as_str(), deps.map(String::as_str).collect())
+        })
+        .collect();
+    ensure!(
+        edges.len() == closure.len()
+            && edges
+                .values()
+                .flatten()
+                .all(|dep| closure.contains_key(*dep)),
+        "package graph changed during hook preparation"
+    );
+    let mut hooks = BTreeMap::new();
+    for (name, path) in closure {
+        match fs::metadata(path.join("hook/build.dart")) {
+            Ok(meta) => ensure!(meta.is_file(), "build hook for {name} is not a file"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("finding build hook for {name}"));
+            }
+        }
+        hooks.insert(name.as_str(), path.as_path());
+    }
+    let mut waiting = BTreeMap::new();
+    for (&name, &path) in &hooks {
+        let mut seen = BTreeSet::from([name]);
+        let mut pending = edges[name].clone();
+        let mut prerequisites = BTreeSet::new();
+        while let Some(dep) = pending.pop() {
+            process::check(None)?;
+            if seen.insert(dep) {
+                if hooks.contains_key(dep) {
+                    prerequisites.insert(dep);
+                } else {
+                    pending.extend(edges[dep].iter().copied());
+                }
+            }
+        }
+        waiting.insert(name, (path, prerequisites));
+    }
+    let mut ordered = Vec::with_capacity(hooks.len());
+    let mut done = BTreeSet::new();
+    while !waiting.is_empty() {
+        let (&name, _) = waiting
+            .iter()
+            .find(|(_, (_, deps))| deps.is_subset(&done))
+            .context("package dependency cycle contains multiple build hooks")?;
+        let (package, _) = waiting.remove(name).context("missing planned hook")?;
+        ordered.push(Plan {
+            name,
+            package,
+            edges: edges[name].clone(),
+        });
+        done.insert(name);
+    }
+    Ok(ordered)
+}
+
+fn user_defines(pubspec: &Path) -> Result<BTreeMap<String, BTreeMap<String, Value>>> {
+    let spec: serde_norway::Value = serde_norway::from_slice(&fs::read(pubspec)?)?;
+    let Some(hooks) = spec.get("hooks").filter(|hooks| !hooks.is_null()) else {
+        return Ok(BTreeMap::new());
+    };
+    ensure!(hooks.is_mapping(), "expected hooks to be a map");
+    hooks
+        .get("user_defines")
+        .filter(|defines| !defines.is_null())
+        .map_or_else(
+            || Ok(BTreeMap::new()),
+            |defines| {
+                serde_norway::from_value(defines.clone())
+                    .context("invalid hooks.user_defines; expected package maps with string keys")
+            },
+        )
+}
+
+fn tester_config(compiler: Option<&Value>) -> Value {
+    let os = std::env::consts::OS;
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        arch => arch,
+    };
+    let mut code =
+        json!({"target_os": os, "target_architecture": arch, "link_mode_preference": "dynamic"});
+    if cfg!(target_os = "macos") {
+        code["macos"] = json!({"target_version": 13});
+    }
+    if let Some(compiler) = compiler {
+        code["c_compiler"] = compiler.clone();
+    }
+    json!({"build_asset_types": [CODE, DATA], "linking_enabled": false, "extensions": { "code_assets": code }})
+}
+
+fn hook_environment() -> BTreeMap<OsString, OsString> {
+    std::env::vars_os()
+        .filter(|(key, _)| {
+            let name = key.to_string_lossy().to_ascii_uppercase();
+            matches!(
+                name.as_str(),
+                "ANDROID_HOME"
+                    | "ANDROID_NDK"
+                    | "ANDROID_NDK_HOME"
+                    | "ANDROID_NDK_LATEST_HOME"
+                    | "ANDROID_NDK_ROOT"
+                    | "APPDATA"
+                    | "GOPATH"
+                    | "HOME"
+                    | "LIBCLANG_PATH"
+                    | "LOCALAPPDATA"
+                    | "PATH"
+                    | "PATHEXT"
+                    | "PROGRAMDATA"
+                    | "PROCESSOR_ARCHITECTURE"
+                    | "SYSTEMDRIVE"
+                    | "SYSTEMROOT"
+                    | "TEMP"
+                    | "TMP"
+                    | "TMPDIR"
+                    | "USERPROFILE"
+                    | "WINDIR"
+                    | "HTTP_PROXY"
+                    | "HTTPS_PROXY"
+                    | "NO_PROXY"
+            ) || [
+                "CARGO_", "CCACHE_", "DOTNET_", "NIX_", "NUGET_", "RUSTUP_", "CONAN_",
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        })
+        .collect()
+}
+
+fn option(prefix: &str, path: &Path) -> OsString {
+    let mut arg = OsString::from(prefix);
+    arg.push(path);
+    arg
+}
+
+fn run(
+    command: &mut Command,
+    dir: &Path,
+    deadline: Instant,
+    spawn: impl FnOnce(&mut Command) -> Result<process::Process>,
+) -> Result<()> {
+    let stdout = dir.join("stdout.txt");
+    let stderr = dir.join("stderr.txt");
+    command
+        .stdin(Stdio::null())
+        .stdout(File::create(&stdout)?)
+        .stderr(File::create(&stderr)?);
+    let mut child = spawn(command)?;
+    let status = child.wait(deadline)?;
+    drop(child);
+    if !status.success() {
+        let out = fs::read(stdout)?;
+        let err = fs::read(stderr)?;
+        bail!(
+            "Dart exited with {status}\n{}{}",
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(&err)
+        );
+    }
+    Ok(())
+}
+
+fn compile_command(
+    sdk: &SdkArtifacts,
+    cwd: &Path,
+    packages: &Path,
+    kernel: &Path,
+    depfile: &Path,
+) -> Command {
+    let mut command = Command::new(&sdk.dart);
+    command.current_dir(cwd).args(["compile", "kernel"]).args([
+        option("--packages=", packages),
+        option("--output=", kernel),
+        option("--depfile=", depfile),
+    ]);
+    command
+}
+
+fn probe(
+    sdk: &SdkArtifacts,
+    cache: &Path,
+    identity: &cache::Fingerprint,
+    refresh: bool,
+    environment: &BTreeMap<OsString, OsString>,
+) -> Result<()> {
+    let successful = cache.join("dart-probe-v1");
+    let identity = serde_json::to_string(identity)?;
+    if !refresh && fs::read_to_string(&successful).is_ok_and(|previous| previous == identity) {
+        return Ok(());
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("probe-")
+        .tempdir_in(cache)?;
+    let dir = dir.path();
+    let source = dir.join("hook_probe.dart");
+    let kernel = dir.join("probe.dill");
+    let depfile = dir.join("probe.dill.d");
+    let packages = dir.join("package_config.json");
+    let result = dir.join("hook-probe-result");
+    fs::write(
+        &source,
+        r#"
+import 'dart:io';
+void main(List<String> args) =>
+    File(args.single.substring('--config='.length)).writeAsStringSync('hooks protocol ok');
+"#,
+    )?;
+    fs::write(&packages, r#"{"configVersion":2,"packages":[]}"#)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let prepare = || -> Result<()> {
+        let mut compiler = compile_command(sdk, dir, &packages, &kernel, &depfile);
+        compiler.arg(&source);
+        run(&mut compiler, dir, deadline, process::Process::spawn)?;
+        ensure!(
+            inputs::depfile(&depfile, dir)?.contains(&source),
+            "hook probe depfile did not report its entry"
+        );
+        let mut dart = Command::new(&sdk.dart);
+        dart.current_dir(dir)
+            .env_clear()
+            .envs(environment)
+            .arg(option("--packages=", &packages))
+            .arg(&kernel)
+            .arg(option("--config=", &result));
+        run(&mut dart, dir, deadline, process::Process::spawn)?;
+        ensure!(
+            fs::read(&result)? == b"hooks protocol ok",
+            "hook probe did not run the compiled entry"
+        );
+        Ok(())
+    };
+    if let Err(error) = prepare() {
+        process::check(None)?;
+        return Err(error.context(Unsupported(
+            "SDK does not support the Dart build hook tool protocol",
+        )));
+    }
+    process::check(None)?;
+    crate::cache::atomic_write(&successful, &identity)?;
+    Ok(())
+}
+
+fn read_output(path: &Path, package: &str) -> Result<Output> {
+    serde_json::from_slice(&fs::read(path).context("missing build hook output")?)
+        .with_context(|| format!("reading build hook output for {package}"))
+}
+
+fn cached_assets(
+    dir: &Path,
+    plan: &[Plan<'_>],
+    expected: &inputs::Fingerprints,
+) -> Result<(Vec<HookData>, Vec<Asset>)> {
+    let mut data = Vec::new();
+    let mut native = Vec::new();
+    let mut outputs = inputs::Fingerprints::new();
+    for hook in plan {
+        process::check(None)?;
+        let path = dir.join(hook.name).join("output.json");
+        let output = read_output(&path, hook.name)?;
+        validate_output(hook.name, &output, &mut data, &mut outputs)?;
+        native.extend(output.assets.into_iter().filter(|asset| asset.kind == CODE));
+        inputs::observe(&mut outputs, path)?;
+    }
+    ensure!(
+        &outputs == expected,
+        "hook cache manifest does not match output"
+    );
+    validate_destinations(&data, &native)?;
+    Ok((data, native))
+}
+
+fn validate_destinations(data: &[HookData], native: &[Asset]) -> Result<()> {
+    let mut keys = BTreeSet::new();
+    for asset in data {
+        ensure!(
+            keys.insert(destination_name(&asset.key)),
+            "duplicate hook data destination {:?}",
+            asset.key
+        );
+    }
+    for key in &keys {
+        for (index, _) in key.match_indices('/') {
+            ensure!(
+                !keys.contains(&key[..index]),
+                "conflicting hook data destinations {:?} and {key:?}",
+                &key[..index]
+            );
+        }
+    }
+    let mut basenames = BTreeSet::new();
+    for asset in native {
+        if let Some(path) = asset.field("file") {
+            let basename = Path::new(path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .context("invalid hook library basename")?;
+            ensure!(
+                basenames.insert(destination_name(basename)),
+                "duplicate hook library destination {basename:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn destination_name(name: &str) -> Cow<'_, str> {
+    if cfg!(windows) {
+        Cow::Owned(name.to_lowercase())
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+fn validate_output(
+    package: &str,
+    result: &Output,
+    data: &mut Vec<HookData>,
+    outputs: &mut inputs::Fingerprints,
+) -> Result<()> {
+    ensure!(
+        matches!(result.status.as_deref(), None | Some("success")),
+        "hook did not report success"
+    );
+    ensure!(
+        result.assets_for_linking.is_empty(),
+        "hook routed assets to a link hook with linking disabled"
+    );
+    let mut data_ids = BTreeSet::new();
+    let mut code_ids = BTreeSet::new();
+    for (routed, assets) in [(false, &result.assets), (true, &result.assets_for_build)] {
+        for asset in assets {
+            let file = validate_asset(asset, package, routed)?;
+            if let Some(path) = file {
+                inputs::observe(outputs, path.to_owned())?;
+            }
+            match asset.kind.as_str() {
+                DATA => {
+                    let name = asset.field("name").context("data asset has no name")?;
+                    let key = hook_data_key(package, name)?;
+                    ensure!(
+                        data_ids.insert(key.clone()),
+                        "duplicate hook data asset {key:?}"
+                    );
+                    if !routed {
+                        data.push(HookData {
+                            key,
+                            file: file.context("data asset has no file")?.to_owned(),
+                        });
+                    }
+                }
+                CODE => {
+                    let id = asset.field("id").context("code asset has no ID")?;
+                    ensure!(
+                        code_ids.insert((routed, id)),
+                        "duplicate hook code asset {id:?}"
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Asset {
+    fn field(&self, key: &str) -> Option<&str> {
+        self.encoding.get(key).and_then(Value::as_str)
+    }
+}
+
+fn validate_asset<'a>(asset: &'a Asset, package: &str, routed: bool) -> Result<Option<&'a Path>> {
+    let encoding = &asset.encoding;
+    let file = match asset.kind.as_str() {
+        DATA => {
+            ensure!(
+                asset.field("package") == Some(package),
+                "invalid hook data asset package"
+            );
+            let name = asset
+                .field("name")
+                .context("hook data asset requires a name")?;
+            ensure!(
+                valid_asset_name(name),
+                "invalid hook data asset name {name:?}"
+            );
+            true
+        }
+        CODE => {
+            let id = asset
+                .field("id")
+                .and_then(|id| id.strip_prefix("package:"))
+                .and_then(|id| id.split_once('/'));
+            ensure!(
+                id.is_some_and(|(owner, name)| owner == package && valid_asset_name(name)),
+                "invalid hook code asset ID"
+            );
+            let mode = encoding
+                .get("link_mode")
+                .context("code asset requires a link mode")?;
+            match mode["type"].as_str() {
+                Some("dynamic_loading_bundle") => true,
+                Some("static") if routed => true,
+                Some("dynamic_loading_system") => {
+                    ensure!(
+                        mode["uri"]
+                            .as_str()
+                            .is_some_and(|path| !path.is_empty() && !path.contains('\0')),
+                        "invalid system code asset path"
+                    );
+                    false
+                }
+                Some("dynamic_loading_process" | "dynamic_loading_executable") => false,
+                _ => return Err(Unsupported("unsupported hook code asset link mode").into()),
+            }
+        }
+        METADATA => {
+            ensure!(
+                routed && asset.field("key").is_some_and(|key| !key.is_empty()),
+                "invalid hook metadata routing or key"
+            );
+            return Ok(None);
+        }
+        _ => {
+            return Err(
+                anyhow::Error::new(Unsupported("unsupported build hook asset protocol"))
+                    .context(format!("hook asset type {:?}", asset.kind)),
+            );
+        }
+    };
+    if !file && encoding.get("file").is_none_or(Value::is_null) {
+        return Ok(None);
+    }
+    let path = Path::new(
+        asset
+            .field("file")
+            .context("hook asset requires a file path")?,
+    );
+    ensure!(
+        path.is_absolute() && fs::metadata(path).is_ok_and(|meta| meta.is_file()),
+        "missing or invalid hook asset file {}",
+        path.display()
+    );
+    Ok(Some(path))
+}
+
+pub(super) fn valid_asset_name(name: &str) -> bool {
+    !name.contains(['\\', '\0'])
+        && name.split('/').all(|part| {
+            !part.is_empty()
+                && !matches!(part, "." | "..")
+                && (!cfg!(windows) || !part.as_bytes().contains(&b':'))
+        })
+}

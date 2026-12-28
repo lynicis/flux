@@ -1,0 +1,655 @@
+use super::{
+    DirectSdk, accept_runner_barrier, direct_live_command, direct_live_project,
+    wait_runner_condition,
+};
+use std::{
+    fs,
+    io::Read,
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Duration,
+};
+
+fn hermetic_project() -> DirectSdk {
+    let sdk = DirectSdk::new();
+    let dart = sdk.sdk.join("bin/cache/dart-sdk/bin");
+    let suffix = std::env::consts::EXE_SUFFIX;
+    fs::copy(
+        dart.join(format!("dartaotruntime{suffix}")),
+        dart.join(format!("dart{suffix}")),
+    )
+    .unwrap();
+    fs::create_dir(sdk.root.join("hook")).unwrap();
+    fs::write(sdk.root.join("hook/build.dart"), "void main() {}").unwrap();
+    fs::write(sdk.root.join("hook/link.dart"), "void main() {}").unwrap();
+    fs::create_dir(sdk.root.join("src")).unwrap();
+    let workspace = sdk.root.parent().unwrap();
+    fs::write(workspace.join("imported path.dart"), "import1").unwrap();
+    fs::write(workspace.join("external input"), "first").unwrap();
+    sdk
+}
+
+#[test]
+fn direct_hooks_validate_inputs_and_outputs_independently_of_assembly() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = hermetic_project();
+    let capture = sdk.root.join(".dart_tool/capture");
+    let key = "packages/example/generated.txt";
+    let invoke = |args: &[&str]| {
+        sdk.command()
+            .args(args)
+            .env("FAKE_SDK_BUNDLE_CAPTURE", &capture)
+            .output()
+            .unwrap()
+    };
+    let run = |args: &[&str], expected: &str| {
+        let output = invoke(args);
+        assert!(output.status.success(), "{output:?}");
+        let bundle = PathBuf::from(fs::read_to_string(&capture).unwrap());
+        assert_eq!(fs::read_to_string(bundle.join(key)).unwrap(), expected);
+        bundle
+    };
+    let entries = || {
+        fs::read_to_string(sdk.root.join(".dart_tool/hook-entries"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+
+    let bundle = run(&[], "first:import1:base");
+    assert_eq!(entries(), 1);
+    fs::remove_file(bundle.join(key)).unwrap();
+    run(&[], "first:import1:base");
+    assert_eq!(entries(), 1, "asset assembly repair replayed a valid hook");
+
+    let imported = sdk.root.parent().unwrap().join("imported path.dart");
+    let stamp = fs::metadata(&imported).unwrap().modified().unwrap();
+    fs::write(&imported, "import2").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&imported)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    run(&[], "first:import2:base");
+    assert_eq!(
+        entries(),
+        2,
+        "transitive Dart source digest did not invalidate the hook"
+    );
+
+    fs::write(sdk.root.join("src/new.c"), "// new native source").unwrap();
+    run(&[], "first:import2:new C");
+    assert_eq!(entries(), 3, "new hook package sources were not discovered");
+
+    fs::write(sdk.root.parent().unwrap().join("external input"), "second").unwrap();
+    run(&[], "second:import2:new C");
+    assert_eq!(entries(), 4, "declared external input was ignored");
+
+    // Delete the hook-produced bytes, leaving both manifests and the assembled bundle intact.
+    let output = find_generated_data(&sdk.root.join(".dart_tool/flux_test/bundles/hooks")).unwrap();
+    fs::remove_file(output).unwrap();
+    run(&[], "second:import2:new C");
+    assert_eq!(entries(), 5, "missing hook data was not repaired");
+    run(&["--no-cache"], "second:import2:new C");
+    assert_eq!(entries(), 6, "--no-cache reused a hook result");
+
+    let mode = sdk.root.join(".dart_tool/hook-mode");
+    fs::write(&mode, "fail").unwrap();
+    let failed = invoke(&["--no-cache"]);
+    assert!(!failed.status.success(), "{failed:?}");
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("fixture hook failed"));
+    assert_eq!(entries(), 7, "failed hooks are not retried");
+    fs::remove_file(mode).unwrap();
+    run(&[], "second:import2:new C");
+    assert_eq!(
+        entries(),
+        7,
+        "a failed refresh displaced the previous hook generation"
+    );
+}
+
+#[test]
+fn direct_hooks_close_fallback_only_on_launch() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = hermetic_project();
+    let entries = sdk.root.join(".dart_tool/hook-entries");
+    fs::write(sdk.root.join(".dart_tool/hook-mode"), "native").unwrap();
+
+    let late = sdk.command().output().unwrap();
+    assert_eq!(late.status.code(), Some(1), "{late:?}");
+    let diagnostic = String::from_utf8_lossy(&late.stderr);
+    assert!(diagnostic.contains("explicit"), "{late:?}");
+    assert!(diagnostic.contains("flux test --flutter"), "{late:?}");
+    assert!(!diagnostic.contains("using flutter test"), "{late:?}");
+    assert_eq!(fs::read(&entries).unwrap(), b"build\n");
+
+    // Raw code can be validated and cached even when installation is unsupported.
+    let early = sdk.command().output().unwrap();
+    assert_eq!(early.status.code(), Some(7), "{early:?}");
+    assert!(String::from_utf8_lossy(&early.stderr).contains("using flutter test"));
+    assert_eq!(
+        String::from_utf8_lossy(&early.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["test", "--no-pub", "test/widget_test.dart"]
+    );
+    assert_eq!(
+        fs::read(&entries).unwrap(),
+        b"build\n",
+        "cache hit relaunched a build hook"
+    );
+    assert!(!sdk.launches().contains("suite-worker"));
+}
+
+#[test]
+fn direct_hooks_reject_invalid_outputs_before_publishing() {
+    use serde_json::json;
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = hermetic_project();
+    let controls = sdk.root.join(".dart_tool");
+    let data = |name, file| {
+        json!({
+            "type": "data_assets/data",
+            "encoding": {"package": "example", "name": name, "file": file}
+        })
+    };
+    let mut cases = [
+        (
+            json!({"assets": [data("x", "$DATA.missing")]}),
+            "missing or invalid hook asset file",
+        ),
+        (
+            json!({"assets": [data("x", "$DATA"), data("%78", "$DATA")]}),
+            "duplicate hook data asset",
+        ),
+        (
+            json!({"assets": [data("x", "$DATA"), data("x/child", "$DATA")]}),
+            "conflicting hook data destinations",
+        ),
+        (
+            json!({"assets": [data("%2e%2e/out", "$DATA")]}),
+            "invalid hook data asset name",
+        ),
+        (
+            json!({"assets_for_linking": {"example": [data("x", "$DATA")]}}),
+            "linking disabled",
+        ),
+        (
+            json!({"status": "failure", "failure_details": {"type": "infra"}}),
+            "hook did not report success",
+        ),
+    ];
+    for (output, diagnostic) in &mut cases {
+        output["timestamp"] = json!("2026-01-01 00:00:00.000");
+        fs::write(controls.join("hook-output"), output.to_string()).unwrap();
+        let result = sdk.command().output().unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(stderr.contains(*diagnostic), "{result:?}");
+        assert!(
+            !stderr.contains("prepared Flutter build hooks"),
+            "{result:?}"
+        );
+        assert!(!stderr.contains("using flutter test"), "{result:?}");
+    }
+    assert!(!sdk.launches().contains("suite-worker"));
+    assert_eq!(
+        fs::read_to_string(controls.join("hook-entries"))
+            .unwrap()
+            .lines()
+            .count(),
+        cases.len(),
+        "an invalid hook was retried or cached"
+    );
+}
+
+#[test]
+fn direct_hooks_delegate_if_sdk_cannot_compile_a_disposable_hook() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = hermetic_project();
+    let output = sdk
+        .command()
+        .env("FAKE_SDK_HOOK_TOOLS_UNSUPPORTED", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("using flutter test") && stderr.contains("hook"),
+        "{output:?}"
+    );
+    assert!(!sdk.root.join(".dart_tool/hook-entries").exists());
+    assert!(!sdk.launches().contains("suite-worker"));
+}
+
+#[test]
+fn direct_hooks_fatal_compilation_cancels_before_or_after_hook_launch() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    for after_launch in [false, true] {
+        let sdk = hermetic_project();
+        let hook = barrier();
+        let path = if after_launch {
+            fs::write(sdk.root.join(".dart_tool/hook-mode"), "hold").unwrap();
+            "hook-barrier"
+        } else {
+            "hook-compile-barrier"
+        };
+        fs::write(
+            sdk.root.join(".dart_tool").join(path),
+            hook.local_addr().unwrap().to_string(),
+        )
+        .unwrap();
+        let compiler = barrier();
+        let child = sdk
+            .command()
+            .env(
+                "FAKE_SDK_COMPILER_BARRIER",
+                compiler.local_addr().unwrap().to_string(),
+            )
+            .env("FAKE_SDK_MODE", "application-compile-error")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let hook_socket = accept_runner_barrier(&hook);
+        let compiler_socket = accept_runner_barrier(&compiler);
+        if let Some(socket) = &compiler_socket {
+            socket.shutdown(std::net::Shutdown::Both).unwrap();
+        }
+        let drained = hook_socket.as_ref().is_some_and(|socket| {
+            read_barrier(socket, if after_launch { b'H' } else { b'K' });
+            reaped(socket)
+        });
+        drop(hook_socket);
+        let output = child.wait_with_output().unwrap();
+        assert!(compiler_socket.is_some() && drained, "{output:?}");
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("fixture application diagnostic"),
+            "{output:?}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains("using flutter test"),
+            "{output:?}"
+        );
+        assert!(!sdk.launches().contains("suite-worker"));
+        assert_eq!(
+            fs::read(sdk.root.join(".dart_tool/hook-entries")).unwrap_or_default(),
+            if after_launch {
+                b"build\n".as_slice()
+            } else {
+                &[]
+            },
+            "a build hook launched after compilation had failed"
+        );
+    }
+}
+
+#[test]
+fn direct_hooks_do_not_launch_if_admitted_metadata_changes_during_compilation() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = hermetic_project();
+    let listener = barrier();
+    let tool = sdk.root.join(".dart_tool");
+    fs::write(
+        tool.join("hook-compile-barrier"),
+        listener.local_addr().unwrap().to_string(),
+    )
+    .unwrap();
+    let child = sdk
+        .command()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let socket = accept_runner_barrier(&listener).expect("hook compiler did not start");
+    read_barrier(&socket, b'K');
+    let config = tool.join("package_config.json");
+    let mut packages: serde_json::Value =
+        serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    packages["packages"][1]["rootUri"] = serde_json::json!("../wrong-while-compiling/");
+    fs::write(config, packages.to_string()).unwrap();
+    drop(socket);
+
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("package metadata changed"),
+        "{output:?}"
+    );
+    assert!(!tool.join("hook-entries").exists());
+    assert!(!sdk.launches().contains("suite-worker"));
+}
+
+#[test]
+fn direct_hooks_fatal_hook_cancels_and_drains_compiler() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = hermetic_project();
+    let hook = barrier();
+    let compiler = barrier();
+    fs::write(sdk.root.join(".dart_tool/hook-mode"), "hold-fail").unwrap();
+    fs::write(
+        sdk.root.join(".dart_tool/hook-barrier"),
+        hook.local_addr().unwrap().to_string(),
+    )
+    .unwrap();
+    let child = sdk
+        .command()
+        .env(
+            "FAKE_SDK_COMPILER_BARRIER",
+            compiler.local_addr().unwrap().to_string(),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let hook_socket = accept_runner_barrier(&hook);
+    let compiler_socket = accept_runner_barrier(&compiler);
+    drop(hook_socket);
+    let drained = compiler_socket.as_ref().is_some_and(|socket| {
+        read_barrier(socket, b'C');
+        reaped(socket)
+    });
+    drop(compiler_socket);
+    let output = child.wait_with_output().unwrap();
+    assert!(drained, "{output:?}");
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("fixture hook failed"),
+        "{output:?}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("using flutter test"),
+        "{output:?}"
+    );
+    assert_eq!(
+        fs::read(sdk.root.join(".dart_tool/hook-entries")).unwrap(),
+        b"build\n"
+    );
+    assert!(!sdk.launches().contains("suite-worker"));
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_hooks_interrupt_drains_without_replay() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = hermetic_project();
+    let listener = barrier();
+    fs::write(sdk.root.join(".dart_tool/hook-mode"), "hold").unwrap();
+    fs::write(
+        sdk.root.join(".dart_tool/hook-barrier"),
+        listener.local_addr().unwrap().to_string(),
+    )
+    .unwrap();
+    let mut child = sdk
+        .command()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let socket = accept_runner_barrier(&listener);
+    if let Some(socket) = &socket {
+        read_barrier(socket, b'H');
+    }
+    // SAFETY: signal only the positive PID of the child we own.
+    assert_eq!(
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) },
+        0
+    );
+    let drained = socket.as_ref().is_some_and(reaped);
+    let finished = wait_runner_condition(|| child.try_wait().unwrap().is_some());
+    drop(socket);
+    let output = child.wait_with_output().unwrap();
+    assert!(finished && drained, "{output:?}");
+    assert_eq!(output.status.code(), Some(130), "{output:?}");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("using flutter test"));
+    assert!(!sdk.launches().contains("suite-worker"));
+    assert_eq!(
+        fs::read(sdk.root.join(".dart_tool/hook-entries")).unwrap(),
+        b"build\n"
+    );
+}
+
+fn barrier() -> TcpListener {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    listener
+}
+
+fn read_barrier(mut socket: &TcpStream, expected: u8) {
+    socket.set_nonblocking(false).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+    let mut byte = [0];
+    socket.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, [expected]);
+}
+
+fn reaped(mut socket: &TcpStream) -> bool {
+    match socket.read(&mut [0]) {
+        Ok(0) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => true,
+        result => panic!("SDK process socket did not close: {result:?}"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn direct_hooks_validate_selected_macos_compiler_and_sdk() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = hermetic_project();
+    let controls = sdk.root.join(".dart_tool");
+    let toolchain = sdk.root.parent().unwrap().join("toolchain");
+    fs::create_dir_all(toolchain.join("SDK")).unwrap();
+    fs::write(toolchain.join("SDK/SDKSettings.json"), "identity1").unwrap();
+    let xcrun = toolchain.join("xcrun");
+    fs::write(&xcrun, "#!/bin/sh\ncase \"$1\" in\n--find) printf '%s/%s\\n' \"$DEVELOPER_DIR\" \"$2\";;\n--show-sdk-path) printf '%s/SDK\\n' \"$DEVELOPER_DIR\";;\nesac\n").unwrap();
+    fs::set_permissions(&xcrun, fs::Permissions::from_mode(0o755)).unwrap();
+    for tool in ["clang", "ar", "ld"] {
+        fs::write(toolchain.join(tool), "tool-one").unwrap();
+    }
+    fs::write(
+        controls.join("expected-tool"),
+        toolchain.join("clang").to_str().unwrap(),
+    )
+    .unwrap();
+    let capture = controls.join("bundle-capture");
+    let run = || {
+        let result = sdk
+            .command()
+            .env("PATH", &toolchain)
+            .env("DEVELOPER_DIR", &toolchain)
+            .env("FAKE_SDK_BUNDLE_CAPTURE", &capture)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let bundle = PathBuf::from(fs::read_to_string(&capture).unwrap());
+        fs::read_to_string(bundle.join("packages/example/generated.txt")).unwrap()
+    };
+    assert_eq!(run(), "first:import1:base:tool-one");
+    assert_eq!(run(), "first:import1:base:tool-one");
+    assert_eq!(fs::read(controls.join("hook-entries")).unwrap(), b"build\n");
+    fs::write(toolchain.join("clang"), "tool-two").unwrap();
+    assert_eq!(run(), "first:import1:base:tool-two");
+    fs::write(toolchain.join("SDK/SDKSettings.json"), "identity2").unwrap();
+    assert_eq!(run(), "first:import1:base:tool-two");
+    assert_eq!(
+        fs::read(controls.join("hook-entries")).unwrap(),
+        b"build\nbuild\nbuild\n"
+    );
+}
+
+fn find_generated_data(path: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(path).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.file_name().is_some_and(|name| name == "generated.txt") {
+            return Some(path);
+        }
+        if path.is_dir()
+            && let Some(found) = find_generated_data(&path)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+const PACKAGES: &str = "environment:\n  sdk: '>=3.4.0 <4.0.0'\n";
+const HOOK_DEPS: &str = "  hooks: 2.2.0\n  data_assets: 0.20.0\n  code_assets: 2.2.0\n";
+
+const ROUTED_HOOK: &str = r#"
+import 'dart:io';
+import 'package:hooks/hooks.dart';
+import 'package:data_assets/data_assets.dart';
+
+void main(List<String> args) async => await build(args, (input, output) async {
+  final file = File.fromUri(input.outputDirectory.resolve('route.txt'));
+  file.writeAsStringSync('from dependency');
+  output.assets.data.add(DataAsset(package: input.packageName, name: 'route.txt', file: file.uri),
+    routing: const ToBuildHooks());
+  Directory('.dart_tool').createSync();
+  File('.dart_tool/build-mark').writeAsStringSync('ran\n', mode: FileMode.append);
+});
+"#;
+
+const CONSUMING_HOOK: &str = r#"
+import 'dart:convert';
+import 'dart:io';
+import 'package:hooks/hooks.dart';
+import 'package:code_assets/code_assets.dart';
+import 'package:data_assets/data_assets.dart';
+
+void main(List<String> args) async => await build(args, (input, output) async {
+  final wire = jsonDecode(File(args.single.substring('--config='.length)).readAsStringSync());
+  final config = input.config;
+  final arch = AbiName[Platform.version.split('"')[1]];
+  if (!config.buildDataAssets || !config.buildCodeAssets || config.linkingEnabled ||
+      config.code.targetOS.name != Platform.operatingSystem ||
+      config.code.targetArchitecture.name != arch || config.code.linkModePreference.name != 'dynamic' ||
+      Directory.current.path != input.packageRoot.toFilePath().replaceFirst(RegExp(r'[/\\]$'), '') ||
+      Platform.environment.containsKey('FLUX_TEST_HOOK_SECRET') ||
+      wire['user_defines']['workspace_pubspec']['defines']['tag'] != 'fixture tag' ||
+      !wire['user_defines']['workspace_pubspec']['base_path'].endsWith('pubspec.yaml')) {
+    throw StateError('Incorrect tester hook inputs');
+  }
+  final routed = input.assets.encodedAssets['z_route']!.single.asDataAsset;
+  final text = File.fromUri(routed.file).readAsStringSync();
+  final file = File.fromUri(input.outputDirectory.resolve('final.txt'));
+  file.writeAsStringSync('$text + bundled');
+  output.assets.data.add(DataAsset(package: input.packageName, name: 'generated/final%23data.txt', file: file.uri));
+  Directory('.dart_tool').createSync();
+  File('.dart_tool/build-mark').writeAsStringSync('ran\n', mode: FileMode.append);
+});
+
+const AbiName = {
+  'macos_arm64': 'arm64', 'macos_x64': 'x64', 'linux_arm64': 'arm64',
+  'linux_x64': 'x64', 'windows_arm64': 'arm64', 'windows_x64': 'x64',
+  'linux_riscv64': 'riscv64',
+};
+"#;
+
+fn hook_package(root: &Path, name: &str, dependencies: &str, hook: &str) {
+    let package = root.join(name);
+    fs::create_dir_all(package.join("hook")).unwrap();
+    fs::write(
+        package.join("pubspec.yaml"),
+        format!("name: {name}\n{PACKAGES}dependencies:\n{HOOK_DEPS}{dependencies}"),
+    )
+    .unwrap();
+    fs::write(package.join("hook/build.dart"), hook).unwrap();
+    fs::write(
+        package.join("hook/link.dart"),
+        "import 'dart:io'; void main() { File('link-mark').writeAsStringSync('ran'); exit(91); }",
+    )
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires installed Flutter and cached hooks 2.2.0, data_assets 0.20.0 and code_assets 2.2.0"]
+fn direct_live_hooks_bundle_data_from_a_root_dev_dependency() {
+    let (dir, sdk) = direct_live_project();
+    let root = dir.path();
+    let unreachable_hook =
+        "import 'dart:io'; void main() { File('build-mark').writeAsStringSync('ran'); exit(92); }";
+    hook_package(root, "negative", "", unreachable_hook);
+    hook_package(root, "z_route", "", ROUTED_HOOK);
+    hook_package(
+        root,
+        "a_bundle",
+        "  z_route:\n    path: ../z_route\ndev_dependencies:\n  negative:\n    path: ../negative\n",
+        CONSUMING_HOOK,
+    );
+    let spec = format!(
+        "name: example\n{PACKAGES}dependencies:\n  flutter:\n    sdk: flutter\n\
+         dev_dependencies:\n  flutter_test:\n    sdk: flutter\n  a_bundle:\n    path: a_bundle\n\
+         hooks:\n  user_defines:\n    a_bundle:\n      tag: fixture tag\nflutter: {{}}\n"
+    );
+    fs::write(root.join("pubspec.yaml"), spec).unwrap();
+    let get = Command::new(sdk.join(if cfg!(windows) {
+        "bin/flutter.bat"
+    } else {
+        "bin/flutter"
+    }))
+    .current_dir(root)
+    .args(["pub", "get", "--offline"])
+    .output()
+    .unwrap();
+    assert!(get.status.success(), "{get:?}");
+    fs::write(
+        root.join("test/widget_test.dart"),
+        r#"
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  test('loads hook data by its package key', () async {
+    const key = 'packages/a_bundle/generated/final#data.txt';
+    expect(await rootBundle.loadString(key), 'from dependency + bundled');
+    final assets = await AssetManifest.loadFromAssetBundle(rootBundle);
+    expect(assets.getAssetVariants(key)!.single.key, key);
+    expect(assets.listAssets(), isNot(contains('packages/z_route/route.txt')));
+  });
+}
+"#,
+    )
+    .unwrap();
+
+    let output = direct_live_command(root, &sdk)
+        .env("FLUX_TEST_HOOK_SECRET", "must not reach hook")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("using flutter test"));
+    for package in ["z_route", "a_bundle"] {
+        assert_eq!(
+            fs::read(root.join(package).join(".dart_tool/build-mark")).unwrap(),
+            b"ran\n"
+        );
+        assert!(!root.join(package).join("link-mark").exists());
+    }
+    assert!(!root.join("negative/build-mark").exists());
+}

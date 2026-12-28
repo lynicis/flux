@@ -3,6 +3,7 @@
 mod arguments;
 mod cancellation;
 mod direct;
+mod launch;
 pub(crate) mod lifecycle;
 
 pub use arguments::flutter_option_takes_value;
@@ -12,6 +13,7 @@ use anyhow::{Context, Result};
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 
 pub(crate) fn run(root: &Path, args: &[OsString], verbose: bool) -> Result<()> {
     let _guard = lifecycle::project_guard(root, false)?;
@@ -47,6 +49,7 @@ pub(crate) fn run(root: &Path, args: &[OsString], verbose: bool) -> Result<()> {
         }
     }
     arguments::protect_project_graph(command.get_args().skip(2))?;
+    let launch = Arc::new(launch::Gate::default());
     // Only explicitly opted-in developer builds include this route, regardless of optimization.
     let reason = if forced {
         "--flutter requested".into()
@@ -59,7 +62,7 @@ pub(crate) fn run(root: &Path, args: &[OsString], verbose: bool) -> Result<()> {
                 let _subreaper = cancellation::Subreaper::install()
                     .context("adopting orphaned Flutter SDK processes")?;
                 match run.probe(no_cache, verbose) {
-                    Ok(()) => match run.execute(no_cache, verbose) {
+                    Ok(()) => match run.execute(no_cache, verbose, &launch) {
                         Err(error) if error.is::<direct::UnsupportedBundle>() => {
                             cancellation::Cancellation::check()?;
                             format!("{error:#}")
@@ -86,6 +89,7 @@ pub(crate) fn run(root: &Path, args: &[OsString], verbose: bool) -> Result<()> {
             Err(reason) => reason.to_string(),
         }
     };
+    launch.delegate(&reason)?;
     if verbose {
         eprintln!("flux: using flutter test --no-pub ({reason})");
     }
