@@ -52,11 +52,9 @@ jobs:
       - name: Deterministic SDK, lifecycle, clock and graph checks
         env:
           EVIDENCE: ${{ runner.temp }}/flutter-hermetic-evidence
-          RELEASE_CHECKS: ${{ inputs.release-checks || false }}
         shell: pwsh
         run: |
-          $flags = if ($env:RELEASE_CHECKS -eq 'true') { @('--release') } else { @() }
-          python .github/scripts/flutter_runner_qualification.py collect hermetic "$env:EVIDENCE" --commit "$env:GITHUB_SHA" @flags
+          python .github/scripts/flutter_runner_qualification.py collect hermetic "$env:EVIDENCE" --commit "$env:GITHUB_SHA" ${{ inputs.release-checks && '--release' || '' }}
           exit $LASTEXITCODE
       - name: Retain hermetic release receipts
         if: always() && inputs.release-checks
@@ -93,12 +91,9 @@ jobs:
           flutter-version: ${{ env.PINNED_FLUTTER }}
           evidence: ${{ runner.temp }}/flutter-runner-evidence
       - name: Independent Flutter references, graph, native hooks and direct execution
-        env:
-          RELEASE_CHECKS: ${{ inputs.release-checks || false }}
         shell: pwsh
         run: |
-          $flags = if ($env:RELEASE_CHECKS -eq 'true') { @('--release') } else { @() }
-          python .github/scripts/flutter_runner_qualification.py collect live "$env:FLUX_PARITY_ARTIFACT_DIR" --commit "$env:GITHUB_SHA" @flags
+          python .github/scripts/flutter_runner_qualification.py collect live "$env:FLUX_PARITY_ARTIFACT_DIR" --commit "$env:GITHUB_SHA" ${{ inputs.release-checks && '--release' || '' }}
           exit $LASTEXITCODE
       - name: Retain public fixture evidence
         if: always()
