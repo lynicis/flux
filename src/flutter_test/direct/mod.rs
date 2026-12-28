@@ -1,5 +1,6 @@
 mod bundle;
 mod compiler;
+pub(in crate::flutter_test) mod daemon;
 mod hooks;
 mod isolation;
 mod kernel_cache;
@@ -16,6 +17,8 @@ use crate::{package_config, pubspec::Pubspec, scripts::ScriptExit};
 use anyhow::{Context, Result, ensure};
 use bundle::Bundle;
 pub(super) use bundle::Unsupported as UnsupportedBundle;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
@@ -57,6 +60,7 @@ pub(super) struct Direct {
     project_packages: package_config::TestPackages,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
 struct Suite {
     path: PathBuf,
     config: Option<PathBuf>,
@@ -455,7 +459,7 @@ fn has_leading_annotation(source: &str) -> bool {
 
 impl Direct {
     fn state(&self) -> PathBuf {
-        self.root.join(".dart_tool/flux_test")
+        super::lifecycle::state_dir(&self.root)
     }
 
     fn workspace(&self) -> Result<TempDir> {
@@ -470,6 +474,7 @@ impl Direct {
     pub(super) fn execute(
         mut self,
         no_cache: bool,
+        no_daemon: bool,
         verbose: bool,
         launch: &Arc<Gate>,
     ) -> Result<()> {
@@ -478,7 +483,7 @@ impl Direct {
         let reporter = reporter::Reporter::new(self.request.expanded, self.suites.len());
         let suites = std::mem::take(&mut self.suites);
         let filtered = self.request.filters()?;
-        let deadline = start + Duration::from_secs(120);
+        let mut driver = daemon::Driver::new(no_daemon);
         let mut failures = isolation::CompileFailures::default();
         let prepared = process::prepare(
             launch,
@@ -486,7 +491,7 @@ impl Direct {
                 self.compile_runnable(
                     suites,
                     workspace.path(),
-                    deadline,
+                    &mut driver,
                     no_cache,
                     verbose,
                     &mut failures,
@@ -505,7 +510,12 @@ impl Direct {
             },
         );
         if verbose && !matches!(&prepared, Err(error) if error.is::<UnsupportedBundle>()) {
-            eprintln!("flux: direct Flutter execution (stateless)");
+            let mode = if driver.used {
+                "compiler daemon"
+            } else {
+                "stateless"
+            };
+            eprintln!("flux: direct Flutter execution ({mode})");
         }
         let (compiled, bundle) = prepared?;
         failures.report(&reporter);
@@ -569,7 +579,7 @@ impl Direct {
         &self,
         suites: &[Suite],
         workspace: &Path,
-        deadline: Instant,
+        driver: &mut daemon::Driver,
         refresh: bool,
         verbose: bool,
     ) -> Result<kernel_cache::Kernel> {
@@ -615,53 +625,36 @@ impl Direct {
         }
         body.push_str("    default: throw StateError('Unknown Test Suite: $path');\n  }\n}");
         let source = bootstrap_source(&self.packages, &imports, &body)?;
-        kernel_cache::prepare(
-            self,
-            suites,
+        let body_start = source.len() - body.len() - 1;
+        let mut line = 1;
+        let mut previous = 0;
+        for offset in &mut call_sites {
+            let next = body_start + *offset;
+            line += source.as_bytes()[previous..next]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count();
+            previous = next;
+            *offset = line;
+        }
+        driver.compile(
+            &self.root,
             workspace,
-            &source,
-            refresh,
-            verbose,
-            |bootstrap| {
-                let mut result = compiler::compile(
-                    &self.sdk,
-                    &self.root,
-                    compiler::Job {
-                        bootstrap,
-                        workspace,
-                        packages: &self.packages,
-                        defines: &self.request.defines,
-                        deadline,
-                        probe: false,
-                    },
-                );
-                if let Err(error) = &mut result
-                    && let Some(diagnostics) = error.downcast_mut::<compiler::Diagnostics>()
-                {
-                    let body_start = source.len() - body.len() - 1;
-                    let mut line = 1;
-                    let mut previous = 0;
-                    for offset in &mut call_sites {
-                        let next = body_start + *offset;
-                        line += source.as_bytes()[previous..next]
-                            .iter()
-                            .filter(|&&byte| byte == b'\n')
-                            .count();
-                        previous = next;
-                        *offset = line;
-                    }
-                    diagnostics.test_sources =
-                        diagnostics.find_test_sources(&self.root, bootstrap, |line| {
-                            let index = call_sites.binary_search(&line).ok()?;
-                            Some(suites[index].path.as_path())
-                        });
-                }
-                result
+            kernel_cache::Selection {
+                sdk: Cow::Borrowed(&self.sdk),
+                suites: Cow::Borrowed(suites),
+                defines: Cow::Borrowed(&self.request.defines),
+                source: Cow::Borrowed(&source),
+                call_sites: Cow::Borrowed(&call_sites),
+                refresh,
+                refresh_id: None,
+                verbose,
             },
         )
     }
 }
 
+#[derive(Clone, Deserialize, Serialize)]
 struct SdkArtifacts {
     root: PathBuf,
     dart: PathBuf,

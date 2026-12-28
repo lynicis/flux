@@ -15,6 +15,10 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
+pub(crate) fn compiler_daemon() -> Result<()> {
+    direct::daemon::entry()
+}
+
 pub(crate) fn run(root: &Path, args: &[OsString], verbose: bool) -> Result<()> {
     let _guard = lifecycle::project_guard(root, false)?;
     let cancellation = cancellation::Cancellation::install().context("handling Ctrl+C")?;
@@ -29,6 +33,7 @@ pub(crate) fn run(root: &Path, args: &[OsString], verbose: bool) -> Result<()> {
     command.current_dir(root).args(["test", "--no-pub"]);
     let mut forced = false;
     let mut no_cache = false;
+    let mut no_daemon = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if flutter_option_takes_value(arg) {
@@ -42,7 +47,7 @@ pub(crate) fn run(root: &Path, args: &[OsString], verbose: bool) -> Result<()> {
             }
             Some("--flutter") => forced = true,
             Some("--no-cache") => no_cache = true,
-            Some("--no-daemon") => {}
+            Some("--no-daemon") => no_daemon = true,
             _ => {
                 command.arg(arg);
             }
@@ -62,7 +67,7 @@ pub(crate) fn run(root: &Path, args: &[OsString], verbose: bool) -> Result<()> {
                 let _subreaper = cancellation::Subreaper::install()
                     .context("adopting orphaned Flutter SDK processes")?;
                 match run.probe(no_cache, verbose) {
-                    Ok(()) => match run.execute(no_cache, verbose, &launch) {
+                    Ok(()) => match run.execute(no_cache, no_daemon, verbose, &launch) {
                         Err(error) if error.is::<direct::UnsupportedBundle>() => {
                             cancellation::Cancellation::check()?;
                             format!("{error:#}")

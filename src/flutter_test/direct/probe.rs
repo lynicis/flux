@@ -50,7 +50,7 @@ impl Direct {
                 workspace: dir,
                 packages: &config,
                 defines: &[],
-                deadline,
+                deadline: Some(deadline),
                 probe: true,
             },
         )

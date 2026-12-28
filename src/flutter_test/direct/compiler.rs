@@ -3,15 +3,16 @@ use super::{
     process::{self, Process},
 };
 use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::time::Instant;
 use url::Url;
 
-#[derive(Debug)]
+#[derive(Debug, Deserialize, Serialize)]
 pub(super) struct Diagnostics {
     errors: usize,
     text: String,
@@ -124,137 +125,234 @@ pub(super) struct Job<'a> {
     pub workspace: &'a Path,
     pub packages: &'a Path,
     pub defines: &'a [String],
-    pub deadline: Instant,
+    pub deadline: Option<Instant>,
     pub probe: bool,
 }
 
 pub(super) fn compile(sdk: &SdkArtifacts, cwd: &Path, job: Job<'_>) -> Result<Compiled> {
-    let Job {
-        bootstrap,
-        workspace,
-        packages,
-        defines,
-        deadline,
-        probe,
-    } = job;
-    let entry = crate::package_config::file_uri(bootstrap)?;
-    let entry = Url::parse(&entry)?;
-    let kernel = workspace.join("bootstrap.dill");
-    let stdout_path = workspace.join("compiler.out");
-    let stderr_path = workspace.join("compiler.err");
-
-    let mut command = Command::new(&sdk.runtime);
-    command
-        .current_dir(cwd)
-        .arg(&sdk.snapshot)
-        .arg("--sdk-root")
-        .arg(sdk.patched.join(""))
-        .arg("--output-dill")
-        .arg(&kernel)
-        .arg("--packages")
-        .arg(packages)
-        .args(OPTIONS)
-        .args(&sdk.defines)
-        .args(defines)
-        .stdin(Stdio::piped())
-        .stdout(File::create(&stdout_path)?)
-        .stderr(File::create(&stderr_path)?);
-    let mut child = Process::spawn(&mut command)?;
-    let mut commands = child
-        .child
-        .stdin
-        .take()
-        .context("opening frontend_server stdin")?;
-    let parsed = (|| {
-        let mut lines = BufReader::new(Output {
-            file: File::open(stdout_path)?,
-            child: &mut child,
-            deadline,
-        })
-        .lines();
-        writeln!(commands, "compile {entry}")?;
-        let mut dependencies = BTreeSet::new();
-        let output = result(&mut lines, &mut dependencies)?;
+    let mut frontend = Frontend::start(sdk, cwd, job.workspace, job.packages, job.defines, None)?;
+    let entry = entry_uri(job.bootstrap)?;
+    let mut compiled = frontend.build(&entry, None, job.deadline)?;
+    if job.probe {
+        let changed = job.workspace.join("probe_marker.dart");
+        let added = job.workspace.join("probe_ready.dart");
+        fs::write(&added, "const probeReady = true;\n")?;
+        fs::write(&changed, "export 'probe_ready.dart';\n")?;
+        let changed = vec![entry_uri(&changed)?];
+        frontend.accept()?;
+        compiled = frontend.build(&entry, Some((changed, compiled.dependencies)), job.deadline)?;
         ensure!(
-            output == kernel && dependencies.contains(&entry),
+            compiled.dependencies.contains(&entry_uri(&added)?),
+            "frontend_server did not report the recompiled dependency"
+        );
+    }
+    frontend.finish(job.deadline)?;
+    Ok(compiled)
+}
+
+pub(super) fn entry_uri(bootstrap: &Path) -> Result<Url> {
+    Ok(Url::parse(&crate::package_config::file_uri(bootstrap)?)?)
+}
+
+pub(super) struct Frontend {
+    child: Option<Process>,
+    commands: ChildStdin,
+    stdout: BufReader<File>,
+    kernel: PathBuf,
+    incremental: PathBuf,
+}
+
+impl Frontend {
+    pub(super) fn start(
+        sdk: &SdkArtifacts,
+        cwd: &Path,
+        workspace: &Path,
+        packages: &Path,
+        defines: &[String],
+        _daemon_locks: Option<[&File; 2]>,
+    ) -> Result<Self> {
+        let kernel = workspace.join("bootstrap.dill");
+        let incremental = workspace.join("bootstrap.dill.incremental.dill");
+        let stdout_path = workspace.join("compiler.out");
+        let output_log = File::create(&stdout_path)?;
+        let stdout = BufReader::new(File::open(stdout_path)?);
+        let mut command = Command::new(&sdk.runtime);
+        command
+            .current_dir(cwd)
+            .arg(&sdk.snapshot)
+            .arg("--sdk-root")
+            .arg(sdk.patched.join(""))
+            .arg("--output-dill")
+            .arg(&kernel)
+            .arg("--packages")
+            .arg(packages)
+            .args(OPTIONS)
+            .args(&sdk.defines)
+            .args(defines)
+            .stdin(Stdio::piped())
+            .stdout(output_log)
+            .stderr(Stdio::null());
+        // After daemon death the frontend sees EOF, but may still be compiling.
+        // Inherit the Unix owner and compilation descriptions until it exits.
+        #[cfg(unix)]
+        if let Some(locks) = _daemon_locks {
+            use std::os::{fd::AsRawFd, unix::process::CommandExt};
+            let descriptors = locks.map(AsRawFd::as_raw_fd);
+            // SAFETY: both files stay open until spawn returns; fcntl is async-signal-safe.
+            unsafe {
+                command.pre_exec(move || {
+                    for descriptor in descriptors {
+                        let flags = libc::fcntl(descriptor, libc::F_GETFD);
+                        if flags == -1
+                            || libc::fcntl(descriptor, libc::F_SETFD, flags & !libc::FD_CLOEXEC)
+                                == -1
+                        {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let mut child = Process::spawn(&mut command)?;
+        let commands = child
+            .child
+            .stdin
+            .take()
+            .context("opening frontend_server stdin")?;
+        Ok(Self {
+            child: Some(child),
+            commands,
+            stdout,
+            kernel,
+            incremental,
+        })
+    }
+
+    pub(super) fn build(
+        &mut self,
+        entry: &Url,
+        delta: Option<(Vec<Url>, BTreeSet<Url>)>,
+        deadline: Option<Instant>,
+    ) -> Result<Compiled> {
+        let recompile = delta.is_some();
+        let mut dependencies = if let Some((changed, dependencies)) = delta {
+            self.send_delta(entry, &changed, deadline)?;
+            dependencies
+        } else {
+            writeln!(self.commands, "compile {entry}")?;
+            BTreeSet::new()
+        };
+        let mut line = Vec::new();
+        let mut lines = std::iter::from_fn(|| match self.read_line(&mut line, deadline) {
+            Ok(false) => None,
+            Ok(true) => Some(
+                String::from_utf8(std::mem::take(&mut line))
+                    .map(|mut line| {
+                        line.truncate(line.trim_end_matches(['\r', '\n']).len());
+                        line
+                    })
+                    .map_err(std::io::Error::other),
+            ),
+            Err(error) => Some(Err(std::io::Error::other(error))),
+        });
+        let kernel = result(&mut lines, &mut dependencies).context("compiling Test Bootstrap")?;
+        ensure!(
+            (kernel == self.kernel || (recompile && kernel == self.incremental))
+                && dependencies.contains(entry),
             "frontend_server did not report the requested kernel and bootstrap dependency"
         );
-        let output = if probe {
-            let changed = workspace.join("probe_marker.dart");
-            let added = workspace.join("probe_ready.dart");
-            fs::write(&added, "const probeReady = true;\n")?;
-            fs::write(&changed, "export 'probe_ready.dart';\n")?;
-            let change_uri = crate::package_config::file_uri(&changed)?;
-            let ready_uri = crate::package_config::file_uri(&added)?;
-            // Reset forces a standalone kernel rather than a hot-reload delta.
-            writeln!(
-                commands,
-                "accept\nreset\nrecompile {entry} FLUX_RECOMPILE_END\n{change_uri}\nFLUX_RECOMPILE_END"
-            )?;
-            let output = result(&mut lines, &mut dependencies)?;
-            ensure!(
-                dependencies.contains(&Url::parse(&ready_uri)?),
-                "frontend_server did not report the recompiled dependency"
-            );
-            output
-        } else {
-            output
-        };
-        // Incremental frontend_server may suffix its second output with `.incremental.dill`.
         ensure!(
-            output == kernel
-                || (probe && output == workspace.join("bootstrap.dill.incremental.dill")),
-            "frontend_server reported an unexpected kernel path"
-        );
-        writeln!(commands, "quit")?;
-        let status = child.wait(deadline)?;
-        ensure!(status.success(), "frontend_server exited with {status}");
-        ensure!(
-            fs::symlink_metadata(&output).is_ok_and(|meta| meta.is_file()),
+            fs::symlink_metadata(&kernel).is_ok_and(|meta| meta.is_file()),
             "frontend_server did not produce a kernel file"
         );
         let mut magic = [0; 4];
-        File::open(&output)?
+        File::open(&kernel)?
             .read_exact(&mut magic)
             .context("truncated kernel header")?;
         ensure!(magic == [0x90, 0xab, 0xcd, 0xef], "invalid kernel header");
         Ok(Compiled {
-            kernel: output,
+            kernel,
             dependencies,
         })
-    })();
-    drop(commands);
-    // A diagnostic invalidates compiler state; reap it before returning to isolation.
-    drop(child);
-    parsed.with_context(|| {
-        let stderr = fs::read_to_string(stderr_path).unwrap_or_default();
-        if stderr.trim().is_empty() {
-            "compiling Test Bootstrap".into()
-        } else {
-            format!("compiling Test Bootstrap: {}", stderr.trim())
-        }
-    })
-}
+    }
 
-// Read the private log as the SDK writes it, without a blocking pipe reader on cancellation.
-struct Output<'a> {
-    file: File,
-    child: &'a mut Process,
-    deadline: Instant,
-}
+    fn send_delta(
+        &mut self,
+        entry: &Url,
+        changed: &[Url],
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        // A large URI list can fill the SDK's stdin pipe. Keep cancellation
+        // checkpoints on the owning thread and close the blocked pipe on stop.
+        let commands = &mut self.commands;
+        std::thread::scope(|scope| {
+            let (written, receive) = std::sync::mpsc::sync_channel(1);
+            std::thread::Builder::new().spawn_scoped(scope, move || {
+                let result = (|| -> std::io::Result<()> {
+                    // Valid URI lines cannot equal this bare delimiter.
+                    writeln!(commands, "recompile {entry} FLUX_RECOMPILE_END")?;
+                    for uri in changed {
+                        writeln!(commands, "{uri}")?;
+                    }
+                    writeln!(commands, "FLUX_RECOMPILE_END")
+                })();
+                let _ = written.send(result);
+            })?;
+            loop {
+                if let Err(error) = process::check(deadline) {
+                    drop(self.child.take());
+                    return Err(error);
+                }
+                match receive.recv_timeout(process::POLL) {
+                    Ok(result) => return Ok(result?),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        })
+    }
 
-impl Read for Output<'_> {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+    pub(super) fn accept(&mut self) -> Result<()> {
+        // A reset tells the incremental compiler to emit a complete standalone kernel.
+        self.commands.write_all(b"accept\nreset\n")?;
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self, deadline: Option<Instant>) -> Result<()> {
+        writeln!(self.commands, "quit")?;
+        let status = self
+            .child
+            .as_mut()
+            .context("frontend_server was stopped")?
+            .wait_until(deadline)?;
+        ensure!(status.success(), "frontend_server exited with {status}");
+        Ok(())
+    }
+
+    // Poll the compiler's private output file instead of blocking on a pipe reader.
+    fn read_line(&mut self, line: &mut Vec<u8>, deadline: Option<Instant>) -> Result<bool> {
         loop {
-            process::check(Some(self.deadline)).map_err(io::Error::other)?;
-            if self.child.child.try_wait()?.is_some() {
-                return self.file.read(bytes);
+            process::check(deadline)?;
+            let previous = line.len();
+            self.stdout.read_until(b'\n', line)?;
+            if line.ends_with(b"\n") {
+                return Ok(true);
             }
-            let len = self.file.read(bytes)?;
-            if len != 0 {
-                return Ok(len);
+            if line.len() == previous {
+                if self
+                    .child
+                    .as_mut()
+                    .context("frontend_server was stopped")?
+                    .child
+                    .try_wait()?
+                    .is_some()
+                {
+                    ensure!(line.is_empty(), "frontend_server truncated a result line");
+                    return Ok(false);
+                }
+                std::thread::sleep(process::POLL);
             }
-            std::thread::sleep(process::POLL);
         }
     }
 }

@@ -1,8 +1,7 @@
-use super::{Direct, Suite, compiler, kernel_cache::Kernel, reporter::Reporter};
+use super::{Direct, Suite, compiler, daemon, kernel_cache::Kernel, reporter::Reporter};
 use anyhow::Result;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 use tempfile::TempDir;
 
 // Keep direct diagnostics out of delegated output until both preparations succeed.
@@ -28,7 +27,7 @@ impl Direct {
         &self,
         mut batch: Vec<Suite>,
         workspace: &Path,
-        deadline: Instant,
+        driver: &mut daemon::Driver,
         refresh: bool,
         verbose: bool,
         failures: &mut CompileFailures,
@@ -39,7 +38,7 @@ impl Direct {
         let mut healthy_kernel = None;
         loop {
             let dir = attempt.as_ref().map_or(workspace, TempDir::path);
-            match self.compile_selection(&batch, dir, deadline, refresh, verbose) {
+            match self.compile_selection(&batch, dir, driver, refresh, verbose) {
                 Ok(kernel) => {
                     if suites.is_empty() {
                         suites = batch;
@@ -101,7 +100,7 @@ impl Direct {
         // Keep one shared kernel even when healthy suites came from different halves.
         drop(attempt);
         let dir = tempfile::tempdir_in(workspace)?;
-        let kernel = self.compile_selection(&suites, dir.path(), deadline, refresh, verbose)?;
+        let kernel = self.compile_selection(&suites, dir.path(), driver, refresh, verbose)?;
         let _ = dir.keep();
         Ok(Some((suites, kernel)))
     }

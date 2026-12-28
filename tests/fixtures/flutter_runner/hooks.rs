@@ -630,6 +630,71 @@ fn direct_hooks_close_fallback_only_on_launch() {
 }
 
 #[test]
+fn direct_hooks_close_fallback_before_cancelling_daemon_compile() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let (_fixture, sdk) = hermetic_project();
+    let hook = barrier();
+    let compiler = barrier();
+    let tool = sdk.root.join(".dart_tool");
+    fs::write(tool.join("hook-mode"), "hold").unwrap();
+    fs::write(
+        tool.join("hook-output"),
+        r#"{"timestamp":"2026-01-01 00:00:00.000","status":"success","assets":[{"type":"code_assets/code","encoding":{"id":"package:example/library","link_mode":{"type":"static"},"file":"$DATA"}}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        tool.join("hook-barrier"),
+        hook.local_addr().unwrap().to_string(),
+    )
+    .unwrap();
+    let child = sdk
+        .command()
+        .env_remove("CI")
+        .env(
+            "FAKE_SDK_COMPILER_BARRIER",
+            compiler.local_addr().unwrap().to_string(),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let running_hook = accept_runner_barrier(&hook).expect("build hook did not start");
+    read_barrier(&running_hook, b'H');
+    let compiling = accept_runner_barrier(&compiler).expect("daemon compile did not start");
+    read_barrier(&compiling, b'C');
+    // Static app assets are discovered only after this hook has launched.
+    drop(running_hook);
+    let drained = reaped(&compiling);
+    drop(compiling);
+    let result = child.wait_with_output().unwrap();
+    let entries = fs::read(tool.join("hook-entries")).unwrap();
+    let launches = sdk.launches();
+    let cleanup = Command::new(env!("CARGO_BIN_EXE_flux"))
+        .arg("-C")
+        .arg(&sdk.root)
+        .arg("clean")
+        .output()
+        .unwrap();
+    let diagnostic = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        drained && cleanup.status.success(),
+        "{result:?} {cleanup:?}"
+    );
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert!(
+        diagnostic.contains("queued Flutter compilation"),
+        "{result:?}"
+    );
+    assert!(diagnostic.contains("flux test --flutter") && diagnostic.contains("explicit"));
+    assert!(!diagnostic.contains("using flutter test"));
+    assert!(!diagnostic.contains("recovering statelessly"));
+    assert_eq!(entries, b"build\n");
+    assert!(!launches.contains("suite-worker"));
+}
+
+#[test]
 fn direct_hooks_reject_invalid_outputs_before_publishing() {
     use serde_json::json;
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {

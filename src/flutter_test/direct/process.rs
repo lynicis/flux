@@ -16,9 +16,27 @@ use std::time::{Duration, Instant};
 
 pub(super) const POLL: Duration = Duration::from_millis(10);
 
+type RemoteCheck = Box<dyn FnMut() -> Result<()>>;
+
 thread_local! {
     // Compiler pipe polling and SDK waits use the same cancellation checkpoint.
     static PREPARATION: RefCell<Option<Arc<Gate>>> = const { RefCell::new(None) };
+    static REMOTE_CHECK: RefCell<Option<RemoteCheck>> = const { RefCell::new(None) };
+}
+
+pub(super) fn with_remote_check<T>(
+    check: impl FnMut() -> Result<()> + 'static,
+    work: impl FnOnce() -> T,
+) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REMOTE_CHECK.with(|slot| slot.replace(None));
+        }
+    }
+    REMOTE_CHECK.with(|slot| slot.replace(Some(Box::new(check))));
+    let _reset = Reset;
+    work()
 }
 
 pub(super) fn prepare<T: Send, U>(
@@ -67,6 +85,7 @@ pub(super) fn prepare<T: Send, U>(
 
 pub(super) fn check(deadline: Option<Instant>) -> Result<()> {
     Cancellation::check()?;
+    REMOTE_CHECK.with(|slot| slot.borrow_mut().as_mut().map_or(Ok(()), |check| check()))?;
     ensure!(
         PREPARATION.with(|slot| slot
             .borrow()
@@ -140,8 +159,12 @@ impl Process {
     }
 
     pub(super) fn wait(&mut self, deadline: Instant) -> Result<ExitStatus> {
+        self.wait_until(Some(deadline))
+    }
+
+    pub(super) fn wait_until(&mut self, deadline: Option<Instant>) -> Result<ExitStatus> {
         loop {
-            check(Some(deadline))?;
+            check(deadline)?;
             if let Some(status) = self.child.try_wait()? {
                 return Ok(status);
             }

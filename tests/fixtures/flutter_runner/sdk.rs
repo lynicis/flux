@@ -98,7 +98,21 @@ fn main() {
         std::process::exit(41);
     }
     if compiler {
-        if !probe && let Ok(address) = env::var("FAKE_SDK_COMPILER_BARRIER") {
+        if !probe
+            && (mode == "crash-always"
+                || (mode == "crash-once" && fs::remove_file("crash-compiler").is_ok()))
+        {
+            std::process::exit(41);
+        }
+        if !probe
+            && let Ok(address) = env::var("FAKE_SDK_COMPILER_BARRIER")
+            && (env::var_os("FAKE_SDK_BARRIER_ONCE").is_none()
+                || OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open("entered-compiler")
+                    .is_ok())
+        {
             hold_connection(&address, b'C');
         }
         compile(&args, probe, &mode)
@@ -530,7 +544,45 @@ fn compile(args: &[String], probe: bool, mode: &str) {
         println!("fake2 {kernel} 0");
         io::stdout().flush().unwrap();
     }
-    assert_eq!(lines.next().unwrap(), "quit");
+    let mut expected = env::var("FAKE_SDK_DEPENDENCY").ok();
+    let mut next_dependency = env::var("FAKE_SDK_NEW_DEPENDENCY").ok();
+    while let Some(command) = lines.next() {
+        if command == "quit" {
+            return;
+        }
+        assert!(
+            !probe && matches!(mode, "resident" | "shared-helper-error"),
+            "{command}"
+        );
+        assert_eq!(command, "accept");
+        assert_eq!(lines.next().unwrap(), "reset");
+        let Some(command) = lines.next() else {
+            return;
+        };
+        let (entrypoint, boundary) = command
+            .strip_prefix("recompile ")
+            .unwrap()
+            .rsplit_once(' ')
+            .unwrap();
+        assert_eq!(entrypoint, format!("file:{entry}"));
+        let changed = lines.next().unwrap();
+        assert_eq!(Some(&changed), expected.as_ref());
+        assert_eq!(lines.next().unwrap(), boundary);
+        OpenOptions::new()
+            .append(true)
+            .open(env::var_os("FAKE_SDK_RECORD").unwrap())
+            .unwrap()
+            .write_all(b"suite-recompile\n")
+            .unwrap();
+        fs::write(kernel, magic).unwrap();
+        println!("result fake2\nfake2");
+        if let Some(next) = next_dependency.take() {
+            println!("-{changed}\n+{next}");
+            expected = Some(next);
+        }
+        println!("fake2 {kernel} 0");
+        io::stdout().flush().unwrap();
+    }
 }
 
 fn tester(args: &[String], lose_protocol: bool, parallel: bool) {
