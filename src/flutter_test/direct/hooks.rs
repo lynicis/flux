@@ -4,7 +4,7 @@ mod toolchain;
 use super::{
     SdkArtifacts,
     bundle::{Unsupported, cache, hook_data_key},
-    process,
+    process, source_paths,
 };
 use crate::package_config::{PackageGraph, TestPackages};
 use anyhow::{Context, Result, bail, ensure};
@@ -67,7 +67,7 @@ struct Manifest {
     outputs: inputs::Fingerprints,
 }
 
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 
 struct Plan<'a> {
     name: &'a str,
@@ -105,12 +105,12 @@ impl Hooks {
         let graph_path = tool.join("package_graph.json");
         admitted.check_metadata(&tool)?;
         let plan = plan(&admitted.roots, &admitted.graph)?;
-        let defines = user_defines(&pubspec)?;
         let packages = plan.iter().map(|hook| hook.package);
-        let basis = |sdk_digest, config: &Value, tools: &toolchain::Toolchain| {
+        let basis = |sdk_digest, pubspec_digest, config: &Value, tools: &toolchain::Toolchain| {
             inputs::basis(
                 sdk_digest,
-                [&pubspec, &package_config, &graph_path],
+                pubspec_digest,
+                [&package_config, &graph_path],
                 config,
                 &environment,
                 packages.clone(),
@@ -120,7 +120,13 @@ impl Hooks {
         let sdk_digest = inputs::dart_identity(sdk)?;
         let tools = toolchain::discover(root, &stage)?;
         let config = tester_config(tools.compiler.as_ref());
-        let before = basis(sdk_digest, &config, &tools)?;
+        let pubspec_bytes = fs::read(&pubspec)?;
+        let before = basis(
+            sdk_digest,
+            Sha256::digest(&pubspec_bytes).into(),
+            &config,
+            &tools,
+        )?;
         let previous = cache::current_path(&stage).and_then(|dir| {
             let bytes = fs::read(dir.join("manifest.json")).ok()?;
             let manifest: Manifest = serde_json::from_slice(&bytes).ok()?;
@@ -146,16 +152,20 @@ impl Hooks {
             });
         }
 
+        let defines = user_defines(&pubspec_bytes)?;
         probe(sdk, &stage, &sdk_digest, refresh, &environment)?;
         let workspace = cache::generation(&stage)?;
         let started = std::time::SystemTime::now();
         let previous_inputs = previous.as_ref().map(|(_, manifest)| &manifest.inputs);
+        // An unreadable old input only matters if the new run still uses it.
         let known_inputs = previous_inputs
             .into_iter()
             .flat_map(|inputs| inputs.keys())
-            .map(|path| Ok((path, inputs::fingerprint(path)?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
+            .map(|path| (path, inputs::fingerprint(path).ok()))
+            .collect::<BTreeMap<_, _>>();
         let mut observed = inputs::Fingerprints::new();
+        let mut compiler_paths = BTreeSet::new();
+        let mut compiler_paths_known = true;
         let mut outputs = inputs::Fingerprints::new();
         let mut routes = BTreeMap::<&str, Vec<Asset>>::new();
         let mut data = Vec::new();
@@ -203,6 +213,9 @@ impl Hooks {
                 hook.name
             );
             for path in inputs::depfile(&depfile, root)? {
+                if compiler_paths_known {
+                    compiler_paths_known = record_compiler_path(&path, &mut compiler_paths).is_ok();
+                }
                 inputs::observe(&mut observed, path)?;
             }
             admitted.check_metadata(&tool)?;
@@ -251,14 +264,27 @@ impl Hooks {
         let stable = before
             == basis(
                 inputs::dart_identity(sdk)?,
+                cache::hash_file(&pubspec)?,
                 &tester_config(finished_tools.compiler.as_ref()),
                 &finished_tools,
             )?
             && inputs::matches(&observed)
+            && compiler_paths_known
+            // Postcompile digests alone cannot prove which bytes Dart actually read.
+            && compiler_paths.iter().all(|path| {
+                let unchanged = source_paths::changed_at(path).is_ok_and(|changed| changed < started);
+                if !unchanged && verbose {
+                    eprintln!(
+                        "flux: could not verify unchanged hook compiler path: {}",
+                        path.display()
+                    );
+                }
+                unchanged
+            })
             && observed
                 .iter()
                 .all(|(path, digest)| match known_inputs.get(path) {
-                    Some(previous) => previous == digest,
+                    Some(previous) => previous.as_ref() == Some(digest),
                     None => {
                         fs::metadata(path)
                             .and_then(|meta| meta.modified())
@@ -383,8 +409,16 @@ fn plan<'a>(
     Ok(ordered)
 }
 
-fn user_defines(pubspec: &Path) -> Result<BTreeMap<String, BTreeMap<String, Value>>> {
-    let spec: serde_norway::Value = serde_norway::from_slice(&fs::read(pubspec)?)?;
+fn record_compiler_path(path: &Path, paths: &mut BTreeSet<PathBuf>) -> Result<()> {
+    let canonical = path.canonicalize()?;
+    ensure!(canonical.is_file(), "hook compiler input is not a file");
+    source_paths::record_route(path, &canonical, paths)?;
+    paths.insert(canonical);
+    Ok(())
+}
+
+fn user_defines(pubspec: &[u8]) -> Result<BTreeMap<String, BTreeMap<String, Value>>> {
+    let spec: serde_norway::Value = serde_norway::from_slice(pubspec)?;
     let Some(hooks) = spec.get("hooks").filter(|hooks| !hooks.is_null()) else {
         return Ok(BTreeMap::new());
     };

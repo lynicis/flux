@@ -7,6 +7,7 @@ mod probe;
 mod process;
 mod reporter;
 mod scheduler;
+mod source_paths;
 mod websocket;
 mod worker;
 

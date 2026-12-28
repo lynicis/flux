@@ -12,7 +12,8 @@ pub(super) type Fingerprints = BTreeMap<PathBuf, Option<cache::Fingerprint>>;
 
 pub(super) fn basis<'a>(
     sdk_digest: cache::Fingerprint,
-    metadata: [&Path; 3],
+    pubspec_digest: cache::Fingerprint,
+    metadata: [&Path; 2],
     config: &Value,
     environment: &BTreeMap<OsString, OsString>,
     packages: impl Iterator<Item = &'a Path>,
@@ -20,6 +21,7 @@ pub(super) fn basis<'a>(
 ) -> Result<cache::Fingerprint> {
     let mut sha = Sha256::new();
     sha.update(sdk_digest);
+    sha.update(pubspec_digest);
     feed(&mut sha, &serde_json::to_vec(config)?);
     for (name, value) in environment {
         feed(&mut sha, name.as_encoded_bytes());

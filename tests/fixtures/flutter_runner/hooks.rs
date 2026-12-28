@@ -1,6 +1,6 @@
 use super::{
-    DirectSdk, accept_runner_barrier, direct_live_command, direct_live_project,
-    wait_runner_condition,
+    DirectSdk, KERNEL_DEPENDENCY_FIXTURES, accept_runner_barrier, direct_live_command,
+    direct_live_project, wait_runner_condition,
 };
 use std::{
     fs,
@@ -8,11 +8,14 @@ use std::{
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::MutexGuard,
     time::Duration,
 };
 
-fn hermetic_project() -> DirectSdk {
-    let sdk = DirectSdk::new();
+fn hermetic_project() -> (MutexGuard<'static, ()>, DirectSdk) {
+    // Unrelated edits in a shared ancestor would make compiler inputs uncertain.
+    let fixture = KERNEL_DEPENDENCY_FIXTURES.lock().unwrap();
+    let sdk = DirectSdk::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
     let dart = sdk.sdk.join("bin/cache/dart-sdk/bin");
     let suffix = std::env::consts::EXE_SUFFIX;
     fs::copy(
@@ -27,7 +30,7 @@ fn hermetic_project() -> DirectSdk {
     let workspace = sdk.root.parent().unwrap();
     fs::write(workspace.join("imported path.dart"), "import1").unwrap();
     fs::write(workspace.join("external input"), "first").unwrap();
-    sdk
+    (fixture, sdk)
 }
 
 #[test]
@@ -35,7 +38,7 @@ fn direct_hooks_validate_inputs_and_outputs_independently_of_assembly() {
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
     }
-    let sdk = hermetic_project();
+    let (_fixture, sdk) = hermetic_project();
     let capture = sdk.root.join(".dart_tool/capture");
     let key = "packages/example/generated.txt";
     let invoke = |args: &[&str]| {
@@ -50,7 +53,7 @@ fn direct_hooks_validate_inputs_and_outputs_independently_of_assembly() {
         assert!(output.status.success(), "{output:?}");
         let bundle = PathBuf::from(fs::read_to_string(&capture).unwrap());
         assert_eq!(fs::read_to_string(bundle.join(key)).unwrap(), expected);
-        bundle
+        (bundle, output)
     };
     let entries = || {
         fs::read_to_string(sdk.root.join(".dart_tool/hook-entries"))
@@ -59,11 +62,15 @@ fn direct_hooks_validate_inputs_and_outputs_independently_of_assembly() {
             .count()
     };
 
-    let bundle = run(&[], "first:import1:base");
+    let (bundle, first) = run(&[], "first:import1:base");
     assert_eq!(entries(), 1);
     fs::remove_file(bundle.join(key)).unwrap();
-    run(&[], "first:import1:base");
-    assert_eq!(entries(), 1, "asset assembly repair replayed a valid hook");
+    let (_, repaired) = run(&[], "first:import1:base");
+    assert_eq!(
+        entries(),
+        1,
+        "asset assembly repair replayed a valid hook: {first:?}\n{repaired:?}"
+    );
 
     let imported = sdk.root.parent().unwrap().join("imported path.dart");
     let stamp = fs::metadata(&imported).unwrap().modified().unwrap();
@@ -113,11 +120,161 @@ fn direct_hooks_validate_inputs_and_outputs_independently_of_assembly() {
 }
 
 #[test]
+fn direct_hooks_do_not_cache_a_deleted_compiler_input() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let (_fixture, sdk) = hermetic_project();
+    let imported = sdk.root.parent().unwrap().join("imported path.dart");
+    let capture = sdk.root.join(".dart_tool/bundle-capture");
+    change_compiler_input(&sdk, &capture, || fs::remove_file(imported).unwrap());
+
+    let next = hook_command(&sdk, &capture).output().unwrap();
+    assert_eq!(next.status.code(), Some(1), "{next:?}");
+    assert!(
+        String::from_utf8_lossy(&next.stderr).contains("fixture Dart import could not be read")
+    );
+}
+
+#[test]
+fn direct_hooks_do_not_cache_a_replaced_compiler_input_with_old_mtime() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let (_fixture, sdk) = hermetic_project();
+    let imported = sdk.root.parent().unwrap().join("imported path.dart");
+    let replacement = imported.with_extension("replacement");
+    fs::write(&replacement, "import2").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&replacement)
+        .unwrap()
+        .set_modified(fs::metadata(&imported).unwrap().modified().unwrap())
+        .unwrap();
+
+    let capture = sdk.root.join(".dart_tool/bundle-capture");
+    change_compiler_input(&sdk, &capture, || {
+        fs::rename(replacement, imported).unwrap();
+    });
+
+    let next = hook_command(&sdk, &capture).output().unwrap();
+    assert!(next.status.success(), "{next:?}");
+    assert_eq!(captured_hook_data(&capture), "first:import2:base");
+}
+
+fn change_compiler_input(sdk: &DirectSdk, capture: &Path, change: impl FnOnce()) {
+    let listener = barrier();
+    let control = sdk.root.join(".dart_tool/hook-compile-barrier");
+    fs::write(&control, listener.local_addr().unwrap().to_string()).unwrap();
+    let child = hook_command(sdk, capture)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let socket = accept_runner_barrier(&listener).expect("hook compiler did not start");
+    read_barrier(&socket, b'K');
+    change();
+    fs::remove_file(control).unwrap();
+    drop(socket);
+    let initial = child.wait_with_output().unwrap();
+    assert!(initial.status.success(), "{initial:?}");
+    assert_eq!(captured_hook_data(capture), "first:import1:base");
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_hooks_rebuild_when_an_unreadable_dependency_is_no_longer_used() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    for args in [&[][..], &["--no-cache"][..]] {
+        let (_fixture, sdk) = hermetic_project();
+        let capture = sdk.root.join(".dart_tool/bundle-capture");
+        let prior = hook_command(&sdk, &capture).output().unwrap();
+        assert!(prior.status.success(), "{prior:?}");
+        assert_eq!(captured_hook_data(&capture), "first:import1:base");
+
+        let external = sdk.root.parent().unwrap().join("external input");
+        fs::remove_file(&external).unwrap();
+        std::os::unix::fs::symlink(external.file_name().unwrap(), &external).unwrap();
+        fs::write(sdk.root.join(".dart_tool/hook-mode"), "ignore-external").unwrap();
+        let rebuild = hook_command(&sdk, &capture).args(args).output().unwrap();
+        assert!(rebuild.status.success(), "{rebuild:?}");
+        assert_eq!(captured_hook_data(&capture), "not used:import1:base");
+
+        let cached = hook_command(&sdk, &capture).output().unwrap();
+        assert!(cached.status.success(), "{cached:?}");
+        assert_eq!(
+            fs::read(sdk.root.join(".dart_tool/hook-entries")).unwrap(),
+            b"build\nbuild\n",
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn direct_hooks_cache_defines_from_the_same_pubspec_snapshot() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let (_fixture, sdk) = hermetic_project();
+    let tool = sdk.root.join(".dart_tool");
+    let xcrun_dir = sdk.root.parent().unwrap().join("toolchain");
+    fs::create_dir(&xcrun_dir).unwrap();
+    let xcrun = xcrun_dir.join("xcrun");
+    fs::write(&xcrun, "#!/bin/sh\nif [ -f .dart_tool/next-pubspec ]; then /bin/mv .dart_tool/next-pubspec pubspec.yaml; fi\n").unwrap();
+    fs::set_permissions(&xcrun, fs::Permissions::from_mode(0o755)).unwrap();
+    let capture = tool.join("bundle-capture");
+    let command = || {
+        let mut command = hook_command(&sdk, &capture);
+        command.env("PATH", &xcrun_dir);
+        command
+    };
+
+    let pubspec = sdk.root.join("pubspec.yaml");
+    let original = fs::read_to_string(&pubspec).unwrap();
+    let spec = |value| {
+        format!("{original}\nhooks:\n  user_defines:\n    example:\n      marker: {value}\n")
+    };
+    fs::write(&pubspec, spec("old-define")).unwrap();
+    let warm = command().output().unwrap();
+    assert!(warm.status.success(), "{warm:?}");
+    assert_eq!(
+        captured_hook_data(&capture),
+        "first:import1:base:old-define"
+    );
+
+    fs::write(tool.join("next-pubspec"), spec("new-define")).unwrap();
+    let raced = command().output().unwrap();
+    assert!(raced.status.success(), "{raced:?}");
+    assert_eq!(fs::read_to_string(&pubspec).unwrap(), spec("new-define"));
+
+    let next = command().output().unwrap();
+    assert!(next.status.success(), "{next:?}");
+    assert_eq!(
+        captured_hook_data(&capture),
+        "first:import1:base:new-define"
+    );
+}
+
+fn captured_hook_data(capture: &Path) -> String {
+    let bundle = PathBuf::from(fs::read_to_string(capture).unwrap());
+    fs::read_to_string(bundle.join("packages/example/generated.txt")).unwrap()
+}
+
+fn hook_command(sdk: &DirectSdk, capture: &Path) -> Command {
+    let mut command = sdk.command();
+    command.env("FAKE_SDK_BUNDLE_CAPTURE", capture);
+    command
+}
+
+#[test]
 fn direct_hooks_close_fallback_only_on_launch() {
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
     }
-    let sdk = hermetic_project();
+    let (_fixture, sdk) = hermetic_project();
     let entries = sdk.root.join(".dart_tool/hook-entries");
     fs::write(sdk.root.join(".dart_tool/hook-mode"), "native").unwrap();
 
@@ -153,7 +310,7 @@ fn direct_hooks_reject_invalid_outputs_before_publishing() {
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
     }
-    let sdk = hermetic_project();
+    let (_fixture, sdk) = hermetic_project();
     let controls = sdk.root.join(".dart_tool");
     let data = |name, file| {
         json!({
@@ -216,7 +373,7 @@ fn direct_hooks_delegate_if_sdk_cannot_compile_a_disposable_hook() {
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
     }
-    let sdk = hermetic_project();
+    let (_fixture, sdk) = hermetic_project();
     let output = sdk
         .command()
         .env("FAKE_SDK_HOOK_TOOLS_UNSUPPORTED", "1")
@@ -238,7 +395,7 @@ fn direct_hooks_fatal_compilation_cancels_before_or_after_hook_launch() {
         return;
     }
     for after_launch in [false, true] {
-        let sdk = hermetic_project();
+        let (_fixture, sdk) = hermetic_project();
         let hook = barrier();
         let path = if after_launch {
             fs::write(sdk.root.join(".dart_tool/hook-mode"), "hold").unwrap();
@@ -302,7 +459,7 @@ fn direct_hooks_do_not_launch_if_admitted_metadata_changes_during_compilation() 
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
     }
-    let sdk = hermetic_project();
+    let (_fixture, sdk) = hermetic_project();
     let listener = barrier();
     let tool = sdk.root.join(".dart_tool");
     fs::write(
@@ -340,7 +497,7 @@ fn direct_hooks_fatal_hook_cancels_and_drains_compiler() {
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
     }
-    let sdk = hermetic_project();
+    let (_fixture, sdk) = hermetic_project();
     let hook = barrier();
     let compiler = barrier();
     fs::write(sdk.root.join(".dart_tool/hook-mode"), "hold-fail").unwrap();
@@ -391,7 +548,7 @@ fn direct_hooks_interrupt_drains_without_replay() {
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
     }
-    let sdk = hermetic_project();
+    let (_fixture, sdk) = hermetic_project();
     let listener = barrier();
     fs::write(sdk.root.join(".dart_tool/hook-mode"), "hold").unwrap();
     fs::write(
@@ -459,7 +616,7 @@ fn direct_hooks_validate_selected_macos_compiler_and_sdk() {
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
     }
-    let sdk = hermetic_project();
+    let (_fixture, sdk) = hermetic_project();
     let controls = sdk.root.join(".dart_tool");
     let toolchain = sdk.root.parent().unwrap().join("toolchain");
     fs::create_dir_all(toolchain.join("SDK")).unwrap();

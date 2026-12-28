@@ -158,16 +158,21 @@ fn hook_dart(args: &[String]) {
         assert!(Path::new(args.last().unwrap()).is_file());
         let escape = |path: &str| path.replace('\\', "\\\\").replace(' ', "\\ ");
         let kernel = parameter("--output=");
-        fs::write(kernel, b"hook kernel").unwrap();
         let source = args.last().unwrap();
         let is_probe = Path::new(source).file_name().unwrap() == "hook_probe.dart";
         let dep = if is_probe {
+            fs::write(kernel, b"hook probe kernel").unwrap();
             String::new()
         } else {
+            let imported = cwd.parent().unwrap().join("imported path.dart");
+            let bytes = fs::read(&imported).unwrap_or_else(|error| {
+                eprintln!("fixture Dart import could not be read: {error}");
+                std::process::exit(1);
+            });
+            fs::write(kernel, bytes).unwrap();
             if let Ok(address) = fs::read_to_string(cwd.join(".dart_tool/hook-compile-barrier")) {
                 hold_connection(&address, b'K');
             }
-            let imported = cwd.parent().unwrap().join("imported path.dart");
             format!(" {}", escape(imported.to_str().unwrap()))
         };
         fs::write(
@@ -210,19 +215,29 @@ fn hook_dart(args: &[String]) {
         return;
     }
     let external = cwd.parent().unwrap().join("external input");
-    let imported = cwd.parent().unwrap().join("imported path.dart");
+    let external_value = if mode == "ignore-external" {
+        "not used".to_owned()
+    } else {
+        fs::read_to_string(&external).unwrap()
+    };
     let mut contents = format!(
         "{}:{}:{}",
-        fs::read_to_string(&external).unwrap(),
-        fs::read_to_string(imported).unwrap(),
+        external_value,
+        fs::read_to_string(&args[2]).unwrap(),
         if cwd.join("src/new.c").is_file() {
             "new C"
         } else {
             "base"
         }
     );
+    let wire = fs::read_to_string(input).unwrap();
+    for value in ["old-define", "new-define"] {
+        if wire.contains(&format!(r#""marker":"{value}""#)) {
+            contents.push(':');
+            contents.push_str(value);
+        }
+    }
     if let Ok(tool) = fs::read_to_string(controls.join("expected-tool")) {
-        let wire = fs::read_to_string(input).unwrap();
         assert!(
             wire.contains("\"c_compiler\":") && wire.contains(&tool),
             "{wire}"
@@ -247,12 +262,16 @@ fn hook_dart(args: &[String]) {
         .unwrap();
         return;
     }
+    let dependencies = if mode == "ignore-external" {
+        String::new()
+    } else {
+        format!(r#""{}""#, quote(&external))
+    };
     fs::write(
         result.join("output.json"),
         format!(
-            r#"{{"timestamp":"2026-01-01 00:00:00.000","status":"success","assets":[{{"type":"data_assets/data","encoding":{{"package":"example","name":"generated.txt","file":"{}"}}}}],"dependencies":["{}"]}}"#,
+            r#"{{"timestamp":"2026-01-01 00:00:00.000","status":"success","assets":[{{"type":"data_assets/data","encoding":{{"package":"example","name":"generated.txt","file":"{}"}}}}],"dependencies":[{dependencies}]}}"#,
             quote(&file),
-            quote(&external)
         ),
     )
     .unwrap();
