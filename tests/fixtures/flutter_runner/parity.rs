@@ -1,4 +1,6 @@
 use super::*;
+use ::flux::{CaseName, flutter_option_takes_value};
+use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::Output;
@@ -20,42 +22,32 @@ fn direct_evidence_tracks_actual_work_without_exporting_defines() {
         json!({"suite":"test/widget_test.dart", "name":"fixture case", "outcome":"passed"});
     let selected = json!([{"path":"test/widget_test.dart", "configuration":null}]);
     let mut file = PathBuf::from(&sdk.record);
-    for (label, mode, cache) in [
-        ("cold", "stateless", "miss"),
-        ("warm", "disk", "hit"),
-        ("refresh", "stateless", "refresh"),
+    for (label, execution) in [
+        ("cold", Execution::COLD),
+        ("warm", Execution::WARM),
+        (
+            "refresh",
+            Execution {
+                sdk_probe: "refresh",
+                kernel: &["refresh"],
+                bundle: "refresh",
+                native: "refresh",
+                ..Execution::COLD
+            },
+        ),
     ] {
         file.set_extension(label);
         let mut command = sdk.command();
         command.args(["--no-daemon", "--dart-define=PRIVATE=super-secret-define"]);
-        if cache == "refresh" {
+        if label == "refresh" {
             command.arg("--no-cache");
         }
         let (output, proof) = evidence(&mut command, &file);
         assert!(output.status.success(), "{output:?}");
-        assert_eq!(proof["route"], "direct");
-        assert_eq!(proof["compiler"], mode);
-        assert_eq!(proof["exit_code"], 0);
+        assert_execution(&proof, execution, 0, label);
         assert_eq!(proof["selected"], selected);
         assert_eq!(proof["cases"], json!([test_case]));
         assert_eq!(proof["worker_launches"], json!(["test/widget_test.dart"]));
-        assert_eq!(proof["recoveries"], 0);
-        for phase in [
-            "admission",
-            "probe",
-            "compiler",
-            "bundle",
-            "workers",
-            "total",
-        ] {
-            assert!(
-                proof["phases_us"][phase].is_u64(),
-                "missing {phase}: {proof}"
-            );
-        }
-        for stage in ["kernel", "bundle", "sdk_probe", "native"] {
-            assert_eq!(proof["cache"][stage], json!([cache]), "{stage}: {proof}");
-        }
         assert!(
             !fs::read_to_string(&file)
                 .unwrap()
@@ -100,8 +92,40 @@ fn direct_evidence_tracks_actual_work_without_exporting_defines() {
     );
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("test name with super-secret-define"));
-    assert_eq!(redacted["cases"][0]["name"], "[redacted]");
+    assert_eq!(redacted["cases"][0]["name"], json!(["test name with ", 0]));
     assert!(!redacted.to_string().contains("super-secret-define"));
+}
+
+#[test]
+fn direct_parity_rejects_incorrect_cache_evidence() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = DirectSdk::new();
+    let (output, proof) = evidence(
+        sdk.command().arg("--no-daemon"),
+        &sdk.record.with_extension("cold.json"),
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_execution(&proof, Execution::COLD, 0, "cold");
+    for (stage, decision) in [
+        ("sdk_probe", json!(["hit"])),
+        ("sdk_probe", Value::Null),
+        ("kernel", json!(["miss", "miss"])),
+        ("bundle", json!([false])),
+        ("bundle_storage", json!(["hit"])),
+        ("kernel_storage", json!(["hit"])),
+        ("native", json!(["refresh"])),
+        ("hooks", json!(["miss"])),
+    ] {
+        let mut invalid = proof.clone();
+        invalid["cache"][stage] = decision;
+        assert!(
+            std::panic::catch_unwind(|| assert_execution(&invalid, Execution::COLD, 0, "cold"))
+                .is_err(),
+            "accepted incorrect {stage} cache evidence"
+        );
+    }
 }
 
 pub(super) struct Compared {
@@ -116,7 +140,7 @@ pub(super) fn compare(
     sdk: &Path,
     label: &str,
     args: &[&str],
-    compiler: &str,
+    execution: Execution,
     configure: impl FnOnce(&mut Command, &mut Command),
 ) -> Compared {
     let reference = tempfile::Builder::new()
@@ -165,17 +189,18 @@ pub(super) fn compare(
         format!("{:?}\n", reference_output.status.code()),
     )
     .unwrap();
+    let (defines, flavor) = oracle_defines(root, &flutter);
     let (direct, proof) = evidence(&mut flux, &file("flux.json"));
     fs::write(file("flux.stdout"), &direct.stdout).unwrap();
     fs::write(file("flux.stderr"), &direct.stderr).unwrap();
-
-    let expected = oracle(reference.path(), &reference_output.stdout);
+    let values = defines.into_iter().chain(flavor.as_deref());
+    let expected = oracle(reference.path(), &reference_output.stdout, values);
     assert_eq!(
         direct.status.code(),
         reference_output.status.code(),
         "{label}: {direct:?}, oracle: {reference_output:?}"
     );
-    assert_execution(&proof, compiler, direct.status.code().unwrap(), label);
+    assert_execution(&proof, execution, direct.status.code().unwrap(), label);
 
     let mut selected = strings(&proof["selected"], |entry| &entry["path"]);
     selected.sort_unstable();
@@ -219,7 +244,7 @@ pub(super) fn compare(
         .map(|row| {
             (
                 row["suite"].as_str().unwrap().to_owned(),
-                row["name"].as_str().unwrap().to_owned(),
+                CaseName::deserialize(&row["name"]).unwrap(),
                 row["outcome"].as_str().unwrap(),
             )
         })
@@ -234,10 +259,45 @@ pub(super) fn compare(
     }
 }
 
-pub(super) fn assert_execution(proof: &Value, compiler: &str, code: i32, label: &str) {
+#[derive(Clone, Copy)]
+pub(super) struct Execution {
+    pub compiler: &'static str,
+    pub sdk_probe: &'static str,
+    pub kernel: &'static [&'static str],
+    pub bundle: &'static str,
+    pub native: &'static str,
+    pub hooks: &'static str,
+}
+
+impl Execution {
+    pub const COLD: Self = Self {
+        compiler: "stateless",
+        sdk_probe: "miss",
+        kernel: &["miss"],
+        bundle: "miss",
+        native: "miss",
+        hooks: "not_required",
+    };
+
+    pub const WARM: Self = Self {
+        compiler: "disk",
+        sdk_probe: "hit",
+        kernel: &["hit"],
+        bundle: "hit",
+        native: "hit",
+        hooks: "not_required",
+    };
+
+    pub const COLD_HOOKS: Self = Self {
+        hooks: "miss",
+        ..Self::COLD
+    };
+}
+
+pub(super) fn assert_execution(proof: &Value, expected: Execution, code: i32, label: &str) {
     assert_eq!(proof["version"], 1, "{label}");
     assert_eq!(proof["route"], "direct", "{label}: {proof}");
-    assert_eq!(proof["compiler"], compiler, "{label}: {proof}");
+    assert_eq!(proof["compiler"], expected.compiler, "{label}: {proof}");
     assert_eq!(proof["recoveries"], 0, "{label}: {proof}");
     assert_eq!(proof["exit_code"], code, "{label}");
     for phase in [
@@ -245,6 +305,9 @@ pub(super) fn assert_execution(proof: &Value, compiler: &str, code: i32, label: 
         "probe",
         "compiler",
         "bundle",
+        "hooks",
+        "native",
+        "assembly",
         "workers",
         "total",
     ] {
@@ -253,22 +316,23 @@ pub(super) fn assert_execution(proof: &Value, compiler: &str, code: i32, label: 
             "{label}: missing phase {phase}"
         );
     }
-    for stage in [
-        "sdk_probe",
-        "kernel",
-        "bundle",
-        "bundle_storage",
-        "kernel_storage",
-        "native",
-        "hooks",
+    let cache = &proof["cache"];
+    for (stage, decision) in [
+        ("sdk_probe", expected.sdk_probe),
+        ("bundle", expected.bundle),
+        ("bundle_storage", "pinned"),
+        ("native", expected.native),
+        ("hooks", expected.hooks),
     ] {
-        assert!(
-            proof["cache"][stage]
-                .as_array()
-                .is_some_and(|events| !events.is_empty()),
-            "{label}: missing cache decision for {stage}"
-        );
+        assert_eq!(cache[stage], json!([decision]), "{label}: {stage}");
     }
+    assert_eq!(cache["kernel"], json!(expected.kernel), "{label}: kernel");
+    let storage = &cache["kernel_storage"];
+    assert!(
+        *storage == json!(["pinned"])
+            || expected.compiler != "disk" && *storage == json!(["private"]),
+        "{label}: invalid kernel storage: {storage}"
+    );
 }
 
 fn copy_project(source: &Path, destination: &Path, root: &Path) {
@@ -300,14 +364,50 @@ fn strings(rows: &Value, field: impl Fn(&Value) -> &Value) -> Vec<&str> {
         .collect()
 }
 
+fn oracle_defines<'a>(root: &Path, flutter: &'a Command) -> (Vec<&'a str>, Option<String>) {
+    let mut values = Vec::new();
+    let mut flavor = None;
+    let mut args = flutter.get_args().skip(4);
+    while let Some(arg) = args.next() {
+        let arg = arg.to_str().unwrap();
+        if arg == "--" {
+            break;
+        }
+        let (name, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(name, value)| (name, Some(value)));
+        let mut value = || inline.or_else(|| args.next()?.to_str()).unwrap();
+        match name {
+            "--dart-define" => {
+                if let Some((_, value)) = value().split_once('=') {
+                    values.push(value);
+                }
+            }
+            "--flavor" => flavor = Some(value().to_owned()),
+            _ if inline.is_none() && flutter_option_takes_value(arg.as_ref()) => {
+                args.next();
+            }
+            _ => {}
+        }
+    }
+    let flavor = flavor.or_else(|| {
+        let manifest: Value =
+            serde_norway::from_reader(fs::File::open(root.join("pubspec.yaml")).unwrap()).unwrap();
+        manifest["flutter"]["default-flavor"]
+            .as_str()
+            .map(str::to_owned)
+    });
+    (values, flavor)
+}
+
 #[derive(Default)]
 struct Oracle {
     suites: BTreeSet<String>,
     uncompiled: BTreeSet<String>,
-    cases: Vec<(String, String, &'static str)>,
+    cases: Vec<(String, CaseName, &'static str)>,
 }
 
-fn oracle(root: &Path, stdout: &[u8]) -> Oracle {
+fn oracle<'a>(root: &Path, stdout: &[u8], values: impl Iterator<Item = &'a str> + Clone) -> Oracle {
     let root = root.canonicalize().unwrap();
     let mut suites = BTreeMap::new();
     let mut running = BTreeMap::new();
@@ -366,7 +466,14 @@ fn oracle(root: &Path, stdout: &[u8]) -> Oracle {
                 let loading = row["groupIDs"].as_array().unwrap().is_empty() && name == load_name;
                 assert!(
                     running
-                        .insert(id(&row["id"]), (path.clone(), name.to_owned(), loading))
+                        .insert(
+                            id(&row["id"]),
+                            (
+                                path.clone(),
+                                CaseName::normalize(name, values.clone()),
+                                loading
+                            ),
+                        )
                         .is_none()
                 );
             }

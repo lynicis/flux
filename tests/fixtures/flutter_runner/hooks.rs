@@ -1,7 +1,7 @@
 #[cfg(unix)]
 use super::wait_runner_condition;
 use super::{
-    DirectSdk, KERNEL_DEPENDENCY_FIXTURES, accept_runner_barrier, direct_live_command,
+    DirectSdk, Execution, KERNEL_DEPENDENCY_FIXTURES, accept_runner_barrier, direct_live_command,
     direct_live_project,
 };
 use serde_json::json;
@@ -1254,7 +1254,7 @@ void main() {
         &sdk,
         "native-linked",
         &["test/widget_test.dart"],
-        "stateless",
+        Execution::COLD_HOOKS,
         |_, _| {},
     );
     assert_live_native_passed(&result.direct);
@@ -1356,7 +1356,7 @@ void main() {
         &sdk,
         "native-sqlite-system",
         &["test/widget_test.dart"],
-        "stateless",
+        Execution::COLD_HOOKS,
         |_, _| {},
     );
     assert_live_native_passed(&first.direct);
@@ -1371,7 +1371,12 @@ void main() {
         &sdk,
         "native-objc-edit",
         &["test/widget_test.dart"],
-        "disk",
+        Execution {
+            bundle: "miss",
+            native: "miss",
+            hooks: "miss",
+            ..Execution::WARM
+        },
         |_, _| {},
     );
     assert_live_native_passed(&updated.direct);
@@ -1382,7 +1387,10 @@ void main() {
         &sdk,
         "native-sqlite-process",
         &["test/widget_test.dart"],
-        "stateless",
+        Execution {
+            sdk_probe: "hit",
+            ..Execution::COLD_HOOKS
+        },
         |flux, flutter| {
             flux.env("FLUX_FIXTURE_SQLITE_PROCESS", "1");
             flutter.env("FLUX_FIXTURE_SQLITE_PROCESS", "1");
@@ -1550,7 +1558,7 @@ void main() {
         &artifacts.join("hook-data-direct-only.flux.json"),
     );
     assert!(output.status.success(), "{output:?}");
-    super::parity::assert_execution(&proof, "stateless", 0, "hook data (direct only)");
+    super::parity::assert_execution(&proof, Execution::COLD_HOOKS, 0, "hook data (direct only)");
     assert_eq!(proof["hook_launches"], json!(["z_route", "a_bundle"]));
     assert_eq!(proof["worker_launches"], json!(["test/widget_test.dart"]));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("using flutter test"));

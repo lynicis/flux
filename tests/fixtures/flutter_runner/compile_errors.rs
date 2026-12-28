@@ -98,7 +98,10 @@ fn direct_live_compile_error_in_one_suite_keeps_healthy_results() {
         &sdk,
         "compile-isolation",
         &["test"],
-        "stateless",
+        parity::Execution {
+            kernel: &["miss", "miss"],
+            ..parity::Execution::COLD
+        },
         |_, _| {},
     );
     let stderr = String::from_utf8_lossy(&output.stderr);

@@ -2,7 +2,8 @@
 
 use crate::scripts::ScriptExit;
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -49,8 +50,55 @@ pub(super) struct Selection {
 #[derive(Serialize)]
 pub(super) struct Case {
     pub suite: String,
-    pub name: String,
+    pub name: CaseName,
     pub outcome: &'static str,
+}
+
+/// Name identity for comparing execution evidence with an independent Flutter reference.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CaseName(Name);
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Name {
+    Plain(String),
+    Redacted(Vec<NamePart>),
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged)]
+enum NamePart {
+    Text(String),
+    Define(usize),
+}
+
+impl CaseName {
+    /// Use the same ordered values on both sides, without publishing the values themselves.
+    pub fn normalize<'a>(mut name: &str, values: impl Iterator<Item = &'a str> + Clone) -> Self {
+        let mut parts = Vec::new();
+        while let Some((start, len, slot)) = values
+            .clone()
+            .enumerate()
+            .filter(|(_, value)| !value.is_empty())
+            .filter_map(|(slot, value)| Some((name.find(value)?, value.len(), slot)))
+            .min_by_key(|&(start, len, slot)| (start, Reverse(len), slot))
+        {
+            // Typed slots cannot collide with literal text or with other define values.
+            if start != 0 {
+                parts.push(NamePart::Text(name[..start].to_owned()));
+            }
+            parts.push(NamePart::Define(slot));
+            name = &name[start + len..];
+        }
+        if parts.is_empty() {
+            return Self(Name::Plain(name.to_owned()));
+        }
+        if !name.is_empty() {
+            parts.push(NamePart::Text(name.to_owned()));
+        }
+        Self(Name::Redacted(parts))
+    }
 }
 
 pub(super) struct Evidence(Option<Output>);

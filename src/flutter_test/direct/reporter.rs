@@ -71,19 +71,13 @@ impl<'a> Reporter<'a> {
             Outcome::Skipped => "skipped",
         };
         self.evidence.record(|report| {
-            // A suite can interpolate a define into its own case name.
-            let name = if self.defines.iter().any(|define| {
-                define
-                    .split_once('=')
-                    .is_some_and(|(_, value)| !value.is_empty() && name.contains(value))
-            }) {
-                "[redacted]".into()
-            } else {
-                name.to_owned()
-            };
+            let values = self
+                .defines
+                .iter()
+                .filter_map(|define| define.split_once('=').map(|(_, value)| value));
             report.cases.push(evidence::Case {
                 suite: evidence::path(path),
-                name,
+                name: evidence::CaseName::normalize(name, values),
                 outcome: status,
             });
         });

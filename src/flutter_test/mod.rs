@@ -8,6 +8,7 @@ mod launch;
 pub(crate) mod lifecycle;
 
 pub use arguments::flutter_option_takes_value;
+pub use evidence::CaseName;
 
 use crate::{package_config, scripts, sdk};
 use anyhow::{Context, Result};
@@ -21,6 +22,8 @@ pub(crate) fn compiler_daemon() -> Result<()> {
 }
 
 pub(crate) fn run(root: &Path, args: &[OsString], verbose: bool) -> Result<()> {
+    // Cleanup can remove staged evidence under .dart_tool.
+    let _guard = lifecycle::project_guard(root, false)?;
     let evidence = evidence::Evidence::open()?;
     let result = run_with_evidence(root, args, verbose, &evidence);
     if let Err(write_error) = evidence.write(&result) {
@@ -41,7 +44,6 @@ fn run_with_evidence(
     use evidence::Route;
 
     let admission = evidence.phase("admission");
-    let _guard = lifecycle::project_guard(root, false)?;
     let cancellation = cancellation::Cancellation::install().context("handling Ctrl+C")?;
     let packages = package_config::test_package_roots(root).map_err(|_| {
         anyhow::anyhow!("Package graph is outdated. Run `flux get` before testing.")
