@@ -2,6 +2,7 @@ mod bundle;
 mod compiler;
 mod hooks;
 mod isolation;
+mod kernel_cache;
 mod probe;
 mod process;
 mod reporter;
@@ -476,10 +477,20 @@ impl Direct {
         let reporter = reporter::Reporter::new(self.request.expanded, self.suites.len());
         let suites = std::mem::take(&mut self.suites);
         let filtered = self.request.filters()?;
+        let deadline = start + Duration::from_secs(120);
         let mut failures = isolation::CompileFailures::default();
         let prepared = process::prepare(
             launch,
-            || self.compile_runnable(suites, workspace.path(), start, &mut failures),
+            || {
+                self.compile_runnable(
+                    suites,
+                    workspace.path(),
+                    deadline,
+                    no_cache,
+                    verbose,
+                    &mut failures,
+                )
+            },
             || {
                 Bundle::prepare(
                     &self.root,
@@ -499,7 +510,7 @@ impl Direct {
         failures.report(&reporter);
         if let Some((suites, kernel)) = compiled {
             self.run_suites(
-                (&suites, &kernel),
+                (&suites, kernel.path()),
                 &bundle,
                 filtered.as_deref(),
                 &reporter,
@@ -557,8 +568,10 @@ impl Direct {
         &self,
         suites: &[Suite],
         workspace: &Path,
-        start: Instant,
-    ) -> Result<PathBuf> {
+        deadline: Instant,
+        refresh: bool,
+        verbose: bool,
+    ) -> Result<kernel_cache::Kernel> {
         use std::fmt::Write as _;
 
         let mut imports = "import 'package:flutter_test/flutter_test.dart';\n".to_owned();
@@ -600,39 +613,51 @@ impl Direct {
             body.push_str("      return;\n");
         }
         body.push_str("    default: throw StateError('Unknown Test Suite: $path');\n  }\n}");
-        let first_body_line = write_bootstrap(workspace, &self.packages, &imports, &body)?;
-        let mut result = compiler::compile(
-            &self.sdk,
-            &self.root,
+        let source = bootstrap_source(&self.packages, &imports, &body)?;
+        kernel_cache::prepare(
+            self,
+            suites,
             workspace,
-            &self.packages,
-            &self.request.defines,
-            start + Duration::from_secs(120),
-            false,
-        );
-        if let Err(error) = &mut result
-            && let Some(diagnostics) = error.downcast_mut::<compiler::Diagnostics>()
-        {
-            let mut line = first_body_line;
-            let mut previous = 0;
-            for offset in &mut call_sites {
-                line += body.as_bytes()[previous..*offset]
-                    .iter()
-                    .filter(|&&byte| byte == b'\n')
-                    .count();
-                previous = *offset;
-                *offset = line;
-            }
-            diagnostics.test_sources = diagnostics.find_test_sources(
-                &self.root,
-                &workspace.join("bootstrap.dart"),
-                |line| {
-                    let index = call_sites.binary_search(&line).ok()?;
-                    Some(suites[index].path.as_path())
-                },
-            );
-        }
-        result
+            &source,
+            refresh,
+            verbose,
+            |bootstrap| {
+                let mut result = compiler::compile(
+                    &self.sdk,
+                    &self.root,
+                    compiler::Job {
+                        bootstrap,
+                        workspace,
+                        packages: &self.packages,
+                        defines: &self.request.defines,
+                        deadline,
+                        probe: false,
+                    },
+                );
+                if let Err(error) = &mut result
+                    && let Some(diagnostics) = error.downcast_mut::<compiler::Diagnostics>()
+                {
+                    let body_start = source.len() - body.len() - 1;
+                    let mut line = 1;
+                    let mut previous = 0;
+                    for offset in &mut call_sites {
+                        let next = body_start + *offset;
+                        line += source.as_bytes()[previous..next]
+                            .iter()
+                            .filter(|&&byte| byte == b'\n')
+                            .count();
+                        previous = next;
+                        *offset = line;
+                    }
+                    diagnostics.test_sources =
+                        diagnostics.find_test_sources(&self.root, bootstrap, |line| {
+                            let index = call_sites.binary_search(&line).ok()?;
+                            Some(suites[index].path.as_path())
+                        });
+                }
+                result
+            },
+        )
     }
 }
 
@@ -726,16 +751,22 @@ impl SdkArtifacts {
     }
 }
 
-fn write_bootstrap(dir: &Path, config: &Path, imports: &str, body: &str) -> Result<usize> {
+fn write_bootstrap(dir: &Path, config: &Path, imports: &str, body: &str) -> Result<()> {
+    fs::write(
+        dir.join("bootstrap.dart"),
+        bootstrap_source(config, imports, body)?,
+    )?;
+    Ok(())
+}
+
+fn bootstrap_source(config: &Path, imports: &str, body: &str) -> Result<String> {
     let source = include_str!("bootstrap.dart")
         .replace(
             "FLUX_PACKAGE_CONFIG",
             &dart_string(&package_config::file_uri(config)?)?,
         )
         .replace("// FLUX_IMPORTS", imports);
-    fs::write(dir.join("bootstrap.dart"), format!("{source}\n{body}\n"))?;
-    // Count from line one and include the newline before the body.
-    Ok(source.bytes().filter(|&byte| byte == b'\n').count() + 2)
+    Ok(format!("{source}\n{body}\n"))
 }
 
 fn dart_string(value: &str) -> Result<String> {

@@ -15,52 +15,65 @@ fn direct_compile_bisects_a_shared_helper_and_runs_healthy_suites() {
     ] {
         fs::write(fixture.root.join("test").join(path), "void main() {}\n").unwrap();
     }
-    let output = flux(&fixture.root)
-        .env("FLUTTER_ROOT", &fixture.sdk)
-        .env("FAKE_SDK_RECORD", &fixture.record)
-        .env("FAKE_SDK_MODE", "shared-helper-error")
-        .args(["-v", "-r", "expanded"])
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout).replace('\\', "/");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert!(
-        stdout.contains("2 passed, 0 failed, 0 skipped; 2 suite errors, 4/4 suites"),
-        "{output:?}"
-    );
-    assert!(
-        stdout.contains("test/a_healthy_test.dart: fixture case: passed"),
-        "{stdout}"
-    );
-    assert!(
-        stdout.contains("test/widget_test.dart: fixture case: passed"),
-        "{stdout}"
-    );
-    assert!(
-        stdout.contains("test/b_broken_test.dart: suite error"),
-        "{stdout}"
-    );
-    assert!(
-        stdout.contains("test/c_broken_test.dart: suite error"),
-        "{stdout}"
-    );
-    assert_eq!(
-        stderr
-            .matches("test/helper.dart:1:5: Error: fixture shared helper diagnostic")
-            .count(),
-        1,
-        "{stderr}"
-    );
+    for _ in 0..2 {
+        let output = flux(&fixture.root)
+            .env("FLUTTER_ROOT", &fixture.sdk)
+            .env("FAKE_SDK_RECORD", &fixture.record)
+            .env("FAKE_SDK_MODE", "shared-helper-error")
+            .args(["-v", "-r", "expanded"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).replace('\\', "/");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            stdout.contains("2 passed, 0 failed, 0 skipped; 2 suite errors, 4/4 suites"),
+            "{output:?}"
+        );
+        assert!(
+            stdout.contains("test/a_healthy_test.dart: fixture case: passed"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("test/widget_test.dart: fixture case: passed"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("test/b_broken_test.dart: suite error"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("test/c_broken_test.dart: suite error"),
+            "{stdout}"
+        );
+        assert_eq!(
+            stderr
+                .matches("test/helper.dart:1:5: Error: fixture shared helper diagnostic")
+                .count(),
+            1,
+            "{stderr}"
+        );
+        assert!(!stderr.contains("using flutter test"), "{stderr}");
+    }
     assert_eq!(
         fixture
             .launches()
             .lines()
             .filter(|line| *line == "suite-worker")
             .count(),
-        2
+        4
     );
-    assert!(!stderr.contains("using flutter test"), "{stderr}");
+
+    let warm = fixture
+        .command()
+        .arg("test/a_healthy_test.dart")
+        .env("FAKE_SDK_MODE", "compile-error")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&warm.stdout).replace('\\', "/");
+    assert!(warm.status.success(), "{warm:?}");
+    assert!(stdout.contains("test/a_healthy_test.dart"), "{stdout}");
+    assert!(stdout.contains("test/widget_test.dart"), "{stdout}");
 }
 
 #[test]

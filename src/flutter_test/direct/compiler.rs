@@ -102,16 +102,43 @@ impl Diagnostics {
     }
 }
 
-pub(super) fn compile(
-    sdk: &SdkArtifacts,
-    cwd: &Path,
-    workspace: &Path,
-    packages: &Path,
-    defines: &[String],
-    deadline: Instant,
-    probe: bool,
-) -> Result<PathBuf> {
-    let entry = crate::package_config::file_uri(&workspace.join("bootstrap.dart"))?;
+pub(super) const OPTIONS: &[&str] = &[
+    "--incremental",
+    "--target=flutter",
+    "--experimental-emit-debug-metadata",
+    "--track-creation-locations",
+    "--enable-asserts",
+    "--verbosity=error",
+    "--enable-experiment=alternative-invalidation-strategy",
+    "-Ddart.vm.profile=false",
+    "-Ddart.vm.product=false",
+];
+
+pub(super) struct Compiled {
+    pub kernel: PathBuf,
+    pub dependencies: BTreeSet<Url>,
+}
+
+pub(super) struct Job<'a> {
+    pub bootstrap: &'a Path,
+    pub workspace: &'a Path,
+    pub packages: &'a Path,
+    pub defines: &'a [String],
+    pub deadline: Instant,
+    pub probe: bool,
+}
+
+pub(super) fn compile(sdk: &SdkArtifacts, cwd: &Path, job: Job<'_>) -> Result<Compiled> {
+    let Job {
+        bootstrap,
+        workspace,
+        packages,
+        defines,
+        deadline,
+        probe,
+    } = job;
+    let entry = crate::package_config::file_uri(bootstrap)?;
+    let entry = Url::parse(&entry)?;
     let kernel = workspace.join("bootstrap.dill");
     let stdout_path = workspace.join("compiler.out");
     let stderr_path = workspace.join("compiler.err");
@@ -126,17 +153,7 @@ pub(super) fn compile(
         .arg(&kernel)
         .arg("--packages")
         .arg(packages)
-        .args([
-            "--incremental",
-            "--target=flutter",
-            "--experimental-emit-debug-metadata",
-            "--track-creation-locations",
-            "--enable-asserts",
-            "--verbosity=error",
-            "--enable-experiment=alternative-invalidation-strategy",
-            "-Ddart.vm.profile=false",
-            "-Ddart.vm.product=false",
-        ])
+        .args(OPTIONS)
         .args(&sdk.defines)
         .args(defines)
         .stdin(Stdio::piped())
@@ -156,9 +173,10 @@ pub(super) fn compile(
         })
         .lines();
         writeln!(commands, "compile {entry}")?;
-        let (output, found_entry) = result(&mut lines, &entry)?;
+        let mut dependencies = BTreeSet::new();
+        let output = result(&mut lines, &mut dependencies)?;
         ensure!(
-            output == kernel && found_entry,
+            output == kernel && dependencies.contains(&entry),
             "frontend_server did not report the requested kernel and bootstrap dependency"
         );
         let output = if probe {
@@ -173,9 +191,9 @@ pub(super) fn compile(
                 commands,
                 "accept\nreset\nrecompile {entry} FLUX_RECOMPILE_END\n{change_uri}\nFLUX_RECOMPILE_END"
             )?;
-            let (output, new_dependency) = result(&mut lines, &ready_uri)?;
+            let output = result(&mut lines, &mut dependencies)?;
             ensure!(
-                new_dependency,
+                dependencies.contains(&Url::parse(&ready_uri)?),
                 "frontend_server did not report the recompiled dependency"
             );
             output
@@ -200,7 +218,10 @@ pub(super) fn compile(
             .read_exact(&mut magic)
             .context("truncated kernel header")?;
         ensure!(magic == [0x90, 0xab, 0xcd, 0xef], "invalid kernel header");
-        Ok(output)
+        Ok(Compiled {
+            kernel: output,
+            dependencies,
+        })
     })();
     drop(commands);
     // A diagnostic invalidates compiler state; reap it before returning to isolation.
@@ -240,8 +261,8 @@ impl Read for Output<'_> {
 
 fn result(
     lines: &mut impl Iterator<Item = std::io::Result<String>>,
-    required_uri: &str,
-) -> Result<(PathBuf, bool)> {
+    dependencies: &mut BTreeSet<Url>,
+) -> Result<PathBuf> {
     let mut preamble = String::new();
     let boundary = loop {
         let line = lines.next().transpose()?.with_context(|| {
@@ -265,7 +286,6 @@ fn result(
         diagnostics.push_str(&line);
         diagnostics.push('\n');
     }
-    let mut found_entry = false;
     for line in lines {
         let line = line?;
         if let Some(footer) = line
@@ -286,14 +306,16 @@ fn result(
                 }
                 .into());
             }
-            return Ok((PathBuf::from(path), found_entry));
+            return Ok(PathBuf::from(path));
         }
         let uri = line
             .strip_prefix(['+', '-'])
             .context("invalid frontend_server dependency delta")?;
-        url::Url::parse(uri).context("invalid frontend_server dependency URI")?;
-        if uri == required_uri {
-            found_entry = line.starts_with('+');
+        let uri = Url::parse(uri).context("invalid frontend_server dependency URI")?;
+        if line.starts_with('+') {
+            dependencies.insert(uri);
+        } else {
+            dependencies.remove(&uri);
         }
     }
     bail!("frontend_server truncated its result\n{diagnostics}")
