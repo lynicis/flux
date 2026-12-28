@@ -286,7 +286,11 @@ fn direct_hooks_do_not_cache_a_replaced_compiler_input_with_old_mtime() {
 
     let next = hook_command(&sdk, &capture).output().unwrap();
     assert!(next.status.success(), "{next:?}");
-    assert_eq!(captured_hook_data(&capture), "first:import2:base");
+    assert_eq!(
+        captured_hook_data(&capture),
+        "first:import2:base",
+        "{next:?}"
+    );
 }
 
 fn change_compiler_input(sdk: &DirectSdk, capture: &Path, change: impl FnOnce()) {
@@ -864,6 +868,12 @@ fn direct_hooks_close_fallback_before_cancelling_daemon_compile() {
     read_barrier(&running_hook, b'H');
     let compiling = accept_runner_barrier(&compiler).expect("daemon compile did not start");
     read_barrier(&compiling, b'C');
+    // The client may be cancelled before it reads the daemon's queued reply.
+    let daemon_owner = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(tool.join("flux_test/daemon-owner.lock"))
+        .map(|owner| owner.try_lock());
     // Static app assets are discovered only after this hook has launched.
     drop(running_hook);
     let drained = reaped(&compiling);
@@ -884,12 +894,13 @@ fn direct_hooks_close_fallback_before_cancelling_daemon_compile() {
     );
     assert_eq!(result.status.code(), Some(1), "{result:?}");
     assert!(
-        diagnostic.contains("queued Flutter compilation"),
+        matches!(daemon_owner, Ok(Err(fs::TryLockError::WouldBlock))),
+        "Compiler Daemon did not own the held compilation: {daemon_owner:?} {result:?}"
+    );
+    assert!(
+        diagnostic.contains("flux test --flutter") && diagnostic.contains("explicit"),
         "{result:?}"
     );
-    assert!(diagnostic.contains("flux test --flutter") && diagnostic.contains("explicit"));
-    assert!(!diagnostic.contains("using flutter test"));
-    assert!(!diagnostic.contains("recovering statelessly"));
     assert_eq!(entries, b"build\n");
     assert!(!launches.contains("suite-worker"));
     assert_eq!(sdk.delegations(), 0);

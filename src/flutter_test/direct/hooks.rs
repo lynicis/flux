@@ -170,7 +170,15 @@ impl Hooks {
         let defines = user_defines(&pubspec_bytes)?;
         probe(sdk, &stage, &sdk_digest, refresh, &environment)?;
         let workspace = cache::generation(&stage)?;
-        let started = std::time::SystemTime::now();
+        // Linux inode timestamps can lag the userspace clock by a tick. Start
+        // from a filesystem timestamp so same-tick edits cannot publish a hit.
+        #[cfg(target_os = "linux")]
+        let started = source_paths::changed_at(workspace.path()).ok();
+        #[cfg(not(target_os = "linux"))]
+        let started = Some(std::time::SystemTime::now());
+        let unchanged = |path: &Path| {
+            started.is_some_and(|start| source_paths::changed_at(path).is_ok_and(|at| at < start))
+        };
         let previous_inputs = previous.as_ref().map(|(_, manifest)| &manifest.inputs);
         // An unreadable old input only matters if the new run still uses it.
         let known_inputs = previous_inputs
@@ -288,7 +296,7 @@ impl Hooks {
             && compiler_paths_known
             // Postcompile digests alone cannot prove which bytes Dart actually read.
             && compiler_paths.iter().all(|path| {
-                let unchanged = source_paths::changed_at(path).is_ok_and(|changed| changed < started);
+                let unchanged = unchanged(path);
                 if !unchanged && verbose {
                     eprintln!(
                         "flux: could not verify unchanged hook compiler path: {}",
@@ -306,7 +314,7 @@ impl Hooks {
                             let mut route = BTreeSet::new();
                             source_paths::record_route(path, &canonical, &mut route).is_ok()
                                 && route.iter().map(PathBuf::as_path).chain([path.as_path(), &canonical])
-                                    .all(|path| source_paths::changed_at(path).is_ok_and(|changed| changed < started))
+                                    .all(unchanged)
                         })
                     }
                 });
@@ -579,14 +587,14 @@ fn run(
     let stderr = dir.join("stderr.txt");
     command
         .stdin(Stdio::null())
-        .stdout(File::create(&stdout)?)
-        .stderr(File::create(&stderr)?);
-    let mut child = spawn(command)?;
-    let status = child.wait(deadline)?;
+        .stdout(File::create(&stdout).context("creating Dart stdout capture")?)
+        .stderr(File::create(&stderr).context("creating Dart stderr capture")?);
+    let mut child = spawn(command).context("launching Dart child")?;
+    let status = child.wait(deadline).context("waiting for Dart child")?;
     drop(child);
     if !status.success() {
-        let out = fs::read(stdout)?;
-        let err = fs::read(stderr)?;
+        let out = fs::read(stdout).context("reading Dart stdout capture")?;
+        let err = fs::read(stderr).context("reading Dart stderr capture")?;
         bail!(
             "Dart exited with {status}\n{}{}",
             String::from_utf8_lossy(&out),
@@ -646,8 +654,9 @@ void main(List<String> args) =>
     let prepare = || -> Result<()> {
         let mut compiler = compile_command(sdk, dir, &packages, &kernel, &depfile);
         compiler.arg(&source);
-        run(&mut compiler, dir, deadline, process::Process::spawn)?;
-        check_probe_depfile(&depfile, dir, &source)?;
+        run(&mut compiler, dir, deadline, process::Process::spawn)
+            .context("compiling Dart hook probe")?;
+        check_probe_depfile(&depfile, dir, &source).context("checking Dart hook probe depfile")?;
         let mut dart = Command::new(&sdk.dart);
         dart.current_dir(dir)
             .env_clear()
@@ -655,9 +664,12 @@ void main(List<String> args) =>
             .arg(option("--packages=", &packages))
             .arg(&kernel)
             .arg(option("--config=", &result));
-        run(&mut dart, dir, deadline, process::Process::spawn)?;
+        run(&mut dart, dir, deadline, process::Process::spawn)
+            .context("running compiled Dart hook probe")?;
+        let marker = fs::read(&result)
+            .with_context(|| format!("reading Dart hook probe result {}", result.display()))?;
         ensure!(
-            fs::read(&result)? == b"hooks protocol ok",
+            marker == b"hooks protocol ok",
             "hook probe did not run the compiled entry"
         );
         Ok(())
