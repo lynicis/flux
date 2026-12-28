@@ -1,6 +1,8 @@
+#[cfg(unix)]
+use super::wait_runner_condition;
 use super::{
     DirectSdk, KERNEL_DEPENDENCY_FIXTURES, accept_runner_barrier, direct_live_command,
-    direct_live_project, wait_runner_condition,
+    direct_live_project,
 };
 use std::{
     fs,
@@ -309,13 +311,297 @@ fn direct_hooks_and_shaders_share_the_bundle_only_after_shader_admission() {
 }
 
 #[test]
+fn direct_native_manifest_preserves_loader_modes() {
+    use serde_json::json;
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let (_fixture, sdk) = hermetic_project();
+    let controls = sdk.root.join(".dart_tool");
+    let system = if cfg!(windows) {
+        "sqlite3.dll"
+    } else {
+        "libsqlite3.so"
+    };
+    let assets = [
+        (
+            "system",
+            json!({"type":"dynamic_loading_system", "uri":system}),
+        ),
+        ("process", json!({"type":"dynamic_loading_process"})),
+        ("executable", json!({"type":"dynamic_loading_executable"})),
+    ]
+    .map(|(id, link_mode)| {
+        json!({
+            "type": "code_assets/code",
+            "encoding": {"id":format!("package:example/{id}"), "link_mode":link_mode},
+        })
+    });
+    fs::write(
+        controls.join("hook-output"),
+        json!({"timestamp":"2026-01-01 00:00:00.000","status":"success","assets":assets})
+            .to_string(),
+    )
+    .unwrap();
+
+    let capture = controls.join("bundle-capture");
+    let output = hook_command(&sdk, &capture).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let bundle = PathBuf::from(fs::read_to_string(capture).unwrap());
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(bundle.join("NativeAssetsManifest.json")).unwrap())
+            .unwrap();
+    let abi = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    let target = format!("{}_{abi}", std::env::consts::OS);
+    assert_eq!(
+        manifest,
+        json!({"format-version":[1,0,0],"native-assets":{(target):{
+            "package:example/system": ["system", system],
+            "package:example/process": ["process"],
+            "package:example/executable": ["executable"],
+        }}})
+    );
+}
+
+#[test]
+fn direct_native_repairs_installed_library_without_replaying_hooks() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let (_fixture, sdk) = hermetic_project();
+    let toolchain = fixture_native_library(&sdk);
+    let controls = sdk.root.join(".dart_tool");
+    let capture = controls.join("bundle-capture");
+    let worker_path = controls.join("worker-path");
+    let run = || {
+        let output = hook_command(&sdk, &capture)
+            .env("PATH", &toolchain)
+            .env("FAKE_SDK_PATH_CAPTURE", &worker_path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let manifest =
+            PathBuf::from(fs::read_to_string(&capture).unwrap()).join("NativeAssetsManifest.json");
+        let installed = installed_library(&manifest);
+        assert!(installed.is_absolute());
+        assert_eq!(fs::read(&installed).unwrap(), b"fixture library bytes");
+        if cfg!(windows) {
+            let path = fs::read_to_string(&worker_path).unwrap();
+            assert_eq!(
+                std::env::split_paths(&path).collect::<Vec<_>>(),
+                [installed.parent().unwrap().to_owned(), toolchain.clone()],
+            );
+        } else {
+            assert_eq!(
+                fs::read_to_string(&worker_path).unwrap(),
+                toolchain.to_str().unwrap()
+            );
+        }
+        (manifest, installed)
+    };
+    let (manifest, first) = run();
+    fs::remove_file(manifest).unwrap();
+    let (_, repaired_bundle) = run();
+    assert_eq!(
+        first, repaired_bundle,
+        "assembly repair replaced a valid installation"
+    );
+
+    let installed_manifest = first
+        .ancestors()
+        .nth(2)
+        .unwrap()
+        .join("NativeAssetsManifest.json");
+    fs::write(installed_manifest, "{}").unwrap();
+    let (manifest, repaired_manifest) = run();
+    assert_ne!(
+        first, repaired_manifest,
+        "installer accepted its corrupt manifest"
+    );
+
+    fs::remove_file(&repaired_manifest).unwrap();
+    assert!(manifest.is_file());
+    let (_, repaired_installation) = run();
+    assert_ne!(
+        repaired_manifest, repaired_installation,
+        "installation repair overwrote an old generation"
+    );
+    assert_eq!(fs::read(controls.join("hook-entries")).unwrap(), b"build\n");
+}
+
+#[test]
+fn direct_native_keeps_old_library_until_worker_exit() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let (_fixture, sdk) = hermetic_project();
+    let toolchain = fixture_native_library(&sdk);
+    let controls = sdk.root.join(".dart_tool");
+    let capture = controls.join("bundle-capture");
+    let command = || {
+        let mut command = hook_command(&sdk, &capture);
+        command.env("PATH", &toolchain);
+        command
+    };
+    let listener = barrier();
+    let reader = command()
+        .env(
+            "FAKE_SDK_BUNDLE_READER",
+            listener.local_addr().unwrap().to_string(),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let Some(socket) = accept_runner_barrier(&listener) else {
+        panic!(
+            "worker did not receive a native bundle: {:?}",
+            reader.wait_with_output().unwrap()
+        );
+    };
+    read_barrier(&socket, b'R');
+    let manifest =
+        || PathBuf::from(fs::read_to_string(&capture).unwrap()).join("NativeAssetsManifest.json");
+    let prior_bundle = manifest();
+    let prior = installed_library(&prior_bundle);
+
+    let refresh = command().arg("--no-cache").output().unwrap();
+    assert!(refresh.status.success(), "{refresh:?}");
+    let next = installed_library(&manifest());
+    assert_ne!(next, prior);
+    assert_eq!(fs::read(&prior).unwrap(), b"fixture library bytes");
+    assert_eq!(installed_library(&prior_bundle), prior);
+
+    drop(socket);
+    let output = reader.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!prior.exists());
+    assert!(!prior_bundle.exists());
+    assert_eq!(fs::read(&next).unwrap(), b"fixture library bytes");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn direct_native_tracks_signing_tools_without_replaying_hooks() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let (_fixture, sdk) = hermetic_project();
+    let toolchain = fixture_native_library(&sdk);
+    let controls = sdk.root.join(".dart_tool");
+    let capture = controls.join("bundle-capture");
+    let command = || {
+        let mut command = hook_command(&sdk, &capture);
+        command.env("PATH", &toolchain);
+        command
+    };
+    let manifest =
+        || PathBuf::from(fs::read_to_string(&capture).unwrap()).join("NativeAssetsManifest.json");
+    let initial = command().output().unwrap();
+    assert!(initial.status.success(), "{initial:?}");
+    let prior = installed_library(&manifest());
+    let signing_tool = toolchain.join("codesign");
+    fs::write(&signing_tool, "new sign").unwrap(); // Same length, selected path unchanged.
+
+    fs::write(controls.join("reject-codesign"), "").unwrap();
+    let failed = command().output().unwrap();
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let diagnostic = String::from_utf8_lossy(&failed.stderr);
+    assert!(diagnostic.contains("fixture signing failure"), "{failed:?}");
+    assert!(!diagnostic.contains("using flutter test"), "{failed:?}");
+    assert_eq!(installed_library(&manifest()), prior);
+    assert_eq!(fs::read(&prior).unwrap(), b"fixture library bytes");
+
+    fs::remove_file(controls.join("reject-codesign")).unwrap();
+    let success = command().output().unwrap();
+    assert!(success.status.success(), "{success:?}");
+    let next = installed_library(&manifest());
+    assert_ne!(next, prior);
+    assert_eq!(fs::read(controls.join("hook-entries")).unwrap(), b"build\n");
+}
+
+fn fixture_native_library(sdk: &DirectSdk) -> PathBuf {
+    let workspace = sdk.root.parent().unwrap();
+    let source = workspace.join(if cfg!(windows) {
+        "test.dll"
+    } else {
+        "libtest.so"
+    });
+    fs::write(&source, b"fixture library bytes").unwrap();
+    let controls = sdk.root.join(".dart_tool");
+    fs::write(
+        controls.join("hook-output"),
+        serde_json::json!({
+            "timestamp":"2026-01-01 00:00:00.000",
+            "status":"success",
+            "assets":[{"type":"code_assets/code","encoding":{
+                "id":"package:example/library",
+                "link_mode":{"type":"dynamic_loading_bundle"},
+                "file":source,
+            }}],
+            "dependencies":[source],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let toolchain = workspace.join("installer-tools");
+    fs::create_dir(&toolchain).unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let xcrun = toolchain.join("xcrun");
+        fs::write(
+            &xcrun,
+            r#"#!/bin/sh
+case "$1" in
+  --find) test -f "${0%/*}/$2" && printf '%s/%s\n' "${0%/*}" "$2" ;;
+  --show-sdk-path|--show-sdk-platform-path) printf '%s/sdk\n' "${0%/*}" ;;
+  lipo) test "$2" = -create && test "$3" = -output && /bin/cp "$5" "$4" ;;
+  otool) test "$2" = -D && printf '%s:\n@rpath/libtest.so\n' "$3" ;;
+  install_name_tool) test "$2" = -id && test "$4" = -change && test "$6" = "$3" ;;
+  codesign)
+    if test -f .dart_tool/reject-codesign; then printf 'fixture signing failure\n' >&2; exit 1; fi
+    test "$2 $3 $4 $5" = '--force --sign - --timestamp=none' ;;
+  *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(xcrun, fs::Permissions::from_mode(0o755)).unwrap();
+        for name in ["lipo", "otool", "install_name_tool", "codesign"] {
+            fs::write(toolchain.join(name), name).unwrap();
+        }
+        fs::create_dir(toolchain.join("sdk")).unwrap();
+    }
+    toolchain
+}
+
+fn installed_library(manifest: &Path) -> PathBuf {
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+    let targets = json["native-assets"].as_object().unwrap();
+    assert_eq!(targets.len(), 1);
+    let record = &targets.values().next().unwrap()["package:example/library"];
+    assert_eq!(record[0], "absolute");
+    PathBuf::from(record[1].as_str().unwrap())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn direct_hooks_close_fallback_only_on_launch() {
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
     }
     let (_fixture, sdk) = hermetic_project();
     let entries = sdk.root.join(".dart_tool/hook-entries");
-    fs::write(sdk.root.join(".dart_tool/hook-mode"), "native").unwrap();
+    fs::write(
+        sdk.root.join(".dart_tool/hook-output"),
+        r#"{"timestamp":"2026-01-01 00:00:00.000","status":"success","assets":[{"type":"code_assets/code","encoding":{"id":"package:example/library","link_mode":{"type":"dynamic_loading_bundle"},"file":"$DATA"}}]}"#,
+    )
+    .unwrap();
 
     let late = sdk.command().output().unwrap();
     assert_eq!(late.status.code(), Some(1), "{late:?}");
@@ -711,6 +997,243 @@ fn find_generated_data(path: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires Flutter, cached hooks and code_assets, and the host C toolchain"]
+fn direct_live_native_loads_a_linked_source_built_batch() {
+    let (dir, sdk) = direct_live_project();
+    let root = dir.path();
+    let pubspec = root.join("pubspec.yaml");
+    let spec = fs::read_to_string(&pubspec).unwrap().replace(
+        "dev_dependencies:",
+        "  hooks: 2.2.0\n  code_assets: 2.2.0\ndev_dependencies:",
+    );
+    fs::write(pubspec, spec).unwrap();
+    get_live_dependencies(root, &sdk);
+
+    fs::create_dir(root.join("hook")).unwrap();
+    fs::write(
+        root.join("support.c"),
+        "int flux_support(void) { return 40; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("answer.c"),
+        "int flux_support(void);\nint flux_answer(void) { return flux_support() + 2; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("hook/build.dart"),
+        r#"
+import 'dart:io';
+import 'package:code_assets/code_assets.dart';
+import 'package:hooks/hooks.dart';
+
+void main(List<String> args) async => build(args, (input, output) async {
+  final apple = Platform.isMacOS;
+  final suffix = apple ? 'dylib' : 'so';
+  final support = input.outputDirectory.resolve('libflux_support.$suffix');
+  final answer = input.outputDirectory.resolve('libflux_answer.$suffix');
+  final cc = input.config.code.cCompiler?.compiler.toFilePath() ?? 'cc';
+  final sysroot = apple
+      ? (Process.runSync('xcrun', ['--show-sdk-path', '--sdk', 'macosx']).stdout as String).trim()
+      : null;
+  Future<void> compile(String source, Uri destination, List<String> libraries) async {
+    final filename = destination.pathSegments.last;
+    final result = await Process.run(cc, [
+      if (apple) ...[
+        '-isysroot', sysroot!, '-mmacos-version-min=13',
+        '-dynamiclib', '-Wl,-headerpad_max_install_names', '-Wl,-install_name,@rpath/$filename',
+      ] else ...[
+        '-shared', '-fPIC', '-Wl,-soname,$filename', r'-Wl,-rpath,$ORIGIN',
+      ],
+      source, ...libraries, '-o', destination.toFilePath(),
+    ]);
+    if (result.exitCode != 0) throw StateError('${result.stdout}\n${result.stderr}');
+    output.dependencies.add(input.packageRoot.resolve(source));
+    output.assets.code.add(CodeAsset(
+      package: input.packageName, name: source, linkMode: DynamicLoadingBundled(), file: destination,
+    ));
+  }
+  await compile('support.c', support, []);
+  await compile('answer.c', answer, [support.toFilePath()]);
+});
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/widget_test.dart"),
+        r#"
+import 'dart:convert';
+import 'dart:ffi';
+import 'dart:io';
+import 'package:flutter_test/flutter_test.dart';
+
+@Native<Int32 Function()>(assetId: 'package:example/answer.c')
+external int flux_answer();
+
+void main() {
+  test('reads a linked native asset from an absolute installed path', () {
+    final path = Platform.environment['UNIT_TEST_ASSETS']!;
+    final manifest = jsonDecode(File('$path/NativeAssetsManifest.json').readAsStringSync());
+    final target = (manifest['native-assets'] as Map).values.single as Map;
+    for (final name in ['answer', 'support']) {
+      final asset = target['package:example/$name.c'] as List;
+      expect(asset.first, 'absolute');
+      expect(File(asset.last as String).isAbsolute, isTrue);
+      expect(File(asset.last as String).existsSync(), isTrue);
+    }
+    expect(flux_answer(), 42);
+  });
+}
+"#,
+    )
+    .unwrap();
+    let direct = direct_live_command(root, &sdk).output().unwrap();
+    assert_live_native_passed(&direct);
+    let reference = Command::new(sdk.join("bin/flutter"))
+        .current_dir(root)
+        .args(["test", "--no-pub", "test/widget_test.dart"])
+        .output()
+        .unwrap();
+    assert!(reference.status.success(), "{reference:?}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires Flutter, cached sqlite3 3.9.3 and objective_c 9.6.4, and Xcode"]
+fn direct_live_native_loads_sqlite_and_rebuilds_added_objective_c_source() {
+    let (dir, sdk) = direct_live_project();
+    let root = dir.path();
+    let pubspec = root.join("pubspec.yaml");
+    let spec = fs::read_to_string(&pubspec).unwrap().replace(
+        "dev_dependencies:",
+        "  sqlite3: 3.9.3\n  objective_c: 9.6.4\n  ffi: any\ndev_dependencies:",
+    ) + "\nhooks:\n  user_defines:\n    sqlite3:\n      source: system\n      name: /usr/lib/libsqlite3.dylib\n";
+    fs::write(&pubspec, &spec).unwrap();
+    get_live_dependencies(root, &sdk);
+
+    let packages = root.join(".dart_tool/package_config.json");
+    let config: serde_json::Value = serde_json::from_slice(&fs::read(&packages).unwrap()).unwrap();
+    let location = config["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|package| package["name"] == "objective_c")
+        .unwrap();
+    let hosted = url::Url::from_file_path(&packages)
+        .unwrap()
+        .join(location["rootUri"].as_str().unwrap())
+        .unwrap()
+        .to_file_path()
+        .unwrap();
+    let objective = root.join("local_objective");
+    fs::create_dir(&objective).unwrap();
+    let copy = Command::new("/bin/cp")
+        .arg("-R")
+        .args(["pubspec.yaml", "src", "lib", "hook"].map(|name| hosted.join(name)))
+        .arg(&objective)
+        .output()
+        .unwrap();
+    assert!(copy.status.success(), "{copy:?}");
+    let spec =
+        format!("{spec}\ndependency_overrides:\n  objective_c:\n    path: local_objective\n");
+    fs::write(&pubspec, &spec).unwrap();
+    get_live_dependencies(root, &sdk);
+
+    fs::write(
+        root.join("test/widget_test.dart"),
+        r#"
+import 'dart:ffi';
+import 'dart:io';
+import 'package:ffi/ffi.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:objective_c/objective_c.dart';
+import 'package:sqlite3/sqlite3.dart';
+
+@Native<Int32 Function()>(assetId: 'package:objective_c/objective_c.dylib')
+external int flux_objc_value();
+
+void main() {
+  test('queries SQLite through the sqlite3 hook', () {
+    if (Platform.environment['FLUX_FIXTURE_SQLITE_PROCESS'] == '1') {
+      final dlopen = DynamicLibrary.process().lookupFunction<
+          Pointer<Void> Function(Pointer<Utf8>, Int),
+          Pointer<Void> Function(Pointer<Utf8>, int)>('dlopen');
+      using((arena) {
+        // RTLD_NOW | RTLD_GLOBAL makes SQLite visible to process symbol lookup.
+        expect(dlopen('/usr/lib/libsqlite3.dylib'.toNativeUtf8(allocator: arena), 0xa), isNot(nullptr));
+      });
+    }
+    final db = sqlite3.openInMemory();
+    try {
+      db.execute('CREATE TABLE example (score INTEGER); INSERT INTO example VALUES (42);');
+      expect(db.select('SELECT score FROM example').single['score'], 42);
+    } finally {
+      db.close();
+    }
+  });
+  test('loads the real Objective-C library, including a newly discovered source', () {
+    expect(NSString('Hello from Foundation').toDartString(), 'Hello from Foundation');
+    if (File('local_objective/src/flux_extra.m').existsSync()) {
+      expect(flux_objc_value(), 23);
+    }
+  });
+}
+"#,
+    ).unwrap();
+    let first = direct_live_command(root, &sdk).output().unwrap();
+    assert_live_native_passed(&first);
+
+    fs::write(
+        objective.join("src/flux_extra.m"),
+        "#import <Foundation/Foundation.h>\nint flux_objc_value(void) { return [@23 intValue]; }\n",
+    )
+    .unwrap();
+    let updated = direct_live_command(root, &sdk).output().unwrap();
+    assert_live_native_passed(&updated);
+
+    fs::write(&pubspec, spec.replace("source: system", "source: process")).unwrap();
+    let process = direct_live_command(root, &sdk)
+        .env("FLUX_FIXTURE_SQLITE_PROCESS", "1")
+        .output()
+        .unwrap();
+    assert_live_native_passed(&process);
+    let reference = Command::new(sdk.join("bin/flutter"))
+        .current_dir(root)
+        .env("FLUX_FIXTURE_SQLITE_PROCESS", "1")
+        .args(["test", "--no-pub", "test/widget_test.dart"])
+        .output()
+        .unwrap();
+    assert!(reference.status.success(), "{reference:?}");
+}
+
+#[cfg(unix)]
+fn get_live_dependencies(root: &Path, sdk: &Path) {
+    let result = Command::new(sdk.join("bin/flutter"))
+        .current_dir(root)
+        .args(["pub", "get", "--offline"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{result:?}\n{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[cfg(unix)]
+fn assert_live_native_passed(output: &std::process::Output) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success()
+            && stderr.contains("direct Flutter execution")
+            && !stderr.contains("using flutter test"),
+        "{stderr}\n{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
 }
 
 const PACKAGES: &str = "environment:\n  sdk: '>=3.4.0 <4.0.0'\n";

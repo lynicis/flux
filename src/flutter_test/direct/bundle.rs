@@ -1,4 +1,5 @@
 pub(super) mod cache;
+mod native;
 mod shader;
 
 use super::{SdkArtifacts, hooks, process};
@@ -39,11 +40,12 @@ pub(super) struct Bundle {
     pub(super) font_config: PathBuf,
     _pin: Option<cache::Pin>,
     _private: Option<tempfile::TempDir>,
+    native: Option<native::Installation>,
 }
 
 impl Bundle {
     pub(super) fn probe(dir: &Path, sdk: &SdkArtifacts) -> Result<Self> {
-        let outputs = Inventory::default().outputs(sdk, None)?;
+        let outputs = Inventory::default().outputs(sdk, None, None)?;
         for (key, output) in outputs {
             let path = dir.join(key);
             fs::create_dir_all(path.parent().context("asset output has no parent")?)?;
@@ -54,7 +56,27 @@ impl Bundle {
             font_config: dir.join("fonts.conf"),
             _pin: None,
             _private: None,
+            native: None,
         })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn worker_path(&self) -> Result<Option<std::ffi::OsString>> {
+        let Some(native) = &self.native else {
+            return Ok(None);
+        };
+        let inherited = std::env::var_os("PATH");
+        Ok(Some(
+            std::env::join_paths(
+                std::iter::once(native.libraries.clone()).chain(
+                    inherited
+                        .as_ref()
+                        .into_iter()
+                        .flat_map(std::env::split_paths),
+                ),
+            )
+            .context("setting native library search path for flutter_tester")?,
+        ))
     }
 
     pub(super) fn prepare(
@@ -73,12 +95,12 @@ impl Bundle {
             // Shader tool incompatibility must be known before any build hook can run.
             let compiler = inventory.admit_shaders(root, sdk, refresh, verbose)?;
             let hooks = hooks::Hooks::prepare(root, sdk, packages, refresh, verbose)?;
-            hooks.require_no_native_installation()?;
             inventory.add_hook_data(&hooks.data)?;
-            // Keep the hook generation alive until assembly has copied its data.
+            let native = native::prepare(root, sdk, &hooks.native, refresh, verbose)
+                .context("installing Flutter native assets")?;
             inventory
-                .outputs(sdk, compiler)
-                .map(|outputs| (outputs, hooks))
+                .outputs(sdk, compiler, Some(&native.manifest))
+                .map(|outputs| (outputs, hooks, native))
         })
     }
 }
@@ -605,6 +627,7 @@ impl Inventory {
         self,
         sdk: &SdkArtifacts,
         compiler: Option<Rc<shader::Compiler>>,
+        native_manifest: Option<&Path>,
     ) -> Result<BTreeMap<String, Output>> {
         let mut outputs = BTreeMap::new();
         for (key, entry) in self.files {
@@ -638,8 +661,11 @@ impl Inventory {
             ),
             ("bundle/NOTICES.Z".into(), Output::Notices(self.notices)),
             (
-                "bundle/NativeAssetsManifest.json".into(),
-                Output::Bytes(br#"{"format-version":[1,0,0],"native-assets":{}}"#.to_vec()),
+                format!("bundle/{}", native::MANIFEST),
+                native_manifest.map_or_else(
+                    || Output::Bytes(native::EMPTY_MANIFEST.to_vec()),
+                    |source| Output::File(source.to_owned()),
+                ),
             ),
             ("fonts.conf".into(), Output::Bytes(font_config.into_bytes())),
         ]);

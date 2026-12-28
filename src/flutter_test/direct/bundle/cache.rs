@@ -1,4 +1,4 @@
-use super::{Bundle, Output, hooks, process};
+use super::{Bundle, Output, hooks, native, process};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -58,13 +58,24 @@ pub(super) fn prepare(
     cache: &Path,
     refresh: bool,
     verbose: bool,
-    discover: impl FnOnce() -> Result<(BTreeMap<String, Output>, hooks::Hooks)>,
+    discover: impl FnOnce() -> Result<(BTreeMap<String, Output>, hooks::Hooks, native::Installation)>,
 ) -> Result<Bundle> {
     let _writer = writer(cache)?;
-    // Discover under the writer lock so queued runs cannot publish stale membership.
-    let (outputs, _hooks) = discover()?;
+    // Keep hooks pinned until their data has been copied, and native libraries until worker exit.
+    let (outputs, _hooks, native) = discover()?;
+    let mut bundle = assemble(cache, refresh, verbose, &outputs)?;
+    bundle.native = Some(native);
+    Ok(bundle)
+}
+
+fn assemble(
+    cache: &Path,
+    refresh: bool,
+    verbose: bool,
+    outputs: &BTreeMap<String, Output>,
+) -> Result<Bundle> {
     let mut inputs = BTreeMap::new();
-    for (key, output) in &outputs {
+    for (key, output) in outputs {
         let input = match output {
             Output::File(path) => Some(
                 hash_file(path)
@@ -84,7 +95,7 @@ pub(super) fn prepare(
         && manifest.version == VERSION
     {
         let Some(files) = output_files(dir) else {
-            return rebuild(cache, &outputs, inputs, None, &reusable, verbose);
+            return rebuild(cache, outputs, inputs, None, &reusable, verbose);
         };
         let exact_tree = files.len() == inputs.len() && manifest.entries.len() == inputs.len();
         for (key, record) in manifest.entries {
@@ -112,7 +123,7 @@ pub(super) fn prepare(
     }
     rebuild(
         cache,
-        &outputs,
+        outputs,
         inputs,
         current.as_deref(),
         &reusable,
@@ -196,6 +207,7 @@ fn rebuild(
             font_config: dir.join("fonts.conf"),
             _pin: None,
             _private: Some(generation),
+            native: None,
         });
     }
     fs::write(
@@ -255,6 +267,7 @@ fn pinned(cache: &Path, dir: &Path) -> Result<Bundle> {
         font_config: dir.join("fonts.conf"),
         _pin: Some(Pin::acquire(cache, dir)?),
         _private: None,
+        native: None,
     })
 }
 

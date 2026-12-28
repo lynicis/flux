@@ -85,6 +85,10 @@ impl Worker<'_> {
             .env("APP_NAME", self.app)
             .env_remove("FLUTTER_TEST_IMPELLER")
             .stdin(Stdio::null());
+        #[cfg(windows)]
+        if let Some(path) = self.bundle.worker_path()? {
+            command.env("PATH", path);
+        }
         if let Some(filters) = self.filters {
             command.env("FLUX_TEST_FILTERS", filters);
         } else {

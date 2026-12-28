@@ -51,10 +51,15 @@ pub(super) struct HookData {
     pub(super) file: PathBuf,
 }
 
+pub(super) struct Code {
+    pub(super) asset: Asset,
+    pub(super) digest: Option<cache::Fingerprint>,
+}
+
 #[derive(Default)]
 pub(super) struct Hooks {
     pub(super) data: Vec<HookData>,
-    pub(super) native: Vec<Asset>,
+    pub(super) native: Vec<Code>,
     _pin: Option<cache::Pin>,
     _private: Option<TempDir>,
 }
@@ -67,7 +72,7 @@ struct Manifest {
     outputs: inputs::Fingerprints,
 }
 
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 
 struct Plan<'a> {
     name: &'a str,
@@ -190,10 +195,11 @@ impl Hooks {
             let depfile = dir.join("hook.dill.d");
             let input = dir.join("input.json");
             let output = dir.join("output.json");
+            // The Dart API resolves relative URIs against these directory paths.
             let mut wire = json!({
                 "package_name": hook.name,
-                "package_root": hook.package,
-                "out_dir_shared": shared,
+                "package_root": hook.package.join(""),
+                "out_dir_shared": shared.join(""),
                 "out_file": output,
                 "config": config,
                 "assets": assets,
@@ -245,7 +251,7 @@ impl Hooks {
                 );
                 inputs::observe(&mut observed, path)?;
             }
-            native.extend(result.assets.into_iter().filter(|asset| asset.kind == CODE));
+            native.extend(code_assets(result.assets, &outputs));
             routes.insert(hook.name, result.assets_for_build);
             for path in [
                 input,
@@ -325,14 +331,6 @@ impl Hooks {
             _pin: Some(pin),
             _private: None,
         })
-    }
-
-    pub(super) fn require_no_native_installation(&self) -> Result<()> {
-        if self.native.is_empty() {
-            Ok(())
-        } else {
-            Err(Unsupported("native hook assets require installation").into())
-        }
     }
 }
 
@@ -435,13 +433,17 @@ fn user_defines(pubspec: &[u8]) -> Result<BTreeMap<String, BTreeMap<String, Valu
         )
 }
 
-fn tester_config(compiler: Option<&Value>) -> Value {
-    let os = std::env::consts::OS;
-    let arch = match std::env::consts::ARCH {
+pub(super) fn tester_arch() -> &'static str {
+    match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
         arch => arch,
-    };
+    }
+}
+
+fn tester_config(compiler: Option<&Value>) -> Value {
+    let os = std::env::consts::OS;
+    let arch = tester_arch();
     let mut code =
         json!({"target_os": os, "target_architecture": arch, "link_mode_preference": "dynamic"});
     if cfg!(target_os = "macos") {
@@ -614,7 +616,7 @@ fn cached_assets(
     dir: &Path,
     plan: &[Plan<'_>],
     expected: &inputs::Fingerprints,
-) -> Result<(Vec<HookData>, Vec<Asset>)> {
+) -> Result<(Vec<HookData>, Vec<Code>)> {
     let mut data = Vec::new();
     let mut native = Vec::new();
     let mut outputs = inputs::Fingerprints::new();
@@ -623,7 +625,7 @@ fn cached_assets(
         let path = dir.join(hook.name).join("output.json");
         let output = read_output(&path, hook.name)?;
         validate_output(hook.name, &output, &mut data, &mut outputs)?;
-        native.extend(output.assets.into_iter().filter(|asset| asset.kind == CODE));
+        native.extend(code_assets(output.assets, &outputs));
         inputs::observe(&mut outputs, path)?;
     }
     ensure!(
@@ -634,7 +636,19 @@ fn cached_assets(
     Ok((data, native))
 }
 
-fn validate_destinations(data: &[HookData], native: &[Asset]) -> Result<()> {
+fn code_assets(assets: Vec<Asset>, outputs: &inputs::Fingerprints) -> impl Iterator<Item = Code> {
+    assets
+        .into_iter()
+        .filter(|asset| asset.kind == CODE)
+        .map(|asset| {
+            let digest = asset
+                .field("file")
+                .and_then(|path| *outputs.get(Path::new(path))?);
+            Code { asset, digest }
+        })
+}
+
+fn validate_destinations(data: &[HookData], native: &[Code]) -> Result<()> {
     let mut keys = BTreeSet::new();
     for asset in data {
         ensure!(
@@ -653,8 +667,8 @@ fn validate_destinations(data: &[HookData], native: &[Asset]) -> Result<()> {
         }
     }
     let mut basenames = BTreeSet::new();
-    for asset in native {
-        if let Some(path) = asset.field("file") {
+    for code in native {
+        if let Some(path) = code.asset.field("file") {
             let basename = Path::new(path)
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -728,7 +742,7 @@ fn validate_output(
 }
 
 impl Asset {
-    fn field(&self, key: &str) -> Option<&str> {
+    pub(super) fn field(&self, key: &str) -> Option<&str> {
         self.encoding.get(key).and_then(Value::as_str)
     }
 }

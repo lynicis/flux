@@ -314,14 +314,6 @@ fn hook_dart(args: &[String]) {
         eprintln!("fixture hook failed");
         std::process::exit(1);
     }
-    if mode == "native" {
-        fs::write(
-            input.with_file_name("output.json"),
-            r#"{"timestamp":"2026-01-01 00:00:00.000","status":"success","assets":[{"type":"code_assets/code","encoding":{"id":"package:example/symbols","link_mode":{"type":"dynamic_loading_process"}}}]}"#,
-        )
-        .unwrap();
-        return;
-    }
     let external = cwd.parent().unwrap().join("external input");
     let external_value = if mode == "ignore-external" {
         "not used".to_owned()
@@ -552,6 +544,9 @@ fn tester(args: &[String], lose_protocol: bool, parallel: bool) {
     if let Some(capture) = env::var_os("FAKE_SDK_BUNDLE_CAPTURE") {
         if env::var("APP_NAME").unwrap() != "flux_sdk_probe" {
             fs::write(capture, &bundle).unwrap();
+            if let Some(path_capture) = env::var_os("FAKE_SDK_PATH_CAPTURE") {
+                fs::write(path_capture, env::var("PATH").unwrap()).unwrap();
+            }
             if let Ok(address) = env::var("FAKE_SDK_BUNDLE_READER") {
                 hold_connection(&address, b'R');
             }
