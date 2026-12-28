@@ -33,6 +33,20 @@ fn hermetic_project() -> (MutexGuard<'static, ()>, DirectSdk) {
     let workspace = sdk.root.parent().unwrap();
     fs::write(workspace.join("imported path.dart"), "import1").unwrap();
     fs::write(workspace.join("external input"), "first").unwrap();
+    // The fixture hook emits data assets; expose the experimental feature.
+    let version = sdk.sdk.join("bin/cache/flutter.version.json");
+    let mut identity: serde_json::Value =
+        serde_json::from_slice(&fs::read(&version).unwrap()).unwrap();
+    identity["channel"] = json!("master");
+    fs::write(&version, identity.to_string()).unwrap();
+    let pubspec = sdk.root.join("pubspec.yaml");
+    fs::write(
+        &pubspec,
+        fs::read_to_string(&pubspec)
+            .unwrap()
+            .replace("flutter: {}", "flutter:\n  config:\n    enable-dart-data-assets: true"),
+    )
+    .unwrap();
     (fixture, sdk)
 }
 
@@ -133,24 +147,61 @@ fn direct_hooks_request_only_asset_types_enabled_for_the_sdk() {
         serde_json::from_slice(&fs::read(&version).unwrap()).unwrap();
     identity["channel"] = json!("stable");
     fs::write(&version, identity.to_string()).unwrap();
-    let wire = sdk.root.join(".dart_tool/hook-wire");
+    let controls = sdk.root.join(".dart_tool");
+    let wire = controls.join("hook-wire");
+    // The default fixture hook emits a data asset, which stable channels do not request.
+    fs::write(
+        controls.join("hook-output"),
+        r#"{"timestamp":"2026-01-01 00:00:00.000","status":"success","assets":[]}"#,
+    )
+    .unwrap();
     let run = |setting| {
-        let output = hook_command(&sdk, &sdk.root.join(".dart_tool/capture"))
+        hook_command(&sdk, &controls.join("capture"))
             .env("FLUTTER_NATIVE_ASSETS", setting)
             .env("FLUTTER_DART_DATA_ASSETS", "true")
             .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
+            .unwrap()
     };
-    run("true");
+    let code_only = run("true");
+    assert!(code_only.status.success(), "{code_only:?}");
     let config: serde_json::Value = serde_json::from_slice(&fs::read(&wire).unwrap()).unwrap();
     assert_eq!(
         config["config"]["build_asset_types"],
         json!(["code_assets/code"])
     );
     fs::remove_file(&wire).unwrap();
-    run("false");
+    let disabled = run("false");
+    assert!(!disabled.status.success(), "{disabled:?}");
+    assert!(
+        String::from_utf8_lossy(&disabled.stderr).contains("no build hook asset types are enabled"),
+        "{disabled:?}"
+    );
     assert!(!wire.exists(), "disabled hooks were launched");
+}
+
+#[test]
+fn direct_hooks_reject_outputs_of_disabled_asset_types() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let (_fixture, sdk) = hermetic_project();
+    // Stable channels do not request data assets even when the feature flag is on.
+    let version = sdk.sdk.join("bin/cache/flutter.version.json");
+    let mut identity: serde_json::Value =
+        serde_json::from_slice(&fs::read(&version).unwrap()).unwrap();
+    identity["channel"] = json!("stable");
+    fs::write(&version, identity.to_string()).unwrap();
+    let entries = sdk.root.join(".dart_tool/hook-entries");
+    let rejected = hook_command(&sdk, &sdk.root.join(".dart_tool/capture"))
+        .env("FLUTTER_DART_DATA_ASSETS", "true")
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("dart data assets"),
+        "{rejected:?}"
+    );
+    assert_eq!(fs::read(&entries).unwrap(), b"build\n");
 }
 
 #[test]
@@ -354,7 +405,7 @@ fn direct_hooks_and_shaders_share_the_bundle_only_after_shader_admission() {
     let pubspec = sdk.root.join("pubspec.yaml");
     let manifest = fs::read_to_string(&pubspec)
         .unwrap()
-        .replace("flutter: {}", "flutter:\n  shaders: [color.frag]");
+        .replace("flutter:\n", "flutter:\n  shaders: [color.frag]\n");
     fs::write(pubspec, manifest).unwrap();
     fs::write(sdk.root.join("color.frag"), "valid project shader").unwrap();
     let capture = sdk.root.join(".dart_tool/bundle-capture");

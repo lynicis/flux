@@ -107,8 +107,8 @@ impl Hooks {
         let pubspec_bytes = fs::read(&pubspec)?;
         let types = tester_asset_types(sdk, &pubspec_bytes)?;
         if types.is_empty() {
-            evidence.cache("hooks", "not_required");
-            return Ok(Self::default());
+            // Stock Flutter fails the build when reachable packages declare build hooks.
+            bail!("build hooks are present, but no build hook asset types are enabled");
         }
         let scope = Sha256::digest(serde_json::to_vec(&(&sdk.root, &types))?);
         let stage = tool
@@ -149,7 +149,7 @@ impl Hooks {
             && let Some((dir, manifest)) = &previous
             && manifest.basis == before
             && inputs::matches(&manifest.inputs)
-            && let Ok((data, native)) = cached_assets(dir, &plan, &manifest.outputs)
+            && let Ok((data, native)) = cached_assets(dir, &plan, &manifest.outputs, &types)
             && let Ok(pin) = cache::Pin::acquire(&stage, dir)
         {
             process::check(None)?;
@@ -249,7 +249,7 @@ impl Hooks {
             })
             .with_context(|| format!("running build hook for {}", hook.name))?;
             let result = read_output(&output, hook.name)?;
-            validate_output(hook.name, &result, &mut data, &mut outputs)
+            validate_output(hook.name, &result, &mut data, &mut outputs, &types)
                 .with_context(|| format!("validating build hook output for {}", hook.name))?;
             inputs::observe(&mut outputs, output)?;
             for path in result.dependencies {
@@ -685,6 +685,7 @@ fn cached_assets(
     dir: &Path,
     plan: &[Plan<'_>],
     expected: &inputs::Fingerprints,
+    types: &[&str],
 ) -> Result<(Vec<HookData>, Vec<Code>)> {
     let mut data = Vec::new();
     let mut native = Vec::new();
@@ -693,7 +694,7 @@ fn cached_assets(
         process::check(None)?;
         let path = dir.join(hook.name).join("output.json");
         let output = read_output(&path, hook.name)?;
-        validate_output(hook.name, &output, &mut data, &mut outputs)?;
+        validate_output(hook.name, &output, &mut data, &mut outputs, types)?;
         native.extend(code_assets(output.assets, &outputs));
         inputs::observe(&mut outputs, path)?;
     }
@@ -764,6 +765,7 @@ fn validate_output(
     result: &Output,
     data: &mut Vec<HookData>,
     outputs: &mut inputs::Fingerprints,
+    types: &[&str],
 ) -> Result<()> {
     ensure!(
         matches!(result.status.as_deref(), None | Some("success")),
@@ -783,6 +785,10 @@ fn validate_output(
             }
             match asset.kind.as_str() {
                 DATA => {
+                    ensure!(
+                        types.contains(&DATA),
+                        "hook data assets require enabled dart data assets"
+                    );
                     let name = asset.field("name").context("data asset has no name")?;
                     let key = hook_data_key(package, name)?;
                     ensure!(
@@ -797,6 +803,10 @@ fn validate_output(
                     }
                 }
                 CODE => {
+                    ensure!(
+                        types.contains(&CODE),
+                        "hook code assets require enabled native assets"
+                    );
                     let id = asset.field("id").context("code asset has no ID")?;
                     ensure!(
                         code_ids.insert((routed, id)),
