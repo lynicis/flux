@@ -1,4 +1,7 @@
-use crate::flutter_test::cancellation::Cancellation;
+use crate::flutter_test::{
+    cancellation::Cancellation,
+    launch::{BUNDLE, COMPILER, Gate},
+};
 use anyhow::{Context, Result, ensure};
 use std::cell::RefCell;
 use std::io;
@@ -8,10 +11,7 @@ use std::os::windows::{
     process::CommandExt,
 };
 use std::process::{Child, Command, ExitStatus};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU8, Ordering},
-};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(super) const POLL: Duration = Duration::from_millis(10);
@@ -40,13 +40,12 @@ pub(super) fn with_remote_check<T>(
 }
 
 pub(super) fn prepare<T: Send, U>(
+    gate: &Arc<Gate>,
     compile: impl FnOnce() -> Result<T> + Send,
     bundle: impl FnOnce() -> Result<U>,
 ) -> Result<(T, U)> {
-    const COMPILER: u8 = 1;
-    const BUNDLE: u8 = 2;
-    fn branch<T>(failed: &Arc<AtomicU8>, id: u8, work: impl FnOnce() -> Result<T>) -> Result<T> {
-        PREPARATION.with(|slot| slot.replace(Some(Arc::clone(failed))));
+    fn branch<T>(gate: &Arc<Gate>, id: u8, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        PREPARATION.with(|slot| slot.replace(Some(Arc::clone(gate))));
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
@@ -59,25 +58,23 @@ pub(super) fn prepare<T: Send, U>(
             work()
         })();
         if result.is_err() {
-            let _ = failed.compare_exchange(0, id, Ordering::Relaxed, Ordering::Relaxed);
+            gate.failure(id);
         }
         result
     }
 
     std::thread::scope(|scope| {
-        let failed = Arc::new(AtomicU8::new(0));
-        let compiler_failed = Arc::clone(&failed);
         let compiler = std::thread::Builder::new()
             .name("flux-test-compiler".into())
-            .spawn_scoped(scope, move || branch(&compiler_failed, COMPILER, compile))
+            .spawn_scoped(scope, move || branch(gate, COMPILER, compile))
             .context("starting Test Bootstrap preparation")?;
-        let bundle = branch(&failed, BUNDLE, bundle);
+        let bundle = branch(gate, BUNDLE, bundle);
         let compiler = compiler
             .join()
             .map_err(|_| anyhow::anyhow!("Test Bootstrap preparation panicked"))?;
         Cancellation::check()?;
         // Keep the initiating diagnostic, not the interruption reported by its sibling.
-        if failed.load(Ordering::Relaxed) == BUNDLE {
+        if gate.failed_branch() == BUNDLE {
             let bundle = bundle?;
             Ok((compiler?, bundle))
         } else {
@@ -93,7 +90,7 @@ pub(super) fn check(deadline: Option<Instant>) -> Result<()> {
         PREPARATION.with(|slot| slot
             .borrow()
             .as_ref()
-            .is_none_or(|failed| failed.load(Ordering::Relaxed) == 0)),
+            .is_none_or(|gate| gate.failed_branch() == 0)),
         "parallel Flutter preparation was cancelled"
     );
     ensure!(
@@ -111,6 +108,24 @@ pub(super) struct Process {
 
 impl Process {
     pub(super) fn spawn(command: &mut Command) -> Result<Self> {
+        Self::spawn_at(command, None)
+    }
+
+    pub(super) fn spawn_project(command: &mut Command, gate: &Gate) -> Result<Self> {
+        Self::spawn_at(command, Some(gate))
+    }
+
+    pub(super) fn spawn_build_hook(command: &mut Command) -> Result<Self> {
+        PREPARATION.with(|slot| {
+            let gate = slot.borrow();
+            let gate = gate
+                .as_deref()
+                .context("build hook launched outside preparation")?;
+            Self::spawn_project(command, gate)
+        })
+    }
+
+    fn spawn_at(command: &mut Command, gate: Option<&Gate>) -> Result<Self> {
         check(None)?;
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(command, 0);
@@ -119,6 +134,10 @@ impl Process {
             command.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
             Job::new()?
         };
+        if let Some(gate) = gate {
+            gate.project_launch()?;
+            check(None)?;
+        }
         let child = command
             .spawn()
             .with_context(|| format!("starting {}", command.get_program().display()))?;

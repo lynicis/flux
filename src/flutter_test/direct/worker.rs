@@ -1,5 +1,5 @@
 use super::{
-    Bundle, SdkArtifacts,
+    Bundle, Gate, SdkArtifacts,
     process::{self, Process},
     reporter::{Outcome, Reporter, Results},
     websocket::Socket,
@@ -29,18 +29,18 @@ pub(super) struct Worker<'a> {
 #[derive(Clone, Copy)]
 pub(super) enum Mode<'a> {
     Probe(Instant),
-    Suite(&'a Reporter, &'a Path),
+    Suite(&'a Reporter, &'a Path, &'a Gate),
 }
 
 impl Mode<'_> {
     fn diagnostic(&self, message: std::fmt::Arguments<'_>) {
-        if let Self::Suite(reporter, path) = self {
+        if let Self::Suite(reporter, path, _) = self {
             reporter.diagnostic(path, message);
         }
     }
 
     fn case(&self, name: &str, outcome: Outcome) {
-        if let Self::Suite(reporter, path) = self {
+        if let Self::Suite(reporter, path, _) = self {
             reporter.case(path, name, outcome);
         }
     }
@@ -94,7 +94,10 @@ impl Worker<'_> {
             command.stdout(Stdio::null()).stderr(Stdio::null());
         }
         let startup = probe_deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(15));
-        let mut child = Process::spawn(&mut command)?;
+        let mut child = match mode {
+            Mode::Probe(_) => Process::spawn(&mut command)?,
+            Mode::Suite(_, _, launch) => Process::spawn_project(&mut command, launch)?,
+        };
         let stream = loop {
             process::check(Some(startup))?;
             match listener.accept() {

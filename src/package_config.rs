@@ -6,6 +6,7 @@ use crate::resolver::Resolution;
 use crate::sdk::Sdk;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use url::Url;
@@ -161,8 +162,32 @@ pub(crate) struct GraphPackage {
     pub(crate) dev_dependencies: Vec<String>,
 }
 
-/// Validate the metadata Flutter will read, returning only roots reachable by tests.
-pub(crate) fn test_package_roots(project: &Path) -> Result<BTreeMap<String, PathBuf>> {
+pub(crate) struct TestPackages {
+    pub(crate) roots: BTreeMap<String, PathBuf>,
+    pub(crate) graph: PackageGraph,
+    graph_digest: [u8; 32],
+    config_digest: [u8; 32],
+}
+
+impl TestPackages {
+    pub(crate) fn check_metadata(&self, tool_dir: &Path) -> Result<()> {
+        for (file, admitted) in [
+            ("package_graph.json", self.graph_digest),
+            ("package_config.json", self.config_digest),
+        ] {
+            let bytes = std::fs::read(tool_dir.join(file))
+                .context("package metadata changed during build hook preparation")?;
+            ensure!(
+                Sha256::digest(&bytes)[..] == admitted,
+                "package metadata changed during build hook preparation"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Validate the metadata Flutter will read and retain the graph used at admission.
+pub(crate) fn test_package_roots(project: &Path) -> Result<TestPackages> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Locations {
@@ -211,10 +236,10 @@ pub(crate) fn test_package_roots(project: &Path) -> Result<BTreeMap<String, Path
     }
 
     let tool_dir = project.join(".dart_tool");
-    let graph: PackageGraph =
-        serde_json::from_slice(&std::fs::read(tool_dir.join("package_graph.json"))?)?;
-    let config: Locations =
-        serde_json::from_slice(&std::fs::read(tool_dir.join("package_config.json"))?)?;
+    let graph_bytes = std::fs::read(tool_dir.join("package_graph.json"))?;
+    let config_bytes = std::fs::read(tool_dir.join("package_config.json"))?;
+    let graph: PackageGraph = serde_json::from_slice(&graph_bytes)?;
+    let config: Locations = serde_json::from_slice(&config_bytes)?;
     ensure!(
         graph.config_version == 1 && config.config_version == 2,
         "unsupported package metadata versions"
@@ -344,7 +369,12 @@ pub(crate) fn test_package_roots(project: &Path) -> Result<BTreeMap<String, Path
             "wrong package location for {name}"
         );
     }
-    Ok(reachable)
+    Ok(TestPackages {
+        roots: reachable,
+        graph,
+        graph_digest: Sha256::digest(graph_bytes).into(),
+        config_digest: Sha256::digest(config_bytes).into(),
+    })
 }
 
 pub(crate) fn serialize_graph(root: &Pubspec, resolution: &Resolution) -> Result<String> {

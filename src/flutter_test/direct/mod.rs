@@ -7,9 +7,11 @@ mod probe;
 mod process;
 mod reporter;
 mod scheduler;
+mod source_paths;
 mod websocket;
 mod worker;
 
+use super::launch::Gate;
 use crate::{package_config, pubspec::Pubspec, scripts::ScriptExit};
 use anyhow::{Context, Result, ensure};
 use bundle::Bundle;
@@ -21,6 +23,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -53,7 +56,7 @@ pub(super) struct Direct {
     packages: PathBuf,
     app: String,
     request: Request,
-    closure: BTreeMap<String, PathBuf>,
+    project_packages: package_config::TestPackages,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -224,9 +227,10 @@ pub(super) fn admit<'a>(
     root: &Path,
     launcher: &Path,
     args: impl Iterator<Item = &'a OsStr>,
-    closure: BTreeMap<String, PathBuf>,
+    project_packages: package_config::TestPackages,
 ) -> Result<Direct> {
     let root = root.canonicalize()?;
+    let closure = &project_packages.roots;
     let (mut request, targets) = Request::parse(args)?;
     let mut paths = BTreeSet::new();
     if targets.is_empty() {
@@ -272,10 +276,8 @@ pub(super) fn admit<'a>(
             return Err(InvalidBundleInput("flutter generate must be a boolean").into());
         }
         ensure!(
-            flutter["generate"].as_bool() != Some(true)
-                && flutter["plugin"].is_null()
-                && !package.join("hook/build.dart").exists(),
-            "generation, plugin or build hook requirements need Flutter"
+            flutter["generate"].as_bool() != Some(true) && flutter["plugin"].is_null(),
+            "generation or plugin requirements need Flutter"
         );
         if package == &root && !flutter["default-flavor"].is_null() {
             let default_flavor = flutter["default-flavor"]
@@ -321,7 +323,7 @@ pub(super) fn admit<'a>(
         packages,
         app,
         request,
-        closure,
+        project_packages,
     })
 }
 
@@ -477,6 +479,7 @@ impl Direct {
         let mut driver = daemon::Driver::new(no_daemon);
         let mut failures = isolation::CompileFailures::default();
         let prepared = process::prepare(
+            launch,
             || {
                 self.compile_runnable(
                     suites,
@@ -491,7 +494,7 @@ impl Direct {
                 Bundle::prepare(
                     &self.root,
                     &self.sdk,
-                    &self.closure,
+                    &self.project_packages,
                     self.request.flavor.as_deref(),
                     no_cache,
                     verbose,
@@ -511,12 +514,12 @@ impl Direct {
         failures.report(&reporter);
         if let Some((suites, kernel)) = compiled {
             self.run_suites(
-                &suites,
-                kernel.path(),
+                (&suites, kernel.path()),
                 &bundle,
                 filtered.as_deref(),
                 &reporter,
                 verbose,
+                launch,
             )?;
         }
         process::check(None)?;
@@ -529,14 +532,13 @@ impl Direct {
 
     fn run_suites(
         &self,
-        suites: &[Suite],
-        kernel: &Path,
+        (suites, kernel): (&[Suite], &Path),
         bundle: &Bundle,
         filters: Option<&str>,
         reporter: &reporter::Reporter,
         verbose: bool,
+        launch: &Gate,
     ) -> Result<()> {
-        // The real launch is the point of no return: this function cannot delegate.
         scheduler::run(
             suites,
             self.request.workers,
@@ -557,7 +559,7 @@ impl Direct {
                     app: &self.app,
                     filters,
                 }
-                .run(worker::Mode::Suite(reporter, path), &mut cases);
+                .run(worker::Mode::Suite(reporter, path, launch), &mut cases);
                 let elapsed = now.elapsed();
                 reporter.finish(path, elapsed, &cases, result.as_ref().err());
                 (result.is_ok() && cases.failed == 0 && cases.passed + cases.skipped != 0)
