@@ -4071,7 +4071,7 @@ fn tty_cancellation(launcher_trap: &str, graceful: bool) {
                 "pty-shell",
                 env!("CARGO_BIN_EXE_flux"),
             ])
-            .args(flux(root).get_args())
+            .args(flux(root).arg("--flutter").get_args())
             .env_clear()
             .env("FLUTTER_ROOT", sdk)
             .stdin(slave.try_clone().unwrap())
@@ -4413,6 +4413,8 @@ fn admits_root_dev_closure_but_rejects_inconsistent_metadata_even_when_forced() 
     // A transitive dev edge is not part of the root's closure even when present.
     graph["packages"][1]["devDependencies"] = json!(["unused"]);
     fs::write(&graph_file, serde_json::to_vec(&graph).unwrap()).unwrap();
+    fs::create_dir(root.join("test")).unwrap();
+    fs::write(root.join("test/widget_test.dart"), "void main() {}\n").unwrap();
 
     let run = |args: &[&str]| {
         flux(root)
