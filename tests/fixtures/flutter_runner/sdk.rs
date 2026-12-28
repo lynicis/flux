@@ -142,7 +142,7 @@ fn main() {
                 || OpenOptions::new()
                     .write(true)
                     .create_new(true)
-                    .open("entered-compiler")
+                    .open(Path::new(&record).with_extension("entered-compiler"))
                     .is_ok())
         {
             hold_connection(&address, b'C');

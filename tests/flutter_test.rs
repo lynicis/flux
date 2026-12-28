@@ -1139,7 +1139,10 @@ impl DirectSdk {
         assert!(result.status.success(), "{result:?}");
         let sdk = dir.path().join("sdk");
         let root = dir.path().join("app");
-        let record = dir.path().join("launches");
+        // Creating sidecars must not change a source directory or any of its ancestors.
+        let control = dir.path().join("control");
+        fs::create_dir(&control).unwrap();
+        let record = control.join("launches");
         fs::create_dir_all(root.join("test")).unwrap();
         fs::write(root.join("test/widget_test.dart"), "void main() {}\n").unwrap();
         fs::write(

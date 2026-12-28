@@ -642,7 +642,11 @@ mod tests {
         value["generator"] = serde_json::json!("pub");
         std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap() + "\n").unwrap();
         write_package_config(dir.path(), &changed).unwrap();
-        assert_eq!(read(&path).unwrap()["generator"], "flux", "a pub-written config must be replaced");
+        assert_eq!(
+            read(&path).unwrap()["generator"],
+            "flux",
+            "a pub-written config must be replaced"
+        );
     }
 
     fn write_graph_project(root: &Path, app_spec: &str) -> PathBuf {

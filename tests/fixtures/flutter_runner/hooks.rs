@@ -42,9 +42,10 @@ fn hermetic_project() -> (MutexGuard<'static, ()>, DirectSdk) {
     let pubspec = sdk.root.join("pubspec.yaml");
     fs::write(
         &pubspec,
-        fs::read_to_string(&pubspec)
-            .unwrap()
-            .replace("flutter: {}", "flutter:\n  config:\n    enable-dart-data-assets: true"),
+        fs::read_to_string(&pubspec).unwrap().replace(
+            "flutter: {}",
+            "flutter:\n  config:\n    enable-dart-data-assets: true",
+        ),
     )
     .unwrap();
     (fixture, sdk)

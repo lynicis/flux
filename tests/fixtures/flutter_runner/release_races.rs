@@ -302,7 +302,7 @@ impl Race<'_> {
         let worker = barrier()?;
         let mut readers = Vec::with_capacity(5);
         let start = seed.next() % 5;
-        let direction = if seed.next() % 2 == 0 { 1 } else { 4 };
+        let direction = if seed.next().is_multiple_of(2) { 1 } else { 4 };
         for index in (0..5).map(|index| (start + index * direction) % 5) {
             let mut command = resident(self.sdk);
             command
@@ -364,7 +364,7 @@ impl Race<'_> {
         peer.arg("--dart-define=PEER=1");
         let mut peer = self.launch(peer, "queued")?;
         peer.reached("queued Flutter compilation")?;
-        let kill_active = seed.next() % 2 == 0;
+        let kill_active = seed.next().is_multiple_of(2);
         let (cancelled, remaining) = if kill_active {
             (&mut first, &mut peer)
         } else {
@@ -398,8 +398,8 @@ impl Race<'_> {
         let prior = self.owner()?;
         let replacement = self
             .sdk
-            .root
-            .join(format!("replacement{}", env::consts::EXE_SUFFIX));
+            .record
+            .with_file_name(format!("replacement{}", env::consts::EXE_SUFFIX));
         fs::copy(env!("CARGO_BIN_EXE_flux"), &replacement)?;
         fs::File::options()
             .append(true)
@@ -447,7 +447,7 @@ impl Race<'_> {
         flux.arg("--dart-define=RACING=1");
         let mut clean = Command::new(env!("CARGO_BIN_EXE_flux"));
         clean.current_dir(&self.sdk.root).arg("clean");
-        let (mut cli, mut cleanup) = if seed.next() % 2 == 0 {
+        let (mut cli, mut cleanup) = if seed.next().is_multiple_of(2) {
             let cli = self.launch(flux, "racing-test")?;
             seed.jitter();
             (cli, self.launch(clean, "racing-clean")?)

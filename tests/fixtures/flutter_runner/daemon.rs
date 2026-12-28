@@ -48,7 +48,7 @@ fn daemon_concurrent_startup_serializes_compilation_without_serializing_workers(
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let peer_log = sdk.root.join("peer-stderr");
+    let peer_log = sdk.record.with_extension("peer-stderr");
     let second = resident(&sdk)
         .env("FAKE_SDK_COMPILER_BARRIER", &barrier)
         .stdout(Stdio::piped())
@@ -168,8 +168,8 @@ fn daemon_version_replacement_drains_an_accepted_compilation() {
     let _fixture = super::KERNEL_DEPENDENCY_FIXTURES.lock().unwrap();
     let sdk = DirectSdk::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
     let next = sdk
-        .root
-        .join(format!("replacement-flux{}", std::env::consts::EXE_SUFFIX));
+        .record
+        .with_file_name(format!("replacement-flux{}", std::env::consts::EXE_SUFFIX));
     fs::copy(env!("CARGO_BIN_EXE_flux"), &next).unwrap();
     use std::io::Write as _;
     File::options()
@@ -195,7 +195,7 @@ fn daemon_version_replacement_drains_an_accepted_compilation() {
         .unwrap();
     compiling.read_exact(&mut [0]).unwrap();
 
-    let peer_log = sdk.root.join("replacement-stderr");
+    let peer_log = sdk.record.with_extension("replacement-stderr");
     let mut next = Command::new(next)
         .env("FLUTTER_ROOT", &sdk.sdk)
         .env("FAKE_SDK_RECORD", &sdk.record)
@@ -263,7 +263,7 @@ fn daemon_cancels_only_the_active_request_and_keeps_queued_peer_running() {
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
     compiling.read_exact(&mut [0]).unwrap();
-    let peer_log = sdk.root.join("peer-stderr");
+    let peer_log = sdk.record.with_extension("peer-stderr");
     let second = resident(&sdk)
         .stdout(Stdio::piped())
         .stderr(File::create(&peer_log).unwrap())
@@ -324,7 +324,7 @@ fn daemon_disconnected_queue_entry_does_not_compile_or_interrupt_its_peer() {
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
     compiling.read_exact(&mut [0]).unwrap();
-    let peer_log = sdk.root.join("peer-stderr");
+    let peer_log = sdk.record.with_extension("peer-stderr");
     let mut queued = resident(&sdk)
         .arg("--dart-define=DISCONNECT=1")
         .stdout(Stdio::piped())
