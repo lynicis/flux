@@ -270,6 +270,45 @@ fn hook_command(sdk: &DirectSdk, capture: &Path) -> Command {
 }
 
 #[test]
+fn direct_hooks_and_shaders_share_the_bundle_only_after_shader_admission() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let (_fixture, sdk) = hermetic_project();
+    sdk.shader_compiler();
+    let pubspec = sdk.root.join("pubspec.yaml");
+    let manifest = fs::read_to_string(&pubspec)
+        .unwrap()
+        .replace("flutter: {}", "flutter:\n  shaders: [color.frag]");
+    fs::write(pubspec, manifest).unwrap();
+    fs::write(sdk.root.join("color.frag"), "valid project shader").unwrap();
+    let capture = sdk.root.join(".dart_tool/bundle-capture");
+    let entries = sdk.root.join(".dart_tool/hook-entries");
+
+    let rejected = hook_command(&sdk, &capture)
+        .env("FAKE_SHADER_MODE", "reject-iplr")
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(7), "{rejected:?}");
+    assert!(!entries.exists());
+    let launches = sdk.launches();
+    assert!(launches.contains("shader-probe") && !launches.contains("suite-worker"));
+
+    for _ in 0..2 {
+        let success = hook_command(&sdk, &capture).output().unwrap();
+        assert!(success.status.success(), "{success:?}");
+        let bundle = PathBuf::from(fs::read_to_string(&capture).unwrap());
+        assert_eq!(
+            fs::read(bundle.join("color.frag")).unwrap(),
+            b"\x08\0\0\0IPLRsksl valid project shader"
+        );
+        assert_eq!(captured_hook_data(&capture), "first:import1:base");
+    }
+    assert_eq!(fs::read(&entries).unwrap(), b"build\n");
+    assert_eq!(sdk.launches().matches("shader-sksl\n").count(), 1);
+}
+
+#[test]
 fn direct_hooks_close_fallback_only_on_launch() {
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;

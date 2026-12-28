@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 const VERSION: u32 = 1;
 const GENERATION: &str = "generation-";
-pub(super) type Fingerprint = [u8; 32];
+pub(in crate::flutter_test::direct) type Fingerprint = [u8; 32];
 
 #[derive(Deserialize, Serialize)]
 struct Manifest {
@@ -128,10 +128,14 @@ fn rebuild(
     reusable: &BTreeMap<String, Entry>,
     verbose: bool,
 ) -> Result<Bundle> {
-    let publish = inputs.values().all(Option::is_some);
-    let generation = tempfile::Builder::new()
-        .prefix(if publish { GENERATION } else { "private-" })
-        .tempdir_in(cache)?;
+    let cacheable = inputs.values().all(Option::is_some);
+    let generation = if cacheable {
+        generation(cache)?
+    } else {
+        tempfile::Builder::new()
+            .prefix("private-")
+            .tempdir_in(cache)?
+    };
     let dir = generation.path();
     let mut entries = BTreeMap::new();
     for (key, input) in inputs {
@@ -181,7 +185,7 @@ fn rebuild(
             );
         }
     }
-    if !publish {
+    if !cacheable {
         if verbose {
             eprintln!(
                 "flux: using private Flutter Test Bundle (shader include inputs could not be verified)"
@@ -249,15 +253,12 @@ fn pinned(cache: &Path, dir: &Path) -> Result<Bundle> {
     Ok(Bundle {
         assets: dir.join("bundle"),
         font_config: dir.join("fonts.conf"),
-        _pin: Some(Pin {
-            lock: Some(lock),
-            cache: cache.to_owned(),
-        }),
+        _pin: Some(Pin::acquire(cache, dir)?),
         _private: None,
     })
 }
 
-pub(super) fn hash_file(path: &Path) -> Result<Fingerprint> {
+pub(in crate::flutter_test::direct) fn hash_file(path: &Path) -> Result<Fingerprint> {
     hash_file_until(path, None)
 }
 

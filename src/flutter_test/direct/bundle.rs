@@ -1,4 +1,4 @@
-mod cache;
+pub(super) mod cache;
 mod shader;
 
 use super::{SdkArtifacts, hooks, process};
@@ -69,10 +69,16 @@ impl Bundle {
         let scope = format!("{:x}", Sha256::digest(scope));
         let cache = root.join(".dart_tool/flux_test/bundles/assets").join(scope);
         cache::prepare(&cache, refresh, verbose, || {
-            let inventory = Inventory::discover(root, sdk, closure, flavor)?;
+            let mut inventory = Inventory::discover(root, sdk, &packages.roots, flavor)?;
             // Shader tool incompatibility must be known before any build hook can run.
             let compiler = inventory.admit_shaders(root, sdk, refresh, verbose)?;
-            inventory.outputs(sdk, compiler)
+            let hooks = hooks::Hooks::prepare(root, sdk, packages, refresh, verbose)?;
+            hooks.require_no_native_installation()?;
+            inventory.add_hook_data(&hooks.data)?;
+            // Keep the hook generation alive until assembly has copied its data.
+            inventory
+                .outputs(sdk, compiler)
+                .map(|outputs| (outputs, hooks))
         })
     }
 }
@@ -580,6 +586,19 @@ impl Inventory {
                     .map(Rc::new)
             })
             .transpose()
+    }
+
+    fn add_hook_data(&mut self, data: &[hooks::HookData]) -> Result<()> {
+        for asset in data {
+            let key = &asset.key;
+            ensure!(
+                !self.files.contains_key(key) && !self.variants.contains_key(key),
+                "hook data asset {key:?} conflicts with a pubspec asset"
+            );
+            self.add_entry(key.clone(), &asset.file, Kind::Regular, false);
+            self.variants.insert(key.clone(), vec![key.clone()]);
+        }
+        Ok(())
     }
 
     fn outputs(
