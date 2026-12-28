@@ -130,7 +130,15 @@ pub(super) struct Job<'a> {
 }
 
 pub(super) fn compile(sdk: &SdkArtifacts, cwd: &Path, job: Job<'_>) -> Result<Compiled> {
-    let mut frontend = Frontend::start(sdk, cwd, job.workspace, job.packages, job.defines, None)?;
+    let mut frontend = Frontend::start_inner(
+        sdk,
+        cwd,
+        job.workspace,
+        job.packages,
+        job.defines,
+        None,
+        cfg!(windows) && job.probe,
+    )?;
     let entry = entry_uri(job.bootstrap)?;
     let mut compiled = frontend.build(&entry, None, job.deadline)?;
     if job.probe {
@@ -160,6 +168,7 @@ pub(super) struct Frontend {
     stdout: BufReader<File>,
     kernel: PathBuf,
     incremental: PathBuf,
+    trace_probe: bool,
 }
 
 impl Frontend {
@@ -169,7 +178,19 @@ impl Frontend {
         workspace: &Path,
         packages: &Path,
         defines: &[String],
+        daemon_locks: Option<[&File; 2]>,
+    ) -> Result<Self> {
+        Self::start_inner(sdk, cwd, workspace, packages, defines, daemon_locks, false)
+    }
+
+    fn start_inner(
+        sdk: &SdkArtifacts,
+        cwd: &Path,
+        workspace: &Path,
+        packages: &Path,
+        defines: &[String],
         _daemon_locks: Option<[&File; 2]>,
+        trace_probe: bool,
     ) -> Result<Self> {
         let kernel = workspace.join("bootstrap.dill");
         let incremental = workspace.join("bootstrap.dill.incremental.dill");
@@ -191,7 +212,12 @@ impl Frontend {
             .args(defines)
             .stdin(Stdio::piped())
             .stdout(output_log)
-            .stderr(Stdio::null());
+            // Let the Windows qualification run capture the synthetic probe's SDK errors.
+            .stderr(if trace_probe {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            });
         // After daemon death the frontend sees EOF, but may still be compiling.
         // Inherit the Unix owner and compilation descriptions until it exits.
         #[cfg(unix)]
@@ -226,6 +252,7 @@ impl Frontend {
             stdout,
             kernel,
             incremental,
+            trace_probe,
         })
     }
 
@@ -340,14 +367,17 @@ impl Frontend {
                 return Ok(true);
             }
             if line.len() == previous {
-                if self
+                if let Some(status) = self
                     .child
                     .as_mut()
                     .context("frontend_server was stopped")?
                     .child
                     .try_wait()?
-                    .is_some()
                 {
+                    ensure!(
+                        !self.trace_probe || status.success(),
+                        "frontend_server exited with {status} while reading a result"
+                    );
                     ensure!(line.is_empty(), "frontend_server truncated a result line");
                     return Ok(false);
                 }
