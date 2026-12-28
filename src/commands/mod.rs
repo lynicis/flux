@@ -25,6 +25,7 @@ pub struct Project {
     pub dir: PathBuf,
     pub pubspec: Pubspec,
     pub text: String,
+    pub(crate) overrides: Option<String>,
     pub sdk: Sdk,
     pub cache: Cache,
     pub client: Client,
@@ -40,7 +41,9 @@ impl Project {
 
     /// Load a project whose directory and SDK are already resolved.
     pub fn load_at(dir: PathBuf, sdk: Sdk, offline: bool, verbose: bool) -> Result<Self> {
-        let (pubspec, text) = Pubspec::load(&dir.join("pubspec.yaml"))?;
+        let (mut pubspec, text) = Pubspec::load(&dir.join("pubspec.yaml"))?;
+        let overrides = Pubspec::read_dependency_overrides(&dir)?;
+        pubspec.apply_dependency_overrides(overrides.as_deref())?;
         let http = SharedHttp::default();
         let cache = Cache::new_with_http(offline, http.clone())?;
         let client =
@@ -73,6 +76,7 @@ impl Project {
             dir,
             pubspec,
             text,
+            overrides,
             sdk,
             cache,
             client,
@@ -414,6 +418,7 @@ pub(crate) mod test_helpers {
         let client = Client::new(true).unwrap();
         let pubspec = Pubspec::parse(pubspec_yaml).unwrap();
         Project {
+            overrides: None,
             dir: root.to_path_buf(),
             pubspec,
             text: pubspec_yaml.to_string(),

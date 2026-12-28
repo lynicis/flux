@@ -2,8 +2,11 @@ use crate::scripts::ScriptExit;
 use anyhow::{Context, Result};
 use std::io;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus};
+#[cfg(unix)]
+use std::process::Child;
+use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -53,19 +56,19 @@ impl Cancellation {
         let _subreaper = Subreaper::install().context("adopting orphaned Flutter descendants")?;
         #[cfg(unix)]
         let _foreground = TerminalForeground::configure(command);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
-
-            command.creation_flags(CREATE_NEW_PROCESS_GROUP);
-        }
-        let mut child = command
-            .spawn()
-            .with_context(|| format!("running flutter test via {}", launcher.display()))?;
         #[cfg(unix)]
-        _foreground.join(&child);
-        let status = wait(&mut child).context("waiting for flutter test")?;
+        let status = {
+            let mut child = command
+                .spawn()
+                .with_context(|| format!("running flutter test via {}", launcher.display()))?;
+            _foreground.join(&child);
+            wait(&mut child).context("waiting for flutter test")?
+        };
+        #[cfg(windows)]
+        let status = super::direct::process::Process::delegate(command, || {
+            INTERRUPTED.load(Ordering::Relaxed)
+        })
+        .with_context(|| format!("running flutter test via {}", launcher.display()))?;
         Self::check()?;
         Ok(status)
     }
@@ -253,43 +256,5 @@ impl Drop for Subreaper {
     fn drop(&mut self) {
         // SAFETY: restore the original subreaper flag.
         unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, self.0 as libc::c_ulong) };
-    }
-}
-
-#[cfg(windows)]
-fn wait(child: &mut Child) -> io::Result<ExitStatus> {
-    let mut deadline = None;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {}
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error);
-            }
-        }
-        if INTERRUPTED.load(Ordering::Relaxed) {
-            let deadline = deadline.get_or_insert_with(|| {
-                interrupt(child);
-                Instant::now() + Duration::from_secs(1)
-            });
-            if Instant::now() >= *deadline {
-                let _ = child.kill();
-                return child.wait();
-            }
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-#[cfg(windows)]
-fn interrupt(child: &Child) {
-    // SAFETY: the launcher's process ID is also its console process group ID.
-    unsafe {
-        use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
-
-        GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id());
     }
 }

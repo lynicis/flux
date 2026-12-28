@@ -239,10 +239,27 @@ fn rebuild(
     Ok(bundle)
 }
 
+#[cfg(test)]
+#[test]
+fn missing_pin_does_not_allow_reaping_a_live_generation() {
+    let cache = tempfile::tempdir().unwrap();
+    let first = generation(cache.path()).unwrap();
+    let path = first.path().to_owned();
+    let _pin = Pin::acquire(cache.path(), &path).unwrap();
+    publish(cache.path(), first).unwrap();
+    fs::remove_file(path.join("pin.lock")).unwrap();
+    assert!(Pin::acquire(cache.path(), &path).is_err());
+    let replacement = generation(cache.path()).unwrap();
+    publish(cache.path(), replacement).unwrap();
+    assert!(path.is_dir(), "refresh removed a live generation");
+}
+
 pub(in crate::flutter_test::direct) fn generation(cache: &Path) -> Result<tempfile::TempDir> {
-    Ok(tempfile::Builder::new()
+    let dir = tempfile::Builder::new()
         .prefix(GENERATION)
-        .tempdir_in(cache)?)
+        .tempdir_in(cache)?;
+    File::create_new(dir.path().join("pin.lock"))?;
+    Ok(dir)
 }
 
 pub(in crate::flutter_test::direct) fn publish(
@@ -263,7 +280,7 @@ pub(in crate::flutter_test::direct) fn publish(
 
 impl Pin {
     pub(in crate::flutter_test::direct) fn acquire(cache: &Path, dir: &Path) -> Result<Self> {
-        let lock = lock_file(&dir.join("pin.lock"))?;
+        let lock = open_pin(dir)?;
         lock.try_lock_shared().map_err(|error| match error {
             TryLockError::WouldBlock => anyhow::anyhow!("bundle generation pin is busy"),
             TryLockError::Error(error) => error.into(),
@@ -358,6 +375,13 @@ pub(in crate::flutter_test::direct) fn current_path(cache: &Path) -> Option<Path
         .then_some(dir)
 }
 
+fn open_pin(dir: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .write(true)
+        .open(dir.join("pin.lock"))
+}
+
 fn reap(cache: &Path) {
     let current = current_path(cache);
     if let Ok(entries) = fs::read_dir(cache) {
@@ -368,7 +392,7 @@ fn reap(cache: &Path) {
             let path = entry.path();
             if Some(&path) != current.as_ref()
                 && entry.file_type().is_ok_and(|kind| kind.is_dir())
-                && let Ok(pin) = lock_file(&path.join("pin.lock"))
+                && let Ok(pin) = open_pin(&path)
                 && pin.try_lock().is_ok()
             {
                 let _ = fs::remove_dir_all(path);

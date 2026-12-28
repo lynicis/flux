@@ -123,6 +123,78 @@ fn direct_hooks_validate_inputs_and_outputs_independently_of_assembly() {
 }
 
 #[test]
+fn direct_hooks_request_only_asset_types_enabled_for_the_sdk() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let (_fixture, sdk) = hermetic_project();
+    let version = sdk.sdk.join("bin/cache/flutter.version.json");
+    let mut identity: serde_json::Value =
+        serde_json::from_slice(&fs::read(&version).unwrap()).unwrap();
+    identity["channel"] = json!("stable");
+    fs::write(&version, identity.to_string()).unwrap();
+    let wire = sdk.root.join(".dart_tool/hook-wire");
+    let run = |setting| {
+        let output = hook_command(&sdk, &sdk.root.join(".dart_tool/capture"))
+            .env("FLUTTER_NATIVE_ASSETS", setting)
+            .env("FLUTTER_DART_DATA_ASSETS", "true")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    run("true");
+    let config: serde_json::Value = serde_json::from_slice(&fs::read(&wire).unwrap()).unwrap();
+    assert_eq!(
+        config["config"]["build_asset_types"],
+        json!(["code_assets/code"])
+    );
+    fs::remove_file(&wire).unwrap();
+    run("false");
+    assert!(!wire.exists(), "disabled hooks were launched");
+}
+
+#[test]
+fn direct_hooks_do_not_publish_new_external_inputs_changed_after_reading() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let (_fixture, sdk) = hermetic_project();
+    let capture = sdk.root.join(".dart_tool/bundle-capture");
+    let external = sdk.root.parent().unwrap().join("external input");
+    let modified = fs::metadata(&external).unwrap().modified().unwrap();
+    let listener = barrier();
+    let mode = sdk.root.join(".dart_tool/hook-mode");
+    fs::write(&mode, "pause-after-read").unwrap();
+    fs::write(
+        sdk.root.join(".dart_tool/hook-barrier"),
+        listener.local_addr().unwrap().to_string(),
+    )
+    .unwrap();
+    let child = hook_command(&sdk, &capture)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let socket = accept_runner_barrier(&listener).expect("hook did not read its input");
+    read_barrier(&socket, b'H');
+    fs::write(&external, "fresh").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&external)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    fs::remove_file(mode).unwrap();
+    drop(socket);
+    let first = child.wait_with_output().unwrap();
+    assert!(first.status.success(), "{first:?}");
+    assert_eq!(captured_hook_data(&capture), "first:import1:base");
+    let next = hook_command(&sdk, &capture).output().unwrap();
+    assert!(next.status.success(), "{next:?}");
+    assert_eq!(captured_hook_data(&capture), "fresh:import1:base");
+}
+
+#[test]
 fn direct_hooks_do_not_cache_a_deleted_compiler_input() {
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
@@ -1438,6 +1510,7 @@ import 'package:data_assets/data_assets.dart';
 void main(List<String> args) async => await build(args, (input, output) async {
   Directory('.dart_tool').createSync();
   File('.dart_tool/build-mark').writeAsStringSync('ran\n', mode: FileMode.append, flush: true);
+  if (!input.config.buildDataAssets) return;
   final file = File.fromUri(input.outputDirectory.resolve('route.txt'));
   file.writeAsStringSync('from dependency');
   output.assets.data.add(DataAsset(package: input.packageName, name: 'route.txt', file: file.uri),
@@ -1458,7 +1531,7 @@ void main(List<String> args) async => await build(args, (input, output) async {
   final wire = jsonDecode(File(args.single.substring('--config='.length)).readAsStringSync());
   final config = input.config;
   final arch = AbiName[Platform.version.split('"')[1]];
-  if (!config.buildDataAssets || !config.buildCodeAssets || config.linkingEnabled ||
+  if (config.buildDataAssets != __DATA_ENABLED__ || !config.buildCodeAssets || config.linkingEnabled ||
       config.code.targetOS.name != Platform.operatingSystem ||
       config.code.targetArchitecture.name != arch || config.code.linkModePreference.name != 'dynamic' ||
       Directory.current.path != input.packageRoot.toFilePath().replaceFirst(RegExp(r'[/\\]$'), '') ||
@@ -1467,6 +1540,7 @@ void main(List<String> args) async => await build(args, (input, output) async {
       !wire['user_defines']['workspace_pubspec']['base_path'].endsWith('pubspec.yaml')) {
     throw StateError('Incorrect tester hook inputs');
   }
+  if (!config.buildDataAssets) return;
   final routed = input.assets.encodedAssets['z_route']!.single.asDataAsset;
   final text = File.fromUri(routed.file).readAsStringSync();
   final file = File.fromUri(input.outputDirectory.resolve('final.txt'));
@@ -1502,6 +1576,11 @@ fn hook_package(root: &Path, name: &str, dependencies: &str, hook: &str) {
 fn direct_live_hooks_bundle_data_from_a_root_dev_dependency() {
     let (dir, sdk) = direct_live_project();
     let root = dir.path();
+    let version: serde_json::Value =
+        serde_json::from_slice(&fs::read(sdk.join("bin/cache/flutter.version.json")).unwrap())
+            .unwrap();
+    let data_enabled = !matches!(version["channel"].as_str().unwrap(), "stable" | "beta");
+    let dart_enabled = if data_enabled { "true" } else { "false" };
     let unreachable_hook =
         "import 'dart:io'; void main() { File('build-mark').writeAsStringSync('ran'); exit(92); }";
     hook_package(root, "negative", "", unreachable_hook);
@@ -1510,7 +1589,7 @@ fn direct_live_hooks_bundle_data_from_a_root_dev_dependency() {
         root,
         "a_bundle",
         "  z_route:\n    path: ../z_route\ndev_dependencies:\n  negative:\n    path: ../negative\n",
-        CONSUMING_HOOK,
+        &CONSUMING_HOOK.replace("__DATA_ENABLED__", dart_enabled),
     );
     let spec = format!(
         "name: example\n{PACKAGES}dependencies:\n  flutter:\n    sdk: flutter\n\
@@ -1538,23 +1617,30 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   test('loads hook data by its package key', () async {
     const key = 'packages/a_bundle/generated/final#data.txt';
-    expect(await rootBundle.loadString(key), 'from dependency + bundled');
     final assets = await AssetManifest.loadFromAssetBundle(rootBundle);
-    expect(assets.getAssetVariants(key)!.single.key, key);
+    if (__DATA_ENABLED__) {
+      expect(await rootBundle.loadString(key), 'from dependency + bundled');
+      expect(assets.getAssetVariants(key)!.single.key, key);
+    } else {
+      expect(assets.listAssets(), isNot(contains(key)));
+    }
     expect(assets.listAssets(), isNot(contains('packages/z_route/route.txt')));
   });
 }
-"#,
+"#
+        .replace("__DATA_ENABLED__", dart_enabled),
     )
     .unwrap();
 
-    // Stable Flutter does not request Dart data assets; this is a direct SDK check, not parity.
+    // Stable checks disabled data assets; an SDK exposing the experiment also checks routing.
     let scratch = tempfile::tempdir().unwrap();
     let artifacts = std::env::var_os("FLUX_PARITY_ARTIFACT_DIR")
         .map_or_else(|| scratch.path().to_owned(), PathBuf::from);
     fs::create_dir_all(&artifacts).unwrap();
     let (output, proof) = super::parity::evidence(
-        direct_live_command(root, &sdk).env("FLUX_TEST_HOOK_SECRET", "must not reach hook"),
+        direct_live_command(root, &sdk)
+            .env("FLUX_TEST_HOOK_SECRET", "must not reach hook")
+            .env("FLUTTER_DART_DATA_ASSETS", "true"),
         &artifacts.join("hook-data-direct-only.flux.json"),
     );
     assert!(output.status.success(), "{output:?}");

@@ -156,7 +156,9 @@ fn direct_live_kernel_reuse_runs_tests_and_observes_dependency_and_config_edits(
             2 => {
                 let mtime = fs::metadata(&helper).unwrap().modified().unwrap();
                 fs::write(&helper, "const answer = 'b';\n").unwrap();
-                fs::File::open(&helper)
+                fs::File::options()
+                    .write(true)
+                    .open(&helper)
                     .unwrap()
                     .set_times(fs::FileTimes::new().set_modified(mtime))
                     .unwrap();
@@ -1392,7 +1394,10 @@ fn direct_shaders_use_the_next_include_if_the_first_is_unreadable() {
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(shader.unwrap(), b"\x08\0\0\0IPLRsksl SDK color");
-    assert!(!bundle.exists(), "uncertain shader inputs must not be published");
+    assert!(
+        !bundle.exists(),
+        "uncertain shader inputs must not be published"
+    );
 }
 
 #[test]
@@ -1862,7 +1867,12 @@ fn direct_bundle_fallback_does_not_emit_isolated_compile_failures() {
         .read(true)
         .write(true)
         .open(
-            bundle.parent().unwrap().parent().unwrap().join("writer.lock"),
+            bundle
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("writer.lock"),
         )
         .unwrap();
     lock.lock().unwrap();
@@ -1908,10 +1918,15 @@ fn direct_bundle_fallback_does_not_emit_isolated_compile_failures() {
     drop(healthy);
     drop(listener);
     let output = child.wait_with_output().unwrap();
-    assert!(did_isolate, "compiler did not isolate the suite: {output:?}");
+    assert!(
+        did_isolate,
+        "compiler did not isolate the suite: {output:?}"
+    );
     assert_eq!(output.status.code(), Some(7), "{output:?}");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout).lines().collect::<Vec<_>>(),
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
         ["test", "--no-pub"]
     );
     assert!(!String::from_utf8_lossy(&output.stderr).contains("fixture shared helper diagnostic"));
@@ -2377,7 +2392,9 @@ fn direct_kernel_cache_rejects_an_edit_during_compilation_even_with_restored_mti
         .unwrap();
     compiler.read_exact(&mut [0]).unwrap();
     fs::write(&helper, "const answer = 2;\n").unwrap();
-    fs::File::open(&helper)
+    fs::File::options()
+        .write(true)
+        .open(&helper)
         .unwrap()
         .set_times(fs::FileTimes::new().set_modified(modified))
         .unwrap();
@@ -2535,6 +2552,42 @@ fn direct_kernel_cache_rebuilds_after_an_intermediate_symlink_changes_during_com
 }
 
 #[test]
+fn direct_does_not_cache_a_kernel_missing_its_suite_dependency() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = DirectSdk::new();
+    for content in ["// first build", "// edited suite"] {
+        fs::write(sdk.root.join("test/widget_test.dart"), content).unwrap();
+        let output = sdk
+            .command()
+            .env("FAKE_SDK_MODE", "incomplete-dependencies")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    assert_eq!(sdk.launches().matches("suite-compiler\n").count(), 2);
+}
+
+#[test]
+fn direct_verbose_prints_phase_timings_without_evidence() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = DirectSdk::new();
+    let output = sdk
+        .command()
+        .env_remove("FLUX_TEST_EVIDENCE")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for phase in ["admission", "compiler", "bundle", "workers"] {
+        assert!(stderr.contains(&format!("flux: {phase} took")), "{stderr}");
+    }
+}
+
+#[test]
 fn direct_kernel_cache_retains_a_missing_pin_until_its_reader_exits() {
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
@@ -2668,7 +2721,9 @@ fn daemon_live_executes_suite_and_transitive_edits_from_standalone_kernels() {
     );
     let mtime = fs::metadata(&helper).unwrap().modified().unwrap();
     fs::write(&helper, "const answer = 'b';\n").unwrap();
-    fs::File::open(&helper)
+    fs::File::options()
+        .write(true)
+        .open(&helper)
         .unwrap()
         .set_modified(mtime)
         .unwrap();
@@ -2688,6 +2743,53 @@ fn daemon_live_executes_suite_and_transitive_edits_from_standalone_kernels() {
         assert!(result.status.success(), "{result:?}");
     }
     assert_eq!(fs::read_to_string(root.join("results")).unwrap(), "a1a2b2");
+}
+
+#[test]
+fn daemon_rebuilds_after_a_resident_diagnostic() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = DirectSdk::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
+    let helper = sdk.root.join("test/helper.dart");
+    let uri = url::Url::from_file_path(&helper).unwrap();
+    let run = || {
+        sdk.command()
+            .env_remove("CI")
+            .env_remove("GITHUB_ACTIONS")
+            .env_remove("GITLAB_CI")
+            .env_remove("TF_BUILD")
+            .env("FAKE_SDK_MODE", "resident")
+            .env("FAKE_SDK_DEPENDENCY", uri.as_str())
+            .output()
+            .unwrap()
+    };
+    fs::write(&helper, "initial").unwrap();
+    let first = run();
+    assert!(first.status.success(), "{first:?}");
+    fs::write(&helper, "fixture diagnostic").unwrap();
+    let failed = run();
+    assert!(!failed.status.success(), "{failed:?}");
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("fixture resident diagnostic"),
+        "{failed:?}"
+    );
+    fs::write(&helper, "corrected").unwrap();
+    let corrected = run();
+    let clean = Command::new(env!("CARGO_BIN_EXE_flux"))
+        .arg("-C")
+        .arg(&sdk.root)
+        .arg("clean")
+        .output()
+        .unwrap();
+    assert!(clean.status.success(), "{clean:?}");
+    assert!(corrected.status.success(), "{corrected:?}");
+    assert_eq!(
+        sdk.launches().matches("suite-compiler\n").count(),
+        2,
+        "{corrected:?}"
+    );
+    assert_eq!(sdk.launches().matches("suite-recompile\n").count(), 1);
 }
 
 #[test]
@@ -2716,7 +2818,9 @@ fn daemon_recompiles_a_content_edit_in_the_existing_frontend_server() {
     assert!(first.status.success(), "{first:?}");
     let timestamp = fs::metadata(&dependency).unwrap().modified().unwrap();
     fs::write(&dependency, "changed").unwrap();
-    fs::File::open(&dependency)
+    fs::File::options()
+        .write(true)
+        .open(&dependency)
         .unwrap()
         .set_modified(timestamp)
         .unwrap();
@@ -2841,7 +2945,9 @@ fn direct_kernel_cache_refresh_and_corruption_keep_the_last_complete_generation(
         .join("test.dill");
     let mtime = fs::metadata(&kernel).unwrap().modified().unwrap();
     fs::write(&kernel, b"junk").unwrap();
-    fs::File::open(&kernel)
+    fs::File::options()
+        .write(true)
+        .open(&kernel)
         .unwrap()
         .set_times(fs::FileTimes::new().set_modified(mtime))
         .unwrap();
@@ -3320,12 +3426,43 @@ fn direct_delegates_before_start_when_a_dependency_requires_plugin_preparation()
     let mut manifest = fs::OpenOptions::new().append(true).open(plugin).unwrap();
     writeln!(
         manifest,
-        "flutter:\n  plugin:\n    platforms:\n      linux:\n        dartPluginClass: Fixture"
+        "flutter:\n  plugin:\n    platforms:\n      {}:\n        dartPluginClass: Fixture",
+        std::env::consts::OS,
     )
     .unwrap();
     let output = fixture.command().output().unwrap();
     assert_eq!(output.status.code(), Some(7), "{output:?}");
     assert!(fixture.launches().is_empty());
+}
+
+#[test]
+fn direct_admits_generated_localizations_and_non_tester_plugins() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let fixture = DirectSdk::new();
+    let plugin = fixture.sdk.join("packages/flutter_test/pubspec.yaml");
+    writeln!(
+        fs::OpenOptions::new().append(true).open(plugin).unwrap(),
+        "flutter:\n  plugin:\n    platforms:\n      android:\n        dartPluginClass: Fixture"
+    )
+    .unwrap();
+    let manifest = fixture.root.join("pubspec.yaml");
+    let text = fs::read_to_string(&manifest)
+        .unwrap()
+        .replace("flutter: {}", "flutter:\n  generate: true");
+    fs::write(&manifest, text).unwrap();
+    fs::write(fixture.root.join("l10n.yaml"), "arb-dir: lib/l10n\n").unwrap();
+    let generated = fixture.root.join("lib/l10n/app_localizations.dart");
+    fs::create_dir_all(generated.parent().unwrap()).unwrap();
+    fs::write(&generated, "class AppLocalizations {}").unwrap();
+    let direct = fixture.command().output().unwrap();
+    assert!(direct.status.success(), "{direct:?}");
+    assert!(fixture.launches().contains("suite-worker"));
+    fs::remove_file(generated).unwrap();
+    let fallback = fixture.command().output().unwrap();
+    assert_eq!(fallback.status.code(), Some(7), "{fallback:?}");
+    assert_eq!(fixture.launches().matches("suite-worker\n").count(), 1);
 }
 
 #[test]
@@ -3417,6 +3554,103 @@ fn direct_worker_descendant_does_not_outlive_flux() {
                 Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
                 result => panic!("SDK process survived Flux exit: {result:?}"),
             }
+        }
+        let cleaned = Command::new(env!("CARGO_BIN_EXE_flux"))
+            .arg("-C")
+            .arg(&fixture.root)
+            .arg("clean")
+            .output()
+            .unwrap();
+        assert!(cleaned.status.success(), "{cleaned:?}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn ctrl_c_drains_windows_delegated_descendants() {
+    use std::{
+        io::{ErrorKind, Read},
+        net::TcpListener,
+        os::windows::process::CommandExt,
+        time::Duration,
+    };
+    use windows_sys::Win32::System::{
+        Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent},
+        Threading::{CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP},
+    };
+
+    if std::env::var_os("FLUX_FIXTURE_PRIVATE_CONSOLE").is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "ctrl_c_drains_windows_delegated_descendants"])
+            .env("FLUX_FIXTURE_PRIVATE_CONSOLE", "1")
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+
+    for interrupt in [false, true] {
+        let fixture = DirectSdk::new();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let fake = fixture.icu.with_file_name("flutter_tester.exe");
+        fs::write(
+            fixture.sdk.join("bin/flutter.bat"),
+            format!(
+                "@echo off\r\n\"{}\" --delegated-job {}\r\nexit /b 7\r\n",
+                fake.display(),
+                listener.local_addr().unwrap(),
+            ),
+        )
+        .unwrap();
+        let mut child = fixture
+            .command()
+            .arg("--flutter")
+            .creation_flags(CREATE_NEW_PROCESS_GROUP)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut worker = None;
+        let mut descendant = None;
+        for _ in 0..2 {
+            let (mut socket, _) = accept_sdk_connection(&listener, &mut child);
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut marker = [0];
+            socket.read_exact(&mut marker).unwrap();
+            match marker[0] {
+                b'W' => worker = Some(socket),
+                b'D' => descendant = Some(socket),
+                other => panic!("unexpected process marker: {other}"),
+            }
+        }
+        assert_clean_refuses(&fixture.root);
+        if interrupt {
+            // SAFETY: the group ID is the live Flux child created above.
+            assert_ne!(
+                unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id()) },
+                0
+            );
+        } else {
+            worker.unwrap().write_all(b"x").unwrap();
+        }
+        let retired = wait_runner_condition(|| child.try_wait().unwrap().is_some());
+        if !retired {
+            child.kill().unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(retired, "{output:?}");
+        assert_eq!(
+            output.status.code(),
+            Some(if interrupt { 130 } else { 7 }),
+            "{output:?}"
+        );
+        match descendant.unwrap().read(&mut [0]) {
+            Ok(0) => {}
+            Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
+            result => panic!("delegated descendant survived Flux exit: {result:?}"),
         }
         let cleaned = Command::new(env!("CARGO_BIN_EXE_flux"))
             .arg("-C")
@@ -4247,8 +4481,12 @@ fn rejects_stale_locations_for_root_and_transitive_path_dependencies() {
     let asset_path = root.join("packages/asset new");
     fs::create_dir_all(helper.parent().unwrap()).unwrap();
     fs::create_dir_all(&asset_path).unwrap();
-    fs::write(asset_path.join("pubspec.yaml"), "name: asset\n").unwrap();
-    let old_edge = "name: helper\ndependencies:\n  asset: {path: '../asset old'}\n";
+    fs::write(
+        asset_path.join("pubspec.yaml"),
+        "name: asset\nversion: 0.0.0\nenvironment: {sdk: '>=3.0.0 <4.0.0'}\n",
+    )
+    .unwrap();
+    let old_edge = "name: helper\ndependencies:\n  asset: {path: '../asset old'}\ndev_dependencies:\n  unused:\n    git: {url: 'https://example.invalid/unused', tag_pattern: 'v{{version}}'}\n";
     let new_edge = "name: helper\ndependencies:\n  asset: {path: '../asset new'}\n";
     fs::write(&helper, old_edge).unwrap();
 
@@ -4287,14 +4525,16 @@ fn rejects_stale_locations_for_root_and_transitive_path_dependencies() {
             _ => (
                 &["asset"][..],
                 &[][..],
-                "dependencies:\n  asset: {path: 'packages/asset new'}\ndependency_overrides:\n  asset: {path: 'packages/asset new'}\n",
-                "dependencies:\n  asset: {path: 'packages/asset new'}\ndependency_overrides:\n  asset: {path: 'packages/asset new'}\n",
+                "dependencies:\n  asset: {path: 'packages/asset old'}\ndependency_overrides:\n  asset: {path: 'packages/asset old'}\n",
+                "dependencies:\n  asset: {path: 'packages/asset old'}\ndependency_overrides:\n  asset: {path: 'packages/asset old'}\n",
             ),
         };
         let write_root = |edges| {
             fs::write(
                 &root_manifest,
-                format!("name: example\nflutter: {{}}\n{edges}"),
+                format!(
+                    "name: example\nflutter: {{}}\nenvironment: {{sdk: '>=3.0.0 <4.0.0'}}\n{edges}"
+                ),
             )
             .unwrap();
         };
@@ -4318,6 +4558,25 @@ fn rejects_stale_locations_for_root_and_transitive_path_dependencies() {
                 ("asset", "packages/asset old", &[]),
             ],
         );
+        let get = || {
+            Command::new(env!("CARGO_BIN_EXE_flux"))
+                .args(["get", "--dart-version", "3.8.0", "-C"])
+                .arg(root)
+                .env("FLUTTER_ROOT", &sdk)
+                .env("PUB_CACHE", root.join("pub-cache"))
+                .env("XDG_CACHE_HOME", root.join("metadata-cache"))
+                .output()
+                .unwrap()
+        };
+        if section == "pubspec_overrides.yaml" {
+            fs::copy(
+                asset_path.join("pubspec.yaml"),
+                root.join("packages/asset old/pubspec.yaml"),
+            )
+            .unwrap();
+            let seeded = get();
+            assert!(seeded.status.success(), "{seeded:?}");
+        }
         let config = root.join(".dart_tool/package_config.json");
         let before = fs::read(&config).unwrap();
         let run = || {
@@ -4345,6 +4604,15 @@ fn rejects_stale_locations_for_root_and_transitive_path_dependencies() {
             "{stale:?}"
         );
         assert_eq!(fs::read(config).unwrap(), before, "{section}");
+        if section == "pubspec_overrides.yaml" {
+            let repaired = get();
+            assert!(repaired.status.success(), "{repaired:?}");
+            assert_eq!(run().status.code(), Some(7));
+            fs::remove_file(root.join(".dart_tool/package_graph.json")).unwrap();
+            let warm = get();
+            assert!(warm.status.success(), "{warm:?}");
+            assert_eq!(run().status.code(), Some(7));
+        }
     }
 }
 

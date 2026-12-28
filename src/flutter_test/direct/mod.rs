@@ -5,7 +5,7 @@ mod hooks;
 mod isolation;
 mod kernel_cache;
 mod probe;
-mod process;
+pub(in crate::flutter_test) mod process;
 mod reporter;
 mod scheduler;
 mod source_paths;
@@ -13,7 +13,7 @@ mod websocket;
 mod worker;
 
 use super::{evidence, launch::Gate};
-use crate::{package_config, pubspec::Pubspec, scripts::ScriptExit};
+use crate::{package_config, scripts::ScriptExit};
 use anyhow::{Context, Result, ensure};
 use bundle::Bundle;
 pub(super) use bundle::Unsupported as UnsupportedBundle;
@@ -276,10 +276,14 @@ pub(super) fn admit<'a>(
         if !flutter["generate"].is_null() && !flutter["generate"].is_bool() {
             return Err(InvalidBundleInput("flutter generate must be a boolean").into());
         }
+        let host_plugin = &flutter["plugin"]["platforms"][std::env::consts::OS];
         ensure!(
-            flutter["generate"].as_bool() != Some(true) && flutter["plugin"].is_null(),
-            "generation or plugin requirements need Flutter"
+            host_plugin["dartPluginClass"].is_null(),
+            "host Dart plugin registration needs Flutter"
         );
+        if package == &root && flutter["generate"].as_bool() == Some(true) {
+            check_localizations(&root)?;
+        }
         if package == &root && !flutter["default-flavor"].is_null() {
             let default_flavor = flutter["default-flavor"]
                 .as_str()
@@ -314,7 +318,7 @@ pub(super) fn admit<'a>(
         closure.get("flutter_test") == Some(&flutter_test),
         "flutter_test does not resolve to the selected SDK"
     );
-    let app = Pubspec::load(&root.join("pubspec.yaml"))?.0.name;
+    let app = project_packages.graph.roots[0].clone();
     request.validate_names(&sdk)?;
     let packages = root.join(".dart_tool/package_config.json");
     Ok(Direct {
@@ -782,6 +786,34 @@ fn write_bootstrap(dir: &Path, config: &Path, imports: &str, body: &str) -> Resu
         dir.join("bootstrap.dart"),
         bootstrap_source(config, imports, body)?,
     )?;
+    Ok(())
+}
+
+fn check_localizations(root: &Path) -> Result<()> {
+    let options: serde_norway::Value = match fs::read(root.join("l10n.yaml")) {
+        Ok(bytes) => serde_norway::from_slice(&bytes)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_norway::Value::Null,
+        Err(error) => return Err(error.into()),
+    };
+    let option = |key: &str| -> Result<Option<&str>> {
+        let value = &options[key];
+        if value.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(
+                value.as_str().context("unsupported localization option")?,
+            ))
+        }
+    };
+    let arbs = root.join(option("arb-dir")?.unwrap_or("lib/l10n"));
+    let output = option("output-dir")?.map_or_else(|| arbs.clone(), |dir| root.join(dir));
+    let output =
+        output.join(option("output-localization-file")?.unwrap_or("app_localizations.dart"));
+    let template = arbs.join(option("template-arb-file")?.unwrap_or("app_en.arb"));
+    ensure!(
+        output.is_file() || (options.is_null() && !template.try_exists()?),
+        "required localization generation needs Flutter"
+    );
     Ok(())
 }
 

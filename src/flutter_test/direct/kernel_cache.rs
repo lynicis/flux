@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use url::Url;
 
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const MAX_KERNELS: usize = 5;
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -249,7 +249,22 @@ pub(super) fn prepare(
             selection.refresh_id,
         )?
         .context("compiler dependencies could not be validated for publication")
-        .and_then(|manifest| cache.publish(workspace, &compiled.kernel, &manifest))
+        .and_then(|manifest| {
+            let mut required = selection
+                .suites
+                .iter()
+                .flat_map(|suite| std::iter::once(&suite.path).chain(suite.config.iter()))
+                .map(|path| path.canonicalize())
+                .collect::<io::Result<BTreeSet<_>>>()?;
+            for dependency in manifest.dependencies.values() {
+                required.remove(&dependency.path);
+            }
+            ensure!(
+                required.is_empty(),
+                "compiler did not report all Test Suite and configuration dependencies"
+            );
+            cache.publish(workspace, &compiled.kernel, &manifest)
+        })
     };
     let (kernel, base) = match published {
         Ok((kernel, base)) => (kernel, Some(base)),

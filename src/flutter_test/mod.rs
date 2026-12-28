@@ -24,7 +24,7 @@ pub(crate) fn compiler_daemon() -> Result<()> {
 pub(crate) fn run(root: &Path, args: &[OsString], verbose: bool) -> Result<()> {
     // Cleanup can remove staged evidence under .dart_tool.
     let _guard = lifecycle::project_guard(root, false)?;
-    let evidence = evidence::Evidence::open()?;
+    let evidence = evidence::Evidence::open(verbose)?;
     let result = run_with_evidence(root, args, verbose, &evidence);
     if let Err(write_error) = evidence.write(&result) {
         if result.is_ok() {

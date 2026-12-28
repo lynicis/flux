@@ -51,6 +51,7 @@ fn apply(
     let warm_inputs = warm::InputSnapshot::new(
         new_text.unwrap_or(&project.text).as_bytes().to_vec(),
         plan.lock.render().into_bytes(),
+        project.overrides.clone(),
     );
     let missing = missing_hosted(&project.cache, &plan.resolution);
     if !missing.is_empty() {
@@ -628,7 +629,8 @@ pub fn add(
         );
     }
 
-    let new_pubspec = Pubspec::parse(&text).context("editing pubspec.yaml")?;
+    let mut new_pubspec = Pubspec::parse(&text).context("editing pubspec.yaml")?;
+    new_pubspec.apply_dependency_overrides(project.overrides.as_deref())?;
     println!("Resolving dependencies...");
     let plan = plan(&project, &new_pubspec, project.locked_packages(), false)?;
     let warm = warm::warm_dir();
@@ -657,7 +659,8 @@ pub fn remove(dir: Option<&Path>, names: &[String], dry_run: bool, verbose: bool
         text = pubspec::remove_dependency(&text, DepKind::Main.section(), name);
         text = pubspec::remove_dependency(&text, DepKind::Dev.section(), name);
     }
-    let new_pubspec = Pubspec::parse(&text).context("editing pubspec.yaml")?;
+    let mut new_pubspec = Pubspec::parse(&text).context("editing pubspec.yaml")?;
+    new_pubspec.apply_dependency_overrides(project.overrides.as_deref())?;
     println!("Resolving dependencies...");
     let plan = plan(&project, &new_pubspec, project.locked_packages(), false)?;
     let warm = warm::warm_dir();

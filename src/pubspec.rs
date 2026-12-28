@@ -96,14 +96,19 @@ impl Pubspec {
         Self::from_dom(Dom::Yaml(&value))
     }
 
-    pub(crate) fn load_dependency_overrides(&mut self, path: &Path) -> Result<()> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
-        };
+    pub(crate) fn read_dependency_overrides(project: &Path) -> Result<Option<String>> {
+        let path = project.join("pubspec_overrides.yaml");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Ok(Some(text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    pub(crate) fn apply_dependency_overrides(&mut self, text: Option<&str>) -> Result<()> {
+        let Some(text) = text else { return Ok(()) };
         let value: Value =
-            serde_norway::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+            serde_norway::from_str(text).context("parsing pubspec_overrides.yaml")?;
         if let Some(section) = Dom::Yaml(&value).get(DepKind::Override.section()) {
             self.dependency_overrides = parse_dependency_section(section, DepKind::Override)?;
         }
@@ -247,7 +252,10 @@ pub(crate) fn json_environment(
     }
 }
 
-fn parse_dependency_section(section: Dom<'_>, kind: DepKind) -> Result<BTreeMap<String, Dependency>> {
+fn parse_dependency_section(
+    section: Dom<'_>,
+    kind: DepKind,
+) -> Result<BTreeMap<String, Dependency>> {
     let mut dependencies = BTreeMap::new();
     if section.is_null() {
         return Ok(dependencies);

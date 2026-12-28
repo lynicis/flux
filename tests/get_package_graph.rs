@@ -386,6 +386,18 @@ fn flux_test_loads_the_asset_and_native_hook_with_sdk_and_warm_metadata() {
     succeeds(&mut project.flux_get());
     assert_eq!(fs::read(&graph).unwrap(), installed);
     let restored = fs::read(&config).unwrap();
+    let fallback = run(&["--test-randomize-ordering-seed=42"]);
+    assert!(fallback.contains("All tests passed!"), "{fallback}");
+    assert_eq!(fs::read(&graph).unwrap(), installed);
+    assert_eq!(fs::read(&config).unwrap(), restored);
+    succeeds(
+        Command::new(env!("CARGO_BIN_EXE_flux"))
+            .arg("-C")
+            .arg(&app)
+            .arg("clean"),
+    );
+    succeeds(project.flux_get().arg("--offline"));
+    let restored = fs::read(&config).unwrap();
     let results = run(&[]);
     let expected = if option_env!("FLUX_DEV_FLUTTER_RUNNER") == Some("1") {
         "3 passed, 0 failed, 0 skipped"

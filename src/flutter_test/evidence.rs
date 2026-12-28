@@ -80,7 +80,7 @@ impl CaseName {
     }
 }
 
-pub(super) struct Evidence(Option<Output>);
+pub(super) struct Evidence(Option<Output>, bool);
 
 struct Output {
     path: PathBuf,
@@ -90,9 +90,9 @@ struct Output {
 }
 
 impl Evidence {
-    pub fn open() -> Result<Self> {
+    pub fn open(verbose: bool) -> Result<Self> {
         let Some(path) = std::env::var_os("FLUX_TEST_EVIDENCE") else {
-            return Ok(Self(None));
+            return Ok(Self(None, verbose));
         };
         let path = std::path::absolute(path).context("resolving FLUX_TEST_EVIDENCE")?;
         ensure!(
@@ -104,12 +104,15 @@ impl Evidence {
             .parent()
             .context("FLUX_TEST_EVIDENCE needs a file path")?;
         let file = NamedTempFile::new_in(parent).context("opening FLUX_TEST_EVIDENCE output")?;
-        Ok(Self(Some(Output {
-            path,
-            file,
-            started: Instant::now(),
-            report: Mutex::default(),
-        })))
+        Ok(Self(
+            Some(Output {
+                path,
+                file,
+                started: Instant::now(),
+                report: Mutex::default(),
+            }),
+            verbose,
+        ))
     }
 
     pub fn record(&self, update: impl FnOnce(&mut Report)) {
@@ -127,7 +130,7 @@ impl Evidence {
     }
 
     pub fn phase(&self, phase: &'static str) -> Phase<'_> {
-        Phase(self.0.as_ref().map(|_| (self, phase, Instant::now())))
+        Phase((self.1 || self.0.is_some()).then(|| (self, phase, Instant::now())))
     }
 
     pub fn write(self, result: &Result<()>) -> Result<()> {
@@ -175,9 +178,13 @@ pub(super) struct Phase<'a>(Option<(&'a Evidence, &'static str, Instant)>);
 impl Drop for Phase<'_> {
     fn drop(&mut self) {
         if let Some((evidence, phase, started)) = self.0 {
+            let elapsed_us = micros(started);
+            if evidence.1 {
+                eprintln!("flux: {phase} took {elapsed_us} µs");
+            }
             evidence.record(|report| {
                 let elapsed = report.phases_us.entry(phase).or_default();
-                *elapsed = elapsed.saturating_add(micros(started));
+                *elapsed = elapsed.saturating_add(elapsed_us);
             });
         }
     }
