@@ -190,6 +190,13 @@ fn global_arg(arg: &OsStr) -> Option<bool> {
 
 fn main() {
     let mut argv: Vec<_> = std::env::args_os().collect();
+    if argv.len() == 2 && argv[1] == "__flux_compiler_daemon_v1" {
+        if let Err(error) = commands::flutter_compiler_daemon() {
+            eprintln!("error: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let flutter_args = test_args(&mut argv);
     let Cli {
         directory,

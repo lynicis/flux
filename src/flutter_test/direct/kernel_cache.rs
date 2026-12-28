@@ -1,7 +1,9 @@
-use super::{Direct, Suite, compiler, process};
+use super::{SdkArtifacts, Suite, compiler, process};
+use crate::flutter_test::lifecycle;
 use anyhow::{Context, Result, ensure};
 use ring::digest::{Context as Sha256, SHA256};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read};
@@ -13,6 +15,18 @@ const VERSION: u32 = 3;
 const MAX_KERNELS: usize = 5;
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 
+#[derive(Deserialize, Serialize)]
+pub(super) struct Selection<'a> {
+    pub sdk: Cow<'a, SdkArtifacts>,
+    pub suites: Cow<'a, [Suite]>,
+    pub defines: Cow<'a, [String]>,
+    pub source: Cow<'a, str>,
+    pub call_sites: Cow<'a, [usize]>,
+    pub refresh: bool,
+    pub refresh_id: Option<[u8; 16]>,
+    pub verbose: bool,
+}
+
 pub(super) struct Kernel {
     path: PathBuf,
     _pin: Option<File>,
@@ -22,29 +36,111 @@ impl Kernel {
     pub(super) fn path(&self) -> &Path {
         &self.path
     }
+
+    pub(super) fn cached(&self) -> bool {
+        self._pin.is_some()
+    }
+
+    pub(super) fn take(root: &Path, workspace: &Path, path: PathBuf, cached: bool) -> Result<Self> {
+        let state = lifecycle::state_dir(root);
+        if cached {
+            let dir = path.parent().context("missing cached kernel generation")?;
+            ensure!(
+                path.file_name().is_some_and(|name| name == "test.dill")
+                    && dir
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(generation_name)
+                    && dir.parent().and_then(Path::parent) == Some(state.join("kernels").as_path()),
+                "invalid cached kernel handoff"
+            );
+            let pin = pin(dir)?;
+            ensure!(
+                fs::symlink_metadata(&path)?.is_file(),
+                "missing cached kernel"
+            );
+            Ok(Self {
+                path,
+                _pin: Some(pin),
+            })
+        } else {
+            ensure!(
+                path.file_name().is_some_and(|name| name == "test.dill")
+                    && path.parent().and_then(Path::parent) == Some(state.join("tmp").as_path())
+                    && fs::symlink_metadata(&path)?.is_file(),
+                "invalid private kernel handoff"
+            );
+            let private = workspace.join("test.dill");
+            fs::rename(path, &private)?;
+            Ok(Self {
+                path: private,
+                _pin: None,
+            })
+        }
+    }
+}
+
+#[derive(Deserialize, PartialEq, Eq, Serialize)]
+pub(super) struct Base {
+    key: String,
+    generation: String,
+    manifest_sha256: String,
+}
+
+pub(super) struct Delta {
+    pub changed: Vec<Url>,
+    pub dependencies: BTreeSet<Url>,
+}
+
+pub(super) struct Prepared {
+    pub kernel: Kernel,
+    pub base: Option<Base>,
+}
+
+pub(super) fn compilation_lock(root: &Path) -> Result<File> {
+    lock(&lifecycle::state_dir(root).join("compilation.lock"))
+}
+
+pub(super) fn lookup(root: &Path, selection: &Selection<'_>) -> Result<Option<Kernel>> {
+    if selection.refresh {
+        return Ok(None);
+    }
+    let state = lifecycle::state_dir(root);
+    Cache { state: &state }.lookup(&Inputs::read(root, selection)?, selection.verbose, None)
+}
+
+pub(super) fn remember(root: &Path, base: &Base) -> Result<()> {
+    crate::cache::atomic_write(
+        &lifecycle::state_dir(root).join("resident-base.json"),
+        serde_json::to_vec(base)?,
+    )
 }
 
 // The caller may isolate diagnostics by retrying with a different selection; each call
-// gets at most one compiler attempt. The backend runs under the project compilation lock.
+// gets at most one compiler attempt, under the caller's project compilation lock.
 pub(super) fn prepare(
-    run: &Direct,
-    suites: &[Suite],
+    root: &Path,
+    selection: &Selection<'_>,
     workspace: &Path,
-    source: &str,
-    refresh: bool,
-    verbose: bool,
-    compile: impl FnOnce(&Path) -> Result<compiler::Compiled>,
-) -> Result<Kernel> {
-    let state = run.state();
+    resident: Option<&Base>,
+    use_daemon: bool,
+    compile: impl FnOnce(&Path, Option<Delta>) -> Result<compiler::Compiled>,
+) -> Result<Prepared> {
+    let state = lifecycle::state_dir(root);
     let cache = Cache { state: &state };
-    let inputs = Inputs::read(run, source)?;
-    if !refresh && let Some(kernel) = cache.lookup(&inputs, verbose)? {
-        return Ok(kernel);
-    }
-    let _compiler = lock(&state.join("compilation.lock"))?;
-    let inputs = Inputs::read(run, source)?;
-    if !refresh && let Some(kernel) = cache.lookup(&inputs, verbose)? {
-        return Ok(kernel);
+    let inputs = Inputs::read(root, selection)?;
+    let Selection {
+        source,
+        refresh,
+        verbose,
+        ..
+    } = selection;
+    let (refresh, verbose) = (*refresh, *verbose);
+    // Recovery of a refresh can reuse only the generation published for that request.
+    if (!refresh || (!use_daemon && selection.refresh_id.is_some()))
+        && let Some(kernel) = cache.lookup(&inputs, verbose, selection.refresh_id)?
+    {
+        return Ok(Prepared { kernel, base: None });
     }
     if verbose {
         if refresh {
@@ -53,31 +149,51 @@ pub(super) fn prepare(
             eprintln!("flux: Flutter kernel cache miss");
         }
     }
+    if !use_daemon {
+        match fs::remove_file(state.join("resident-base.json")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("invalidating resident Flutter compiler base"),
+        }
+    }
     let key_dir = KeyDirectory(cache.key_dir(&inputs.key));
     let bootstrap = key_dir.0.join("bootstrap.dart");
     if fs::read(&bootstrap).as_deref().ok() != Some(source.as_bytes()) {
-        crate::cache::atomic_write(&bootstrap, source)?;
+        crate::cache::atomic_write(&bootstrap, source.as_bytes())?;
     }
     let started = SystemTime::now();
-    let compiled = compile(&bootstrap)?;
+    let delta = resident
+        .filter(|_| !refresh)
+        .and_then(|resident| cache.delta(&inputs, resident, &bootstrap).ok());
+    process::check(None)?;
+    let compiled = compile(&bootstrap, delta).map_err(|mut error| {
+        if let Some(diagnostics) = error.downcast_mut::<compiler::Diagnostics>() {
+            diagnostics.test_sources = diagnostics.find_test_sources(root, &bootstrap, |line| {
+                let suite = selection.call_sites.binary_search(&line).ok()?;
+                Some(selection.suites.get(suite)?.path.as_path())
+            });
+        }
+        error
+    })?;
     ensure!(
-        Inputs::read(run, source)?.key == inputs.key,
+        Inputs::read(root, selection)?.key == inputs.key,
         "Flutter compilation inputs changed during compilation; rerun the tests"
     );
-    for path in input_artifacts(run).iter().chain([
-        &run.packages,
-        &run.root.join("pubspec.yaml"),
+    let packages = packages(root);
+    for path in input_artifacts(&selection.sdk).iter().chain([
+        &packages,
+        &root.join("pubspec.yaml"),
         &bootstrap,
     ]) {
         unchanged(path, started)?;
     }
-    for suite in suites {
+    for suite in selection.suites.iter() {
         unchanged(&suite.path, started)?;
         if let Some(config) = &suite.config {
             unchanged(config, started)?;
         }
         ensure!(
-            super::suite_configuration(&run.root, suite.path.clone())?.config == suite.config,
+            super::suite_configuration(root, suite.path.clone())?.config == suite.config,
             "nearest Flutter test configuration changed during compilation; rerun the tests"
         );
     }
@@ -93,23 +209,32 @@ pub(super) fn prepare(
             &bootstrap,
             started,
             verbose,
+            selection.refresh_id,
         )?
         .context("compiler dependencies could not be validated for publication")
         .and_then(|manifest| cache.publish(workspace, &compiled.kernel, &manifest))
     };
-    match published {
-        Ok(kernel) => Ok(kernel),
+    let (kernel, base) = match published {
+        Ok((kernel, base)) => (kernel, Some(base)),
         Err(error) => {
             process::check(None)?;
             if verbose {
                 eprintln!("flux: using private Flutter kernel: {error:#}");
             }
-            Ok(Kernel {
-                path: compiled.kernel,
-                _pin: None,
-            })
+            (
+                Kernel {
+                    path: compiled.kernel,
+                    _pin: None,
+                },
+                None,
+            )
         }
-    }
+    };
+    Ok(Prepared { kernel, base })
+}
+
+pub(super) fn packages(root: &Path) -> PathBuf {
+    root.join(".dart_tool/package_config.json")
 }
 
 struct Cache<'a> {
@@ -148,7 +273,12 @@ impl Cache<'_> {
         crate::cache::atomic_write(&self.state.join("index.json"), serde_json::to_vec(index)?)
     }
 
-    fn lookup(&self, inputs: &Inputs, verbose: bool) -> Result<Option<Kernel>> {
+    fn lookup(
+        &self,
+        inputs: &Inputs,
+        verbose: bool,
+        refresh_id: Option<[u8; 16]>,
+    ) -> Result<Option<Kernel>> {
         let (entry, dir, pin) = {
             let _index_guard = self.lock()?;
             let mut index = self.read_index()?;
@@ -165,7 +295,7 @@ impl Cache<'_> {
             (entry, dir, pin)
         };
         let path = dir.join("test.dill");
-        if let Err(error) = validate(&dir, &path, &entry, inputs) {
+        if let Err(error) = validate(&dir, &path, &entry, inputs, refresh_id) {
             process::check(None)?;
             if verbose {
                 eprintln!("flux: Flutter kernel cache entry rejected: {error:#}");
@@ -196,7 +326,53 @@ impl Cache<'_> {
         }))
     }
 
-    fn publish(&self, workspace: &Path, kernel: &Path, manifest: &Manifest) -> Result<Kernel> {
+    fn delta(&self, inputs: &Inputs, base: &Base, bootstrap: &Path) -> Result<Delta> {
+        ensure!(base.key == inputs.key, "resident compiler key changed");
+        let stored: Base =
+            serde_json::from_slice(&fs::read(self.state.join("resident-base.json"))?)?;
+        ensure!(*base == stored, "resident base was refreshed");
+        let entry = self
+            .read_index()?
+            .remove(&inputs.key)
+            .context("resident base was evicted")?;
+        ensure!(
+            entry.generation == base.generation && entry.manifest_sha256 == base.manifest_sha256,
+            "resident generation changed"
+        );
+        let dir = self.key_dir(&inputs.key).join(&entry.generation);
+        let _pin = pin(&dir)?;
+        let manifest = load_manifest(&dir, &entry, inputs)?;
+        let bootstrap = crate::package_config::file_uri(bootstrap)?;
+        let mut digester = Digester::default();
+        validate_kernel(&dir.join("test.dill"), &entry, &manifest, &mut digester)?;
+        let mut changed = Vec::new();
+        let mut dependencies = BTreeSet::new();
+        for (uri, dependency) in manifest.dependencies {
+            let url = Url::parse(&uri)?;
+            let path = inputs.resolve(&url)?.canonicalize()?;
+            ensure!(path == dependency.path, "resident dependency moved");
+            if digester.file(&path)? != dependency.fingerprint {
+                ensure!(uri != bootstrap, "resident bootstrap changed");
+                changed.push(url.clone());
+            }
+            dependencies.insert(url);
+        }
+        ensure!(
+            !changed.is_empty(),
+            "no validated source edits for resident compilation"
+        );
+        Ok(Delta {
+            changed,
+            dependencies,
+        })
+    }
+
+    fn publish(
+        &self,
+        workspace: &Path,
+        kernel: &Path,
+        manifest: &Manifest,
+    ) -> Result<(Kernel, Base)> {
         let stage = tempfile::Builder::new()
             .prefix("gen-")
             .tempdir_in(workspace)?;
@@ -221,12 +397,13 @@ impl Cache<'_> {
             manifest.key.clone(),
             Entry {
                 generation: generation.to_owned(),
-                manifest_sha256,
+                manifest_sha256: manifest_sha256.clone(),
                 bytes: manifest.kernel.bytes,
                 last_use,
             },
         );
         fs::hard_link(kernel, staged_kernel)?;
+        process::check(None)?;
         fs::rename(stage.path(), &dir)?;
         let pin = match pin(&dir).and_then(|pin| {
             self.write_index(&index)?;
@@ -245,10 +422,17 @@ impl Cache<'_> {
                 retire_bootstrap(key_dir);
             }
         }
-        Ok(Kernel {
-            path: dir.join("test.dill"),
-            _pin: Some(pin),
-        })
+        Ok((
+            Kernel {
+                path: dir.join("test.dill"),
+                _pin: Some(pin),
+            },
+            Base {
+                key: manifest.key.clone(),
+                generation: generation.to_owned(),
+                manifest_sha256,
+            },
+        ))
     }
 
     fn admit(&self, index: &mut Index, manifest: &Manifest) -> Result<Vec<PathBuf>> {
@@ -430,22 +614,22 @@ struct Inputs {
 }
 
 impl Inputs {
-    fn read(run: &Direct, bootstrap: &str) -> Result<Self> {
-        let sdk = &run.sdk;
-        let config = fs::read(&run.packages).context("reading Flutter package configuration")?;
-        let manifest =
-            fs::read(run.root.join("pubspec.yaml")).context("reading Flutter pubspec")?;
+    fn read(root: &Path, selection: &Selection<'_>) -> Result<Self> {
+        let sdk = &selection.sdk;
+        let packages = packages(root);
+        let config = fs::read(&packages).context("reading Flutter package configuration")?;
+        let manifest = fs::read(root.join("pubspec.yaml")).context("reading Flutter pubspec")?;
         let mut hash = Sha256::new(&SHA256);
         for bytes in [
             b"flux-flutter-kernel".as_slice(),
             &VERSION.to_le_bytes(),
-            run.root.as_os_str().as_encoded_bytes(),
+            root.as_os_str().as_encoded_bytes(),
             std::env::consts::OS.as_bytes(),
             std::env::consts::ARCH.as_bytes(),
             sdk.root.as_os_str().as_encoded_bytes(),
             &config,
             &manifest,
-            bootstrap.as_bytes(),
+            selection.source.as_bytes(),
         ] {
             hash_part(&mut hash, bytes);
         }
@@ -455,7 +639,7 @@ impl Inputs {
         let defines: BTreeMap<_, _> = sdk
             .defines
             .iter()
-            .chain(&run.request.defines)
+            .chain(selection.defines.iter())
             .filter_map(|define| define.split_once('='))
             .collect();
         for (name, value) in defines {
@@ -463,11 +647,11 @@ impl Inputs {
             hash_part(&mut hash, value.as_bytes());
         }
         let mut digester = Digester::default();
-        for path in &input_artifacts(run) {
+        for path in &input_artifacts(sdk) {
             hash_part(&mut hash, path.as_os_str().as_encoded_bytes());
             hash_part(&mut hash, digester.file(path)?.sha256.as_bytes());
         }
-        let base = Url::parse(&crate::package_config::file_uri(&run.packages)?)?;
+        let base = Url::parse(&crate::package_config::file_uri(&packages)?)?;
         let config: PackageConfig = serde_json::from_slice(&config)?;
         let packages = config
             .packages
@@ -507,8 +691,7 @@ impl Inputs {
     }
 }
 
-fn input_artifacts(run: &Direct) -> [PathBuf; 6] {
-    let sdk = &run.sdk;
+fn input_artifacts(sdk: &SdkArtifacts) -> [PathBuf; 6] {
     [
         sdk.runtime.clone(),
         sdk.snapshot.clone(),
@@ -549,6 +732,8 @@ struct Manifest {
     key: String,
     kernel: Fingerprint,
     dependencies: BTreeMap<String, Dependency>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refresh_id: Option<[u8; 16]>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -565,6 +750,7 @@ impl Manifest {
         bootstrap: &Path,
         started: SystemTime,
         verbose: bool,
+        refresh_id: Option<[u8; 16]>,
     ) -> Result<Option<Self>> {
         let mut digester = Digester::default();
         let mut dependencies = BTreeMap::new();
@@ -617,11 +803,12 @@ impl Manifest {
             key: inputs.key.clone(),
             kernel,
             dependencies,
+            refresh_id,
         }))
     }
 }
 
-fn validate(dir: &Path, kernel: &Path, entry: &Entry, inputs: &Inputs) -> Result<()> {
+fn load_manifest(dir: &Path, entry: &Entry, inputs: &Inputs) -> Result<Manifest> {
     let bytes = fs::read(dir.join("manifest.json"))?;
     ensure!(
         crate::cache::sha256_hex(&bytes) == entry.manifest_sha256,
@@ -641,15 +828,39 @@ fn validate(dir: &Path, kernel: &Path, entry: &Entry, inputs: &Inputs) -> Result
         manifest.dependencies.contains_key(&bootstrap),
         "missing bootstrap dependency"
     );
+    Ok(manifest)
+}
+
+fn validate(
+    dir: &Path,
+    kernel: &Path,
+    entry: &Entry,
+    inputs: &Inputs,
+    refresh_id: Option<[u8; 16]>,
+) -> Result<()> {
+    let manifest = load_manifest(dir, entry, inputs)?;
+    ensure!(
+        refresh_id.is_none() || refresh_id == manifest.refresh_id,
+        "kernel was not published by this refresh"
+    );
     let mut digester = Digester::default();
-    for (uri, dependency) in manifest.dependencies {
-        let path = inputs.resolve(&Url::parse(&uri)?)?.canonicalize()?;
+    for (uri, dependency) in &manifest.dependencies {
+        let path = inputs.resolve(&Url::parse(uri)?)?.canonicalize()?;
         ensure!(
             path == dependency.path && digester.file(&path)? == dependency.fingerprint,
             "Flutter compiler dependency changed: {}",
             path.display()
         );
     }
+    validate_kernel(kernel, entry, &manifest, &mut digester)
+}
+
+fn validate_kernel(
+    kernel: &Path,
+    entry: &Entry,
+    manifest: &Manifest,
+    digester: &mut Digester,
+) -> Result<()> {
     let meta = fs::symlink_metadata(kernel)?;
     ensure!(
         meta.is_file()

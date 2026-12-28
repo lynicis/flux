@@ -6,12 +6,15 @@ use std::process::{Command, Stdio};
 
 #[path = "fixtures/flutter_runner/compile_errors.rs"]
 mod compile_errors;
+#[path = "fixtures/flutter_runner/daemon.rs"]
+mod daemon;
 
 fn flux(root: &Path) -> Command {
     fs::create_dir_all(root.join("test")).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_flux"));
     command
         .env_clear()
+        .env("CI", "1")
         .env("PATH", root.join("no-sdk-on-path"))
         .arg("-C")
         .arg(root.join("test"))
@@ -1929,6 +1932,112 @@ fn direct_kernel_cache_retains_a_missing_pin_until_its_reader_exits() {
         let result = child.wait_with_output().unwrap();
         assert!(result.status.success(), "{result:?}");
     }
+}
+
+#[test]
+#[ignore = "requires the installed Flutter SDK and populated pub cache; build with FLUX_DEV_FLUTTER_RUNNER=1"]
+fn daemon_live_executes_suite_and_transitive_edits_from_standalone_kernels() {
+    let _fixture = KERNEL_DEPENDENCY_FIXTURES.lock().unwrap();
+    let (dir, sdk) = direct_live_project_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
+    let root = dir.path();
+    fs::create_dir(root.join("lib")).unwrap();
+    let helper = root.join("lib/helper.dart");
+    let suite = root.join("test/widget_test.dart");
+    let suite_source = |letter: char| format!(
+        "import 'dart:io';\n\
+         import 'package:example/helper.dart';\n\
+         import 'package:flutter_test/flutter_test.dart';\n\
+         void main() {{ test('resident edit', () {{\n\
+           File('results').writeAsStringSync('${{answer}}{letter}', mode: FileMode.append);\n\
+         }}); }}\n"
+    );
+    fs::write(&helper, "const answer = 'a';\n").unwrap();
+    fs::write(&suite, suite_source('1')).unwrap();
+    let run = || {
+        direct_live_command(root, &sdk)
+            .env_remove("CI")
+            .env_remove("GITHUB_ACTIONS")
+            .env_remove("GITLAB_CI")
+            .env_remove("TF_BUILD")
+            .output()
+            .unwrap()
+    };
+
+    let initial = run();
+    fs::write(&suite, suite_source('2')).unwrap();
+    let edited_suite = run();
+    let mtime = fs::metadata(&helper).unwrap().modified().unwrap();
+    fs::write(&helper, "const answer = 'b';\n").unwrap();
+    fs::File::open(&helper).unwrap().set_modified(mtime).unwrap();
+    let edited_library = run();
+    let clean = Command::new(env!("CARGO_BIN_EXE_flux"))
+        .arg("-C")
+        .arg(root)
+        .arg("clean")
+        .output()
+        .unwrap();
+    assert!(clean.status.success(), "{clean:?}");
+    assert!(
+        initial.status.success()
+            && String::from_utf8_lossy(&initial.stderr).contains("Compiler Daemon built"),
+        "{initial:?}"
+    );
+    for result in [edited_suite, edited_library] {
+        assert!(
+            result.status.success()
+                && String::from_utf8_lossy(&result.stderr).contains("incrementally rebuilt"),
+            "{result:?}"
+        );
+    }
+    assert_eq!(fs::read_to_string(root.join("results")).unwrap(), "a1a2b2");
+}
+
+#[test]
+fn daemon_recompiles_a_content_edit_in_the_existing_frontend_server() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let _fixture = KERNEL_DEPENDENCY_FIXTURES.lock().unwrap();
+    let sdk = DirectSdk::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
+    let dependency = sdk.root.join("test/helper.dart");
+    let replacement = sdk.root.join("test/replacement.dart");
+    fs::write(&dependency, "initial").unwrap();
+    fs::write(&replacement, "initial").unwrap();
+    let uri = url::Url::from_file_path(&dependency).unwrap();
+    let replacement_uri = url::Url::from_file_path(&replacement).unwrap();
+    let run = || {
+        sdk.command()
+            .env_remove("CI")
+            .env("FAKE_SDK_MODE", "resident")
+            .env("FAKE_SDK_DEPENDENCY", uri.as_str())
+            .env("FAKE_SDK_NEW_DEPENDENCY", replacement_uri.as_str())
+            .output()
+            .unwrap()
+    };
+    let first = run();
+    assert!(first.status.success(), "{first:?}");
+    let timestamp = fs::metadata(&dependency).unwrap().modified().unwrap();
+    fs::write(&dependency, "changed").unwrap();
+    fs::File::open(&dependency)
+        .unwrap()
+        .set_modified(timestamp)
+        .unwrap();
+    let edited = run();
+    fs::write(&dependency, "no longer a dependency").unwrap();
+    fs::write(&replacement, "edited new dependency").unwrap();
+    let changed_graph = run();
+    let clean = Command::new(env!("CARGO_BIN_EXE_flux"))
+        .arg("-C")
+        .arg(&sdk.root)
+        .arg("clean")
+        .output()
+        .unwrap();
+    assert!(clean.status.success(), "{clean:?}");
+    assert!(edited.status.success(), "{edited:?}");
+    assert!(changed_graph.status.success(), "{changed_graph:?}");
+    let launches = sdk.launches();
+    assert_eq!(launches.matches("suite-compiler\n").count(), 1, "{launches}");
+    assert_eq!(launches.matches("suite-recompile\n").count(), 2, "{launches}");
 }
 
 #[test]

@@ -298,9 +298,15 @@ pub fn test(dir: Option<&Path>, args: &[OsString], verbose: bool) -> Result<()> 
     crate::dart_test::run(&root, file)
 }
 
+#[doc(hidden)]
+pub fn flutter_compiler_daemon() -> Result<()> {
+    crate::flutter_test::compiler_daemon()
+}
+
 pub fn clean(dir: Option<&Path>, all: bool) -> Result<()> {
     let dir = find_project_dir(dir)?;
     let _guard = crate::flutter_test::lifecycle::project_guard(&dir, true)?;
+    crate::flutter_test::lifecycle::stop_daemon(&dir)?;
 
     let mut targets: Vec<(&str, bool)> = vec![
         ("build", true),
