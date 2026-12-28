@@ -169,7 +169,7 @@ impl Frontend {
         workspace: &Path,
         packages: &Path,
         defines: &[String],
-        _owner: Option<&File>,
+        _daemon_locks: Option<[&File; 2]>,
     ) -> Result<Self> {
         let kernel = workspace.join("bootstrap.dill");
         let incremental = workspace.join("bootstrap.dill.incremental.dill");
@@ -192,20 +192,23 @@ impl Frontend {
             .stdin(Stdio::piped())
             .stdout(output_log)
             .stderr(Stdio::null());
-        // If the daemon dies, the SDK sees stdin close. Until it exits, its
-        // inherited Unix lock prevents a new owner or cleanup from racing it.
+        // After daemon death the frontend sees EOF, but may still be compiling.
+        // Inherit the Unix owner and compilation descriptions until it exits.
         #[cfg(unix)]
-        if let Some(owner) = _owner {
+        if let Some(locks) = _daemon_locks {
             use std::os::{fd::AsRawFd, unix::process::CommandExt};
-            let descriptor = owner.as_raw_fd();
-            // SAFETY: the owner handle stays open until spawn returns; fcntl is async-signal-safe.
+            let descriptors = locks.map(AsRawFd::as_raw_fd);
+            // SAFETY: both files stay open until spawn returns; fcntl is async-signal-safe.
             unsafe {
                 command.pre_exec(move || {
-                    let flags = libc::fcntl(descriptor, libc::F_GETFD);
-                    if flags == -1
-                        || libc::fcntl(descriptor, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1
-                    {
-                        return Err(std::io::Error::last_os_error());
+                    for descriptor in descriptors {
+                        let flags = libc::fcntl(descriptor, libc::F_GETFD);
+                        if flags == -1
+                            || libc::fcntl(descriptor, libc::F_SETFD, flags & !libc::FD_CLOEXEC)
+                                == -1
+                        {
+                            return Err(std::io::Error::last_os_error());
+                        }
                     }
                     Ok(())
                 });

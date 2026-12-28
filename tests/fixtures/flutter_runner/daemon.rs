@@ -121,6 +121,17 @@ fn daemon_stateless_refresh_retires_the_pre_refresh_resident_base() {
     };
     fs::write(&dependency, "first").unwrap();
     let seeded = run(&[]);
+    let compilation = File::options()
+        .read(true)
+        .write(true)
+        .open(sdk.root.join(".dart_tool/flux_test/compilation.lock"))
+        .unwrap();
+    let idle = compilation.try_lock();
+    drop(compilation);
+    if idle.is_err() {
+        let _ = clean(&sdk.root);
+    }
+    assert!(idle.is_ok(), "idle daemon kept compilation locked: {idle:?}");
     let bypass_hit = run(&["--no-daemon"]);
     fs::write(&dependency, "second").unwrap();
     let refresh = run(&["--no-cache", "--no-daemon"]);
@@ -533,8 +544,8 @@ fn daemon_lost_ipc_retires_the_request_and_recovers_once_statelessly() {
         return;
     }
     let sdk = DirectSdk::new();
-    let state = sdk.root.join(".dart_tool/flux_test/tmp");
-    fs::create_dir_all(state).unwrap();
+    let state = sdk.root.join(".dart_tool/flux_test");
+    fs::create_dir_all(state.join("tmp")).unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let mut daemon = Command::new(env!("CARGO_BIN_EXE_flux"))
         .current_dir(&sdk.root)
@@ -551,6 +562,10 @@ fn daemon_lost_ipc_retires_the_request_and_recovers_once_statelessly() {
         .spawn()
         .unwrap();
     let mut client = resident(&sdk)
+        .env(
+            "FAKE_SDK_COMPILER_BARRIER",
+            listener.local_addr().unwrap().to_string(),
+        )
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -562,10 +577,33 @@ fn daemon_lost_ipc_retires_the_request_and_recovers_once_statelessly() {
     compiler.read_exact(&mut [0]).unwrap();
     daemon.kill().unwrap();
     daemon.wait().unwrap();
+    #[cfg(unix)]
+    let orphan_excludes_recovery = {
+        // The frontend is still at the barrier, after the daemon has died.
+        let compilation = File::options()
+            .read(true)
+            .write(true)
+            .open(state.join("compilation.lock"))
+            .unwrap();
+        matches!(compilation.try_lock(), Err(fs::TryLockError::WouldBlock))
+    };
     drop(compiler);
+    let (mut recovery, _) = accept_sdk_connection(&listener, &mut client);
+    recovery
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut entered = [0];
+    recovery.read_exact(&mut entered).unwrap();
+    assert_eq!(entered, *b"C");
+    drop(recovery);
     let result = client.wait_with_output().unwrap();
     let idle_cleanup = clean(&sdk.root);
     assert!(idle_cleanup.status.success(), "{idle_cleanup:?}");
+    #[cfg(unix)]
+    assert!(
+        orphan_excludes_recovery,
+        "the orphan released compilation ownership while still running"
+    );
     assert!(result.status.success(), "{result:?}");
     assert_eq!(
         stderr(&result).matches("recovering statelessly").count(),

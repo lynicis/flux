@@ -97,8 +97,31 @@ pub(super) struct Prepared {
     pub base: Option<Base>,
 }
 
-pub(super) fn compilation_lock(root: &Path) -> Result<File> {
-    lock(&lifecycle::state_dir(root).join("compilation.lock"))
+pub(super) struct CompilationLock {
+    file: File,
+    path: PathBuf,
+}
+
+impl CompilationLock {
+    pub(super) fn open(root: &Path) -> Result<Self> {
+        let path = lifecycle::state_dir(root).join("compilation.lock");
+        let file = open_lock(&path)?;
+        Ok(Self { file, path })
+    }
+
+    pub(super) fn acquire(&self) -> Result<CompilationLease<'_>> {
+        wait_exclusive(&self.file, &self.path)?;
+        Ok(CompilationLease(&self.file))
+    }
+}
+
+pub(super) struct CompilationLease<'a>(pub(super) &'a File);
+
+impl Drop for CompilationLease<'_> {
+    fn drop(&mut self) {
+        // A Unix frontend retains the descriptor, not the lock, between requests.
+        let _ = self.0.unlock();
+    }
 }
 
 pub(super) fn lookup(root: &Path, selection: &Selection<'_>) -> Result<Option<Kernel>> {
@@ -564,16 +587,25 @@ fn next_use(index: &Index) -> u64 {
 }
 
 fn lock(path: &Path) -> Result<File> {
-    let file = File::options()
+    let file = open_lock(path)?;
+    wait_exclusive(&file, path)?;
+    Ok(file)
+}
+
+fn open_lock(path: &Path) -> io::Result<File> {
+    File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(path)?;
+        .open(path)
+}
+
+fn wait_exclusive(file: &File, path: &Path) -> Result<()> {
     loop {
         process::check(None)?;
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(()),
             Err(TryLockError::WouldBlock) => std::thread::sleep(process::POLL),
             Err(TryLockError::Error(error)) => {
                 return Err(error).with_context(|| format!("locking {}", path.display()));

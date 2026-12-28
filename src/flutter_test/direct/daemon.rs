@@ -10,7 +10,7 @@ use windows as transport;
 use super::{compiler, kernel_cache, process};
 use crate::flutter_test::lifecycle::{project_guard, state_dir};
 use anyhow::{Context, Result, bail, ensure};
-use kernel_cache::{Kernel, Selection};
+use kernel_cache::{CompilationLock, Kernel, Selection};
 use ring::digest::{Context as Sha256, SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, TryLockError as TryMutexError};
@@ -100,7 +100,8 @@ impl Driver {
                 }
             }
         }
-        let _compilation = kernel_cache::compilation_lock(root)?;
+        let lock = CompilationLock::open(root)?;
+        let _compilation = lock.acquire()?;
         let packages = kernel_cache::packages(root);
         Ok(
             kernel_cache::prepare(root, &selection, workspace, None, false, |bootstrap, _| {
@@ -536,32 +537,35 @@ fn connect_or_spawn(root: &Path, id: u64, verbose: bool) -> Result<Channel> {
         use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
         command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
+    process::check(None)?;
     let mut child = command.spawn().context("starting Compiler Daemon")?;
+    // Once spawned, the daemon can admit other clients before this handshake finishes.
+    wait_for_daemon(&mut child, &endpoint, &identity, id)
+}
+
+fn wait_for_daemon(
+    child: &mut Child,
+    endpoint: &Endpoint,
+    identity: &Identity,
+    id: u64,
+) -> Result<Channel> {
     let deadline = Instant::now() + READY;
-    let ready = (|| {
-        loop {
-            process::check(Some(deadline))?;
-            if let Ok((peer, true)) = connect(
-                &endpoint,
-                &identity,
-                id,
-                deadline.min(Instant::now() + CONNECT),
-            ) {
-                return Ok(peer);
-            }
-            ensure!(
-                child.try_wait()?.is_none(),
-                "Compiler Daemon exited before readiness"
-            );
-            std::thread::sleep(process::POLL);
+    loop {
+        process::check(Some(deadline))?;
+        if let Ok((peer, true)) = connect(
+            endpoint,
+            identity,
+            id,
+            deadline.min(Instant::now() + CONNECT),
+        ) {
+            return Ok(peer);
         }
-    })();
-    if ready.is_err() {
-        // This is the child we just spawned, never a PID read from an endpoint file.
-        let _ = child.kill();
-        let _ = child.wait();
+        ensure!(
+            child.try_wait()?.is_none(),
+            "Compiler Daemon exited before readiness"
+        );
+        std::thread::sleep(process::POLL);
     }
-    ready
 }
 
 pub(in crate::flutter_test) fn stop(root: &Path) -> Result<()> {
@@ -666,6 +670,7 @@ pub(in crate::flutter_test) fn entry() -> Result<()> {
     let guard = project_guard(&root, false)?;
     let owner = try_lock(&state_dir(&root).join(OWNER))?
         .context("another Compiler Daemon owns this project")?;
+    let compilation_lock = CompilationLock::open(&root)?;
     let identity = Identity::new(&root)?;
     let endpoint = Endpoint::new(&identity.project)?;
     remove_stale(&endpoint)?;
@@ -677,6 +682,7 @@ pub(in crate::flutter_test) fn entry() -> Result<()> {
         identity,
         root,
         owner: &owner,
+        compilation_lock,
         activity: Mutex::new(Activity::new(Instant::now())),
         resident: Mutex::new(Resident::default()),
     };
@@ -768,6 +774,7 @@ struct Server<'a> {
     identity: Identity,
     root: PathBuf,
     owner: &'a File,
+    compilation_lock: CompilationLock,
     activity: Mutex<Activity>,
     resident: Mutex<Resident>,
 }
@@ -913,9 +920,8 @@ impl Server<'_> {
                 Err(TryMutexError::Poisoned(_)) => return Err(Infrastructure.into()),
             }
         };
-        let _compilation = process::with_remote_check(check.clone(), || {
-            kernel_cache::compilation_lock(&self.root)
-        })?;
+        let compilation =
+            process::with_remote_check(check.clone(), || self.compilation_lock.acquire())?;
         let tmp = state_dir(&self.root).join("tmp");
         let work = tempfile::Builder::new()
             .prefix("daemon-result-")
@@ -949,7 +955,7 @@ impl Server<'_> {
                                 workspace.path(),
                                 &packages,
                                 &selection.defines,
-                                Some(self.owner),
+                                Some([self.owner, compilation.0]),
                             )
                             .context(Infrastructure)?;
                             (compiler, workspace)
@@ -1015,6 +1021,119 @@ impl Server<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_starter_leaves_an_admitted_peer_connected() {
+        if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+            return;
+        }
+        const CHILD: &str = "FLUX_TEST_DAEMON_STARTER_REGRESSION_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            entry().unwrap();
+            return;
+        }
+        use super::super::SdkArtifacts;
+        use std::borrow::Cow;
+
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let state = state_dir(&root);
+        fs::create_dir_all(&state).unwrap();
+        let lock = CompilationLock::open(&root).unwrap();
+        let _held = lock.acquire().unwrap();
+        let identity = Identity::new(&root).unwrap();
+        let endpoint = Endpoint::new(&identity.project).unwrap();
+        let mut daemon = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                concat!(
+                    module_path!(),
+                    "::cancelled_starter_leaves_an_admitted_peer_connected"
+                )
+                .split_once("::")
+                .unwrap()
+                .1,
+            ])
+            .env(CHILD, "1")
+            .current_dir(&root)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let result = (|| -> Result<()> {
+            let id = 1;
+            let mut peer = wait_for_daemon(&mut daemon, &endpoint, &identity, id)?;
+            let sdk = SdkArtifacts {
+                root: root.clone(),
+                dart: PathBuf::new(),
+                runtime: PathBuf::new(),
+                snapshot: PathBuf::new(),
+                patched: PathBuf::new(),
+                tester: PathBuf::new(),
+                icu: PathBuf::new(),
+                versions: Default::default(),
+                defines: Vec::new(),
+            };
+            let deadline = || Instant::now() + CONNECT;
+            peer.send(
+                id,
+                Request::Compile(Box::new(Selection {
+                    sdk: Cow::Borrowed(&sdk),
+                    suites: Cow::Borrowed(&[]),
+                    defines: Cow::Borrowed(&[]),
+                    source: Cow::Borrowed(""),
+                    call_sites: Cow::Borrowed(&[]),
+                    refresh: false,
+                    refresh_id: None,
+                    verbose: false,
+                })),
+                deadline(),
+                || Ok(()),
+            )?;
+            // Queued is the barrier: the peer was admitted while compilation is blocked.
+            ensure!(
+                matches!(
+                    peer.client_receive(id, Some(deadline()), || Ok(()))?,
+                    Reply::Queued
+                ),
+                "peer compilation was not admitted"
+            );
+            let health_id = 3;
+            let (mut control, _) = connect(&endpoint, &identity, health_id, deadline())?;
+            control.send(health_id, Request::Health, deadline(), || Ok(()))?;
+            ensure!(
+                matches!(
+                    control.client_receive(health_id, Some(deadline()), || Ok(()))?,
+                    Reply::Healthy { draining: false }
+                ),
+                "control did not respond while compilation was queued"
+            );
+            let wait = process::with_remote_check(
+                || bail!("starter cancelled"),
+                || wait_for_daemon(&mut daemon, &endpoint, &identity, 2),
+            );
+            ensure!(
+                wait.err()
+                    .is_some_and(|error| error.to_string() == "starter cancelled"),
+                "starter did not stop waiting"
+            );
+            peer.send(id, Request::Cancel, deadline(), || Ok(()))
+                .context("starter cancellation disconnected its admitted peer")?;
+            ensure!(
+                matches!(
+                    peer.client_receive(id, Some(deadline()), || Ok(()))?,
+                    Reply::Retired
+                ),
+                "admitted peer could not retire normally"
+            );
+            let (control, _) = connect(&endpoint, &identity, health_id, deadline())?;
+            shutdown(control, health_id, &state)
+        })();
+        if result.is_err() {
+            let _ = daemon.kill();
+        }
+        daemon.wait().unwrap();
+        result.unwrap();
+    }
 
     #[test]
     fn idle_expiry_starts_at_readiness_or_after_the_last_queued_request_retires() {
