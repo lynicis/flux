@@ -1244,7 +1244,7 @@ fn direct_shaders_use_the_next_include_if_the_first_is_unreadable() {
 }
 
 #[test]
-fn direct_shaders_retry_without_sksl_and_do_not_publish_a_second_failure() {
+fn direct_shaders_retry_admission_and_compilation_without_sksl() {
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
     }
@@ -1271,7 +1271,9 @@ fn direct_shaders_retry_without_sksl_and_do_not_publish_a_second_failure() {
     assert!(recovered.status.success(), "{recovered:?}");
     let stderr = String::from_utf8_lossy(&recovered.stderr);
     assert!(
-        stderr.contains("warning:") && stderr.contains("first SkSL error"),
+        stderr.matches("warning:").count() == 1
+            && stderr.contains("first SkSL error")
+            && !stderr.contains("probe SkSL error"),
         "{stderr}"
     );
     let bundle = std::path::PathBuf::from(fs::read_to_string(&capture).unwrap());

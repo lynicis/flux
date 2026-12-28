@@ -159,18 +159,22 @@ impl Compiler {
             return Ok(());
         }
 
-        let scratch = tempfile::tempdir()?;
-        let dir = scratch.path();
-        let source = dir.join("probe.frag");
-        fs::write(&source, PROBE_SHADER)?;
-        let mut command = self.command(&source, dir, dir, true)?;
-        let status = process::Process::spawn(command.stdout(Stdio::null()).stderr(Stdio::null()))?
-            .wait(deadline)?;
-        ensure!(
-            status.success(),
-            "impellerc rejected the tester shader probe ({status})"
-        );
-        validate_output(&dir.join("shader"), &source)?;
+        for sksl in [true, false] {
+            let scratch = tempfile::tempdir()?;
+            let dir = scratch.path();
+            let source = dir.join("probe.frag");
+            fs::write(&source, PROBE_SHADER)?;
+            let mut command = self.command(&source, dir, dir, sksl)?;
+            process::check(Some(deadline))?;
+            let status =
+                process::Process::spawn(command.stdout(Stdio::null()).stderr(Stdio::null()))?
+                    .wait(deadline)?;
+            if status.success() {
+                validate_output(&dir.join("shader"), &source)?;
+                break;
+            }
+            ensure!(sksl, "impellerc rejected the tester shader probe ({status})");
+        }
         self.check_identity_until(Some(deadline))?;
         if let Err(error) = crate::cache::atomic_write(&record, key)
             && verbose

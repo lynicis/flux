@@ -160,12 +160,15 @@ fn compile_shader(args: &[String]) {
     let sksl = args.iter().any(|arg| arg == "--sksl");
     let probe = !Path::new("pubspec.yaml").exists();
     let phase = if probe {
-        assert!(sksl);
         assert_eq!(
             src.parent().unwrap().canonicalize().unwrap(),
             env::current_dir().unwrap().canonicalize().unwrap()
         );
-        "shader-probe"
+        if sksl {
+            "shader-probe"
+        } else {
+            "shader-probe-vulkan"
+        }
     } else if sksl {
         "shader-sksl"
     } else {
@@ -202,9 +205,13 @@ fn compile_shader(args: &[String]) {
         eprintln!("invalid project shader");
         std::process::exit(3);
     }
-    if !probe && sksl && matches!(mode.as_str(), "retry" | "fail") {
+    if sksl && (mode == "retry" || !probe && mode == "fail") {
         fs::write(output, "partial shader").unwrap();
-        eprintln!("first SkSL error");
+        if probe {
+            eprintln!("probe SkSL error");
+        } else {
+            eprintln!("first SkSL error");
+        }
         std::process::exit(2);
     }
     if !probe && mode == "fail" {
