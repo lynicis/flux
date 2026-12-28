@@ -20,7 +20,7 @@ type RemoteCheck = Box<dyn FnMut() -> Result<()>>;
 
 thread_local! {
     // Compiler pipe polling and SDK waits use the same cancellation checkpoint.
-    static PREPARATION: RefCell<Option<Arc<AtomicU8>>> = const { RefCell::new(None) };
+    static PREPARATION: RefCell<Option<Arc<Gate>>> = const { RefCell::new(None) };
     static REMOTE_CHECK: RefCell<Option<RemoteCheck>> = const { RefCell::new(None) };
 }
 

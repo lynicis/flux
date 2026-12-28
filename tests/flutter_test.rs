@@ -8,6 +8,8 @@ use std::process::{Command, Stdio};
 mod compile_errors;
 #[path = "fixtures/flutter_runner/daemon.rs"]
 mod daemon;
+#[path = "fixtures/flutter_runner/hooks.rs"]
+mod hooks;
 
 fn flux(root: &Path) -> Command {
     fs::create_dir_all(root.join("test")).unwrap();

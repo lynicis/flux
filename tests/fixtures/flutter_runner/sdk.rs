@@ -328,7 +328,7 @@ fn hook_dart(args: &[String]) {
         eprintln!("fixture hook failed");
         std::process::exit(1);
     }
-    if mode == "native" {
+    if matches!(mode.as_str(), "native" | "hold-native") {
         fs::write(
             input.with_file_name("output.json"),
             r#"{"timestamp":"2026-01-01 00:00:00.000","status":"success","assets":[{"type":"code_assets/code","encoding":{"id":"package:example/symbols","link_mode":{"type":"dynamic_loading_process"}}}]}"#,

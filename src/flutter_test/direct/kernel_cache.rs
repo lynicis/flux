@@ -1,4 +1,7 @@
-use super::{SdkArtifacts, Suite, compiler, process};
+use super::{
+    SdkArtifacts, Suite, compiler, process,
+    source_paths::{changed_at, record_route},
+};
 use crate::flutter_test::lifecycle;
 use anyhow::{Context, Result, ensure};
 use ring::digest::{Context as Sha256, SHA256};

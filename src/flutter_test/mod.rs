@@ -67,7 +67,7 @@ pub(crate) fn run(root: &Path, args: &[OsString], verbose: bool) -> Result<()> {
                 let _subreaper = cancellation::Subreaper::install()
                     .context("adopting orphaned Flutter SDK processes")?;
                 match run.probe(no_cache, verbose) {
-                    Ok(()) => match run.execute(no_cache, no_daemon, verbose) {
+                    Ok(()) => match run.execute(no_cache, no_daemon, verbose, &launch) {
                         Err(error) if error.is::<direct::UnsupportedBundle>() => {
                             cancellation::Cancellation::check()?;
                             format!("{error:#}")

@@ -131,7 +131,10 @@ fn daemon_stateless_refresh_retires_the_pre_refresh_resident_base() {
     if idle.is_err() {
         let _ = clean(&sdk.root);
     }
-    assert!(idle.is_ok(), "idle daemon kept compilation locked: {idle:?}");
+    assert!(
+        idle.is_ok(),
+        "idle daemon kept compilation locked: {idle:?}"
+    );
     let bypass_hit = run(&["--no-daemon"]);
     fs::write(&dependency, "second").unwrap();
     let refresh = run(&["--no-cache", "--no-daemon"]);

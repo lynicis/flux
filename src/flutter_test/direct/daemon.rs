@@ -1107,6 +1107,7 @@ mod tests {
                 ),
                 "control did not respond while compilation was queued"
             );
+            drop(control);
             let wait = process::with_remote_check(
                 || bail!("starter cancelled"),
                 || wait_for_daemon(&mut daemon, &endpoint, &identity, 2),

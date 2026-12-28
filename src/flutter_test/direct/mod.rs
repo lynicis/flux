@@ -1,6 +1,7 @@
 mod bundle;
 mod compiler;
 pub(in crate::flutter_test) mod daemon;
+mod hooks;
 mod isolation;
 mod kernel_cache;
 mod probe;
@@ -470,7 +471,13 @@ impl Direct {
             .context("creating private Flutter test workspace")
     }
 
-    pub(super) fn execute(mut self, no_cache: bool, no_daemon: bool, verbose: bool) -> Result<()> {
+    pub(super) fn execute(
+        mut self,
+        no_cache: bool,
+        no_daemon: bool,
+        verbose: bool,
+        launch: &Arc<Gate>,
+    ) -> Result<()> {
         let start = Instant::now();
         let workspace = self.workspace()?;
         let reporter = reporter::Reporter::new(self.request.expanded, self.suites.len());
