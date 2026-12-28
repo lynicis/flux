@@ -374,9 +374,9 @@ fn memory(config: &Config, parent: &Path, edits: usize, selections: usize) -> Re
                 fs::write(root.join(LIBRARY), format!("const header = '{header}';\n"))?;
                 run("edit", turn, HEADER, false, "daemon_incremental", header)?;
             }
-            let header = if edits % 2 == 0 { "a" } else { "b" };
+            let header = if edits.is_multiple_of(2) { "a" } else { "b" };
             for turn in 1..=selections {
-                let target = if turn % 2 == 0 {
+                let target = if turn.is_multiple_of(2) {
                     HEADER
                 } else {
                     "test/widgets"

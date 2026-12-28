@@ -27,10 +27,13 @@ fn flux(root: &Path) -> Command {
     command
         .env_clear()
         .env("CI", "1")
-        .env("PATH", root.join("no-sdk-on-path"))
-        .arg("-C")
-        .arg(root.join("test"))
-        .arg("test");
+        .env("PATH", root.join("no-sdk-on-path"));
+    // Windows sockets cannot initialize without the system root.
+    #[cfg(windows)]
+    if let Some(system_root) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", system_root);
+    }
+    command.arg("-C").arg(root.join("test")).arg("test");
     command
 }
 
@@ -649,6 +652,17 @@ void main() {
 fn direct_live_bundle_matches_flutter_assets_and_fonts() {
     let (dir, sdk) = direct_live_project();
     let root = dir.path();
+    // flutter_tools only resolves package directory wildcards from 3.50; the
+    // 3.47.9 oracle fails its own build on them, so parity skips the feature there.
+    let version: serde_json::Value =
+        serde_json::from_slice(&fs::read(sdk.join("bin/cache/flutter.version.json")).unwrap())
+            .unwrap();
+    let framework = version["frameworkVersion"].as_str().unwrap().split('.');
+    let supports_package_wildcards = framework
+        .map(|part| part.parse::<u32>().unwrap_or(0))
+        .chain([0, 0])
+        .collect::<Vec<u32>>()
+        >= vec![3, 50];
     let manifest = fs::read_to_string(root.join("pubspec.yaml")).unwrap();
     fs::create_dir_all(root.join("assets/2x")).unwrap();
     fs::create_dir_all(root.join("assets/wide2x")).unwrap();
@@ -703,6 +717,11 @@ flutter:
     ] {
         fs::write(root.join(path), bytes).unwrap();
     }
+    let package_wildcard = if supports_package_wildcards {
+        "    - packages/font_package/public/\n"
+    } else {
+        ""
+    };
     let mut colon_assets = String::new();
     if !cfg!(windows) {
         fs::create_dir(root.join("font_package/lib/2x")).unwrap();
@@ -737,8 +756,7 @@ flutter:
     - assets/x
     - assets/literal%21/asset%21
     - path: explicit%name
-    - packages/font_package/public/
-    - path: red.txt
+{package_wildcard}    - path: red.txt
       flavors: [red]
       platforms: [web]
     - path: blue.txt
@@ -830,6 +848,18 @@ void main() {
 "#,
     )
     .unwrap();
+    if !supports_package_wildcards {
+        let dart = root.join("test/widget_test.dart");
+        fs::write(
+            &dart,
+            fs::read_to_string(&dart).unwrap().replace(
+                "    expect(await rootBundle.loadString('packages/font_package/public/data'), \
+                 'explicit package wildcard');\n",
+                "",
+            ),
+        )
+        .unwrap();
+    }
     let stock = root.join("stock");
     let direct = root.join("direct");
     fs::create_dir(&stock).unwrap();
@@ -4669,6 +4699,10 @@ fn runs_flutter_from_relative_sdk_root_and_preserves_output_and_exit_code() {
 
 #[test]
 fn discovers_flutter_on_path_and_leaves_test_discovery_to_flutter() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") == Some("1") {
+        // The direct runner reports Flutter's empty-selection diagnostic itself.
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let bin = root.join("path-bin");
@@ -4707,6 +4741,10 @@ fn discovers_flutter_on_path_and_leaves_test_discovery_to_flutter() {
 
 #[test]
 fn detects_a_transitive_flutter_sdk_dependency_before_or_after_dependency_setup() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") == Some("1") {
+        // The direct runner reports Flutter's empty-selection diagnostic itself.
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let sdk = root.join("flutter-sdk");

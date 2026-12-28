@@ -1,8 +1,8 @@
 #[cfg(unix)]
 use super::wait_runner_condition;
 use super::{
-    DirectSdk, Execution, KERNEL_DEPENDENCY_FIXTURES, accept_runner_barrier, direct_live_command,
-    direct_live_project,
+    DirectSdk, Execution, KERNEL_DEPENDENCY_FIXTURES, accept_runner_barrier, accept_sdk_connection,
+    direct_live_command, direct_live_project,
 };
 use serde_json::json;
 use std::{
@@ -1052,11 +1052,66 @@ fn direct_hooks_fatal_compilation_cancels_before_or_after_hook_launch() {
 }
 
 #[test]
+fn direct_kernel_publication_ignores_unrelated_shared_ancestor_churn() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let (_fixture, sdk) = hermetic_project();
+    // The stock fake worker asserts an empty asset manifest; run without the
+    // fixture hook so the suite kernel publication is the only variable.
+    let build = sdk.root.join("hook/build.dart");
+    let parked = sdk.root.join("hook/build.dart.parked");
+    fs::rename(&build, &parked).unwrap();
+    let proof = sdk.record.with_extension("ancestor-churn");
+    let barrier = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut child = sdk
+        .command()
+        .env("FLUX_TEST_EVIDENCE", &proof)
+        .env(
+            "FAKE_SDK_COMPILER_BARRIER",
+            barrier.local_addr().unwrap().to_string(),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (mut compiling, _) = accept_sdk_connection(&barrier, &mut child);
+    compiling
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    // The suite compile already started, so flux captured its input timestamps.
+    compiling.read_exact(&mut [0]).unwrap();
+    let churn = sdk.root.parent().unwrap().join("unrelated ancestor churn");
+    fs::write(&churn, b"unrelated").unwrap();
+    fs::remove_file(&churn).unwrap();
+    drop(compiling);
+    let output = child.wait_with_output().unwrap();
+    fs::rename(&parked, &build).unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let evidence: serde_json::Value = serde_json::from_slice(&fs::read(&proof).unwrap()).unwrap();
+    assert_eq!(
+        evidence["cache"]["kernel_storage"],
+        json!(["pinned"]),
+        "shared ancestor churn retired kernel publication: {output:?}"
+    );
+}
+
+#[test]
 fn direct_hooks_do_not_launch_if_admitted_metadata_changes_during_compilation() {
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
     }
     let (_fixture, sdk) = hermetic_project();
+    // The suite kernel compiles on a sibling thread and its own mtime guard watches
+    // this file; warm its cache without the hook so the barrier run has only the
+    // hook compilation in flight when the metadata changes.
+    let build = sdk.root.join("hook/build.dart");
+    let parked = sdk.root.join("hook/build.dart.parked");
+    fs::rename(&build, &parked).unwrap();
+    let warm = sdk.command().output().unwrap();
+    assert!(warm.status.success(), "{warm:?}");
+    fs::rename(&parked, &build).unwrap();
+    let recorded = sdk.launches().len();
     let listener = barrier();
     let tool = sdk.root.join(".dart_tool");
     fs::write(
@@ -1086,7 +1141,11 @@ fn direct_hooks_do_not_launch_if_admitted_metadata_changes_during_compilation() 
         "{output:?}"
     );
     assert!(!tool.join("hook-entries").exists());
-    assert!(!sdk.launches().contains("suite-worker"));
+    let launches = sdk.launches();
+    let during = &launches[recorded..];
+    assert!(!during.contains("suite-worker"), "{during}");
+    // A suite compilation alongside the hook would race the metadata check.
+    assert!(!during.contains("suite-compiler"), "{during}");
 }
 
 #[test]

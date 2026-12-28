@@ -32,13 +32,13 @@ runs:
         New-Item -ItemType Directory $env:QUALIFICATION_EVIDENCE | Out-Null
         "FLUX_PARITY_ARTIFACT_DIR=$env:QUALIFICATION_EVIDENCE" >> $env:GITHUB_ENV
         "FLUX_QUALIFICATION_OUT=$env:QUALIFICATION_EVIDENCE" >> $env:GITHUB_ENV
+        flutter precache
         $version = flutter --version --machine | Out-String
         $version | Set-Content (Join-Path $env:QUALIFICATION_EVIDENCE sdk.json) -Encoding utf8
         $identity = ConvertFrom-Json $version
         if ($identity.frameworkVersion -ne $env:PINNED_FLUTTER -or $identity.channel -ne 'stable') {
           throw "Unexpected Flutter SDK: $version"
         }
-        flutter precache
         $seed = Join-Path $env:RUNNER_TEMP flutter-runner-pub
         New-Item -ItemType Directory -Force $seed | Out-Null
         $manifest = "tests/fixtures/flutter_runner/live_pubspec-$env:PINNED_FLUTTER.yaml"

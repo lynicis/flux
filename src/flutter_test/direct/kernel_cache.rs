@@ -675,6 +675,8 @@ fn inactive(dir: &Path) -> bool {
 struct Inputs {
     key: String,
     packages: BTreeMap<String, Url>,
+    // Roots whose subdirectories are the only mutable part of a dependency's path.
+    owned: Vec<PathBuf>,
 }
 
 impl Inputs {
@@ -717,7 +719,7 @@ impl Inputs {
         }
         let base = Url::parse(&crate::package_config::file_uri(&packages)?)?;
         let config: PackageConfig = serde_json::from_slice(&config)?;
-        let packages = config
+        let packages: BTreeMap<String, Url> = config
             .packages
             .into_iter()
             .filter_map(|package| {
@@ -726,9 +728,25 @@ impl Inputs {
                 Some((package.name, library))
             })
             .collect();
+        let mut owned = vec![root.to_path_buf(), sdk.root.clone()];
+        owned.extend(
+            packages
+                .values()
+                .filter_map(|library| library.to_file_path().ok())
+                .filter_map(|library| library.parent().map(Path::to_path_buf)),
+        );
+        // Canonicalize best effort: unresolvable roots simply drop their route checks.
+        owned.retain_mut(|owned| match owned.canonicalize() {
+            Ok(canonical) => {
+                *owned = canonical;
+                true
+            }
+            Err(_) => false,
+        });
         Ok(Self {
             key: hex_digest(hash),
             packages,
+            owned,
         })
     }
 
@@ -847,6 +865,10 @@ impl Manifest {
         }
         let kernel = digester.file(kernel)?;
         // A directory or an intermediate link can move without changing the source timestamp.
+        // A directory that contains an owned root (the system temp directory, user caches)
+        // churns for unrelated reasons; every other route entry is specific enough to be
+        // evidence that a dependency's own path changed during compilation.
+        route.retain(|dir| !inputs.owned.iter().any(|owned| owned.starts_with(dir)));
         if let Some(path) = route
             .iter()
             .find(|path| !changed_at(path).is_ok_and(|changed| changed < started))

@@ -63,7 +63,7 @@ impl Direct {
                 probe: true,
             },
         )
-        .map_err(|_| anyhow::anyhow!("compiler did not complete the probe protocol"))?;
+        .context("compiler did not complete the probe protocol")?;
         let expected_case = format!(
             "Flux SDK probe ABI {}_{}",
             std::env::consts::OS,

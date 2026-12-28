@@ -441,6 +441,9 @@ def collect(args):
 
 
 def main():
+    # Test output contains Unicode; Windows consoles default to a legacy code page.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding='utf-8', errors='replace')
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(required=True)
     verify = sub.add_parser('validate', help='validate downloaded public and local controlled evidence')
