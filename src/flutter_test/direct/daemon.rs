@@ -35,6 +35,8 @@ const READY: Duration = Duration::from_secs(3);
 const SHUTDOWN: Duration = Duration::from_secs(3);
 const IDLE: Duration = Duration::from_secs(600);
 const MAX_FRAME: usize = 16 * 1024 * 1024;
+const MAX_WORK: usize = 64;
+const MAX_CONNECTIONS: usize = MAX_WORK + 8;
 const PROTOCOL: u32 = 1;
 const START: &str = "daemon-startup.lock";
 const OWNER: &str = "daemon-owner.lock";
@@ -716,6 +718,7 @@ pub(in crate::flutter_test) fn entry() -> Result<()> {
         resident: Mutex::new(Resident::default()),
     };
     let served = std::thread::scope(|scope| -> Result<()> {
+        let mut clients: Vec<std::thread::ScopedJoinHandle<'_, ()>> = Vec::new();
         while !state
             .activity
             .lock()
@@ -724,11 +727,16 @@ pub(in crate::flutter_test) fn entry() -> Result<()> {
         {
             if let Some(stream) = listener.accept()? {
                 let state = &state;
-                std::thread::Builder::new()
-                    .name("flux-compiler-client".into())
-                    .spawn_scoped(scope, move || {
-                        let _ = state.client(Channel::new(stream));
-                    })?;
+                clients.retain(|client| !client.is_finished());
+                if clients.len() < MAX_CONNECTIONS
+                    && let Ok(client) = std::thread::Builder::new()
+                        .name("flux-compiler-client".into())
+                        .spawn_scoped(scope, move || {
+                            let _ = state.client(Channel::new(stream));
+                        })
+                {
+                    clients.push(client);
+                }
             } else {
                 std::thread::sleep(process::POLL);
             }
@@ -916,7 +924,7 @@ impl Server<'_> {
             .activity
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if activity.draining || activity.active >= 64 {
+        if activity.draining || activity.active >= MAX_WORK {
             return None;
         }
         let guard = project_guard(&self.root, false).ok()?;
@@ -959,14 +967,16 @@ impl Server<'_> {
         let Resident { base, frontend } = &mut *resident;
         let mut candidate = None;
         let mut mode = CompileMode::Disk;
+        let mut attempted = false;
         let prepared = process::with_remote_check(check, || {
             kernel_cache::prepare(
                 &self.root,
                 selection,
                 work.path(),
-                base.as_ref(),
+                base.as_ref().filter(|_| frontend.is_some()),
                 true,
                 |bootstrap, delta| {
+                    attempted = true;
                     *compiled = true;
                     let mut current = frontend.take();
                     if delta.is_none() {
@@ -1016,7 +1026,11 @@ impl Server<'_> {
                     Ok(compiled)
                 },
             )
-        })?;
+        });
+        if attempted {
+            *base = None;
+        }
+        let prepared = prepared?;
         peer.borrow_mut().reply(
             id,
             Reply::Built {

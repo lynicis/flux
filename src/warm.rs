@@ -52,11 +52,16 @@ struct Volatile {
 pub(crate) struct InputSnapshot {
     pubspec: Vec<u8>,
     lock: Vec<u8>,
+    overrides: Option<String>,
 }
 
 impl InputSnapshot {
-    pub(crate) fn new(pubspec: Vec<u8>, lock: Vec<u8>) -> Self {
-        Self { pubspec, lock }
+    pub(crate) fn new(pubspec: Vec<u8>, lock: Vec<u8>, overrides: Option<String>) -> Self {
+        Self {
+            pubspec,
+            lock,
+            overrides,
+        }
     }
 
     pub(crate) fn read(project_dir: &Path) -> Result<Self> {
@@ -65,6 +70,7 @@ impl InputSnapshot {
                 .context("reading pubspec.yaml for the warm cache")?,
             lock: std::fs::read(project_dir.join("pubspec.lock"))
                 .context("reading pubspec.lock for the warm cache")?,
+            overrides: crate::pubspec::Pubspec::read_dependency_overrides(project_dir)?,
         })
     }
 }
@@ -106,6 +112,11 @@ fn cache_key(
     ] {
         hash.update(part);
         hash.update([0]);
+    }
+    if let Some(overrides) = &inputs.overrides {
+        hash.update([1]);
+        hash.update(overrides.len().to_le_bytes());
+        hash.update(overrides.as_bytes());
     }
     // Bind the whole payload to its inputs so partial entries also miss.
     serde_json::to_writer(&mut hash, &(packages, volatile))?;
@@ -203,7 +214,14 @@ pub(crate) fn record_in(
         volatile.push(entry);
     }
 
-    let key = cache_key(project_dir, sdk, inputs, &package_graph, &packages, &volatile)?;
+    let key = cache_key(
+        project_dir,
+        sdk,
+        inputs,
+        &package_graph,
+        &packages,
+        &volatile,
+    )?;
     let entry = WarmEntry {
         key,
         packages,

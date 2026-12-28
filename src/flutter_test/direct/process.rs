@@ -100,7 +100,7 @@ pub(super) fn check(deadline: Option<Instant>) -> Result<()> {
     Ok(())
 }
 
-pub(super) struct Process {
+pub(in crate::flutter_test) struct Process {
     pub child: Child,
     #[cfg(windows)]
     job: Job,
@@ -108,11 +108,11 @@ pub(super) struct Process {
 
 impl Process {
     pub(super) fn spawn(command: &mut Command) -> Result<Self> {
-        Self::spawn_at(command, None)
+        Self::spawn_at(command, None, false)
     }
 
     pub(super) fn spawn_project(command: &mut Command, gate: &Gate) -> Result<Self> {
-        Self::spawn_at(command, Some(gate))
+        Self::spawn_at(command, Some(gate), false)
     }
 
     pub(super) fn spawn_build_hook(command: &mut Command) -> Result<Self> {
@@ -125,13 +125,60 @@ impl Process {
         })
     }
 
-    fn spawn_at(command: &mut Command, gate: Option<&Gate>) -> Result<Self> {
+    #[cfg(windows)]
+    pub(in crate::flutter_test) fn delegate(
+        command: &mut Command,
+        interrupted: impl Fn() -> bool,
+    ) -> Result<ExitStatus> {
+        use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
+
+        let mut process = Self::spawn_at(command, None, true)?;
+        let mut status = None;
+        let mut deadline = None;
+        loop {
+            if status.is_none() {
+                status = process.child.try_wait()?;
+            }
+            if let Some(status) = status
+                && process.job.active()? == 0
+            {
+                return Ok(status);
+            }
+            if status.is_some() || interrupted() {
+                let stop = deadline.get_or_insert_with(|| {
+                    // SAFETY: the launcher was created as its own console group.
+                    unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, process.child.id()) };
+                    Instant::now() + Duration::from_secs(1)
+                });
+                if Instant::now() >= *stop {
+                    process.job.terminate()?;
+                }
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+
+    fn spawn_at(
+        command: &mut Command,
+        gate: Option<&Gate>,
+        #[cfg_attr(not(windows), allow(unused_variables))] delegated: bool,
+    ) -> Result<Self> {
         check(None)?;
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(command, 0);
         #[cfg(windows)]
         let job = {
-            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
+            use windows_sys::Win32::System::Threading::{
+                CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED,
+            };
+            command.creation_flags(
+                CREATE_SUSPENDED
+                    | if delegated {
+                        CREATE_NEW_PROCESS_GROUP
+                    } else {
+                        0
+                    },
+            );
             Job::new()?
         };
         if let Some(gate) = gate {

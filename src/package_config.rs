@@ -1,7 +1,7 @@
 //! Writing install outputs and admitting Flutter tests against the on-disk package graph.
 
 use crate::cache::Cache;
-use crate::pubspec::{Pubspec, Source};
+use crate::pubspec::{Pubspec, Source, validate_package_name};
 use crate::resolver::Resolution;
 use crate::sdk::Sdk;
 use anyhow::{Context, Result, ensure};
@@ -226,10 +226,42 @@ pub(crate) fn test_package_roots(project: &Path) -> Result<TestPackages> {
         }
     }
 
-    fn matches_edges(
-        edges: &[String],
-        declared: &BTreeMap<String, crate::pubspec::Dependency>,
-    ) -> bool {
+    #[derive(Deserialize)]
+    struct GraphManifest {
+        name: String,
+        version: Option<String>,
+        #[serde(default, deserialize_with = "null_to_empty")]
+        dependencies: BTreeMap<String, serde_norway::Value>,
+        #[serde(default, deserialize_with = "null_to_empty")]
+        dev_dependencies: BTreeMap<String, serde_norway::Value>,
+        #[serde(default, deserialize_with = "null_to_empty")]
+        dependency_overrides: BTreeMap<String, serde_norway::Value>,
+    }
+
+    // Pub treats explicit null dependency sections as empty maps.
+    fn null_to_empty<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<String, serde_norway::Value>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(
+            match Option::<serde_norway::Value>::deserialize(deserializer)? {
+                Some(value) if !value.is_null() => {
+                    serde_norway::from_value(value).map_err(serde::de::Error::custom)?
+                }
+                _ => BTreeMap::new(),
+            },
+        )
+    }
+
+    fn manifest(dir: &Path) -> Result<GraphManifest> {
+        Ok(serde_norway::from_slice(&std::fs::read(
+            dir.join("pubspec.yaml"),
+        )?)?)
+    }
+
+    fn matches_edges(edges: &[String], declared: &BTreeMap<String, serde_norway::Value>) -> bool {
         edges.len() == declared.len()
             && edges.iter().all(|name| declared.contains_key(name))
             && edges.iter().collect::<HashSet<_>>().len() == edges.len()
@@ -245,8 +277,16 @@ pub(crate) fn test_package_roots(project: &Path) -> Result<TestPackages> {
         "unsupported package metadata versions"
     );
 
-    let (mut root, _) = Pubspec::load(&project.join("pubspec.yaml"))?;
-    root.load_dependency_overrides(&project.join("pubspec_overrides.yaml"))?;
+    let mut root = manifest(project)?;
+    if let Some(text) = Pubspec::read_dependency_overrides(project)? {
+        let external: serde_norway::Value = serde_norway::from_str(&text)?;
+        if let Some(overrides) = external
+            .get("dependency_overrides")
+            .filter(|overrides| !overrides.is_null())
+        {
+            root.dependency_overrides = serde_norway::from_value(overrides.clone())?;
+        }
+    }
     ensure!(
         graph.roots == [root.name.as_str()],
         "wrong project graph root"
@@ -278,6 +318,7 @@ pub(crate) fn test_package_roots(project: &Path) -> Result<TestPackages> {
         if reachable.contains_key(name) {
             continue;
         }
+        validate_package_name(name).context("invalid package in the admitted graph")?;
         let package = packages
             .get(name)
             .with_context(|| format!("missing graph package {name}"))?;
@@ -312,7 +353,7 @@ pub(crate) fn test_package_roots(project: &Path) -> Result<TestPackages> {
         let dir = path.canonicalize()?;
 
         let is_root = name == root.name;
-        let manifest;
+        let dependency_manifest;
         let spec = if is_root {
             ensure!(
                 dir == project.canonicalize()?,
@@ -320,16 +361,16 @@ pub(crate) fn test_package_roots(project: &Path) -> Result<TestPackages> {
             );
             &root
         } else {
-            (manifest, _) = Pubspec::load(&dir.join("pubspec.yaml"))?;
+            dependency_manifest = manifest(&dir)?;
             ensure!(
-                manifest.name == name
-                    && manifest
+                dependency_manifest.name == name
+                    && dependency_manifest
                         .version
-                        .as_ref()
-                        .is_none_or(|version| version.to_string() == package.version),
+                        .as_deref()
+                        .is_none_or(|version| version == package.version),
                 "package {name} does not match its graph entry"
             );
-            &manifest
+            &dependency_manifest
         };
 
         let edges = std::iter::once((&package.dependencies, &spec.dependencies))
@@ -344,7 +385,8 @@ pub(crate) fn test_package_roots(project: &Path) -> Result<TestPackages> {
                     .dependency_overrides
                     .get(edge)
                     .map_or((dir.as_path(), &declared[edge]), |dep| (project, dep));
-                if let Source::Path { path } = &dep.source {
+                if let Some(path) = dep.get("path") {
+                    let path = path.as_str().context("invalid path dependency")?;
                     let expected = base.join(path).canonicalize()?;
                     match expected_paths.entry(edge.as_str()) {
                         std::collections::hash_map::Entry::Vacant(entry) => {
@@ -600,10 +642,111 @@ mod tests {
         value["generator"] = serde_json::json!("pub");
         std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap() + "\n").unwrap();
         write_package_config(dir.path(), &changed).unwrap();
-        assert_eq!(
-            read(&path).unwrap()["generator"],
-            "flux",
-            "a pub-written config must be replaced"
+        assert_eq!(read(&path).unwrap()["generator"], "flux", "a pub-written config must be replaced");
+    }
+
+    fn write_graph_project(root: &Path, app_spec: &str) -> PathBuf {
+        let app = root.join("app");
+        let dep = root.join("dep");
+        std::fs::create_dir_all(app.join(".dart_tool")).unwrap();
+        std::fs::create_dir_all(&dep).unwrap();
+        std::fs::write(app.join("pubspec.yaml"), app_spec).unwrap();
+        std::fs::write(
+            dep.join("pubspec.yaml"),
+            "name: dep\nversion: 1.0.0\nenvironment:\n  sdk: ^3.0.0\n",
+        )
+        .unwrap();
+        let locations = [
+            ("dep", file_uri(&dep).unwrap()),
+            ("app", ROOT_URI.into()),
+        ]
+        .map(|(name, root_uri)| {
+            serde_json::json!({"name":name, "rootUri":root_uri, "packageUri":"lib/", "languageVersion":"3.4"})
+        });
+        std::fs::write(
+            app.join(".dart_tool/package_config.json"),
+            serde_json::json!({"configVersion":2, "packages":locations}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            app.join(".dart_tool/package_graph.json"),
+            serde_json::json!({
+                "roots":["app"], "configVersion":1,
+                "packages":[
+                    {"name":"dep", "version":"1.0.0", "dependencies":[]},
+                    {"name":"app", "version":"1.0.0", "dependencies":["dep"]}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        app
+    }
+
+    #[test]
+    fn admits_explicitly_null_dependency_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = write_graph_project(
+            dir.path(),
+            "name: app\nversion: 1.0.0\nenvironment:\n  sdk: ^3.0.0\ndependencies:\n  dep: {path: ../dep}\ndev_dependencies:\ndependency_overrides:\n",
+        );
+        std::fs::write(
+            dir.path().join("app/pubspec_overrides.yaml"),
+            "dependency_overrides: null\n",
+        )
+        .unwrap();
+        test_package_roots(&app)
+            .context("admitting a graph with null dependency sections")
+            .unwrap();
+    }
+
+    #[test]
+    fn rejects_invalid_reachable_package_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        std::fs::create_dir_all(app.join(".dart_tool")).unwrap();
+        std::fs::create_dir_all(dir.path().join("evil")).unwrap();
+        std::fs::write(
+            app.join("pubspec.yaml"),
+            "name: app\nversion: 1.0.0\nenvironment:\n  sdk: ^3.0.0\ndependencies:\n  ../evil: {path: ../evil}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("evil/pubspec.yaml"),
+            "name: ../evil\nversion: 1.0.0\nenvironment:\n  sdk: ^3.0.0\n",
+        )
+        .unwrap();
+        let locations = [
+            ("../evil", file_uri(&dir.path().join("evil")).unwrap()),
+            ("app", ROOT_URI.into()),
+        ]
+        .map(|(name, root_uri)| {
+            serde_json::json!({"name":name, "rootUri":root_uri, "packageUri":"lib/", "languageVersion":"3.4"})
+        });
+        std::fs::write(
+            app.join(".dart_tool/package_config.json"),
+            serde_json::json!({"configVersion":2, "packages":locations}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            app.join(".dart_tool/package_graph.json"),
+            serde_json::json!({
+                "roots":["app"], "configVersion":1,
+                "packages":[
+                    {"name":"../evil", "version":"1.0.0", "dependencies":[]},
+                    {"name":"app", "version":"1.0.0", "dependencies":["../evil"]}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let error = match test_package_roots(&app) {
+            Ok(_) => panic!("a traversal-shaped package name was admitted"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("invalid package name"),
+            "{error:#}"
         );
     }
 }

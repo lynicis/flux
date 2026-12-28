@@ -8,6 +8,38 @@ use std::time::Duration;
 
 fn main() {
     let args: Vec<_> = env::args().collect();
+    #[cfg(windows)]
+    if args.get(1).is_some_and(|arg| arg == "--delegated-job") {
+        std::process::Command::new(env::current_exe().unwrap())
+            .args(["--delegated-descendant", &args[2]])
+            .spawn()
+            .unwrap();
+        hold_connection(&args[2], b'W');
+        return;
+    }
+    #[cfg(windows)]
+    if args
+        .get(1)
+        .is_some_and(|arg| arg == "--delegated-descendant")
+    {
+        #[link(name = "Kernel32")]
+        unsafe extern "system" {
+            fn SetConsoleCtrlHandler(
+                handler: Option<extern "system" fn(u32) -> i32>,
+                add: i32,
+            ) -> i32;
+        }
+        extern "system" fn ignore_interrupt(_: u32) -> i32 {
+            1
+        }
+        // SAFETY: the handler has the expected signature and is process-static.
+        assert_ne!(
+            unsafe { SetConsoleCtrlHandler(Some(ignore_interrupt), 1) },
+            0
+        );
+        hold_connection(&args[2], b'D');
+        return;
+    }
     if args.get(1).is_some_and(|arg| arg == "--job-descendant") {
         hold_connection(&args[2], b'D');
         return;
@@ -329,6 +361,10 @@ fn hook_dart(args: &[String]) {
     } else {
         fs::read_to_string(&external).unwrap()
     };
+    if mode == "pause-after-read" {
+        let address = fs::read_to_string(controls.join("hook-barrier")).unwrap();
+        hold_connection(&address, b'H');
+    }
     let mut contents = format!(
         "{}:{}:{}",
         external_value,
@@ -340,6 +376,7 @@ fn hook_dart(args: &[String]) {
         }
     );
     let wire = fs::read_to_string(input).unwrap();
+    fs::write(controls.join("hook-wire"), &wire).unwrap();
     for value in ["old-define", "new-define"] {
         if wire.contains(&format!(r#""marker":"{value}""#)) {
             contents.push(':');
@@ -523,6 +560,17 @@ fn compile(args: &[String], probe: bool, mode: &str) {
             .unwrap();
     }
     println!("result fake\nfake\n+file:{entry}");
+    if !probe && mode != "incomplete-dependencies" {
+        let source = fs::read_to_string(bootstrap_path(entry)).unwrap();
+        for line in source.lines() {
+            if let Some((uri, _)) = line
+                .strip_prefix("import \"file:")
+                .and_then(|line| line.split_once('"'))
+            {
+                println!("+file:{uri}");
+            }
+        }
+    }
     if !probe && let Ok(uri) = env::var("FAKE_SDK_DEPENDENCY") {
         println!("+{uri}\n+package:removed/missing.dart\n-package:removed/missing.dart");
     }
@@ -579,6 +627,15 @@ fn compile(args: &[String], probe: bool, mode: &str) {
             .unwrap()
             .write_all(b"suite-recompile\n")
             .unwrap();
+        if fs::read_to_string(bootstrap_path(changed.strip_prefix("file:").unwrap()))
+            .is_ok_and(|text| text == "fixture diagnostic")
+        {
+            println!(
+                "result fake2\nlib/broken.dart:1:1: Error: fixture resident diagnostic\nfake2\nfake2 {kernel} 1"
+            );
+            io::stdout().flush().unwrap();
+            return;
+        }
         fs::write(kernel, magic).unwrap();
         println!("result fake2\nfake2");
         if let Some(next) = next_dependency.take() {

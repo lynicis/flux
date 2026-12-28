@@ -103,12 +103,18 @@ impl Hooks {
         }
         let tool = root.join(".dart_tool");
         let environment = hook_environment();
-        let scope = Sha256::digest(serde_json::to_vec(&(&sdk.root, tester_config(None)))?);
+        let pubspec = root.join("pubspec.yaml");
+        let pubspec_bytes = fs::read(&pubspec)?;
+        let types = tester_asset_types(sdk, &pubspec_bytes)?;
+        if types.is_empty() {
+            // Stock Flutter fails the build when reachable packages declare build hooks.
+            bail!("build hooks are present, but no build hook asset types are enabled");
+        }
+        let scope = Sha256::digest(serde_json::to_vec(&(&sdk.root, &types))?);
         let stage = tool
             .join("flux_test/bundles/hooks")
             .join(format!("{scope:x}"));
         let _writer = cache::writer(&stage)?;
-        let pubspec = root.join("pubspec.yaml");
         let package_config = tool.join("package_config.json");
         let graph_path = tool.join("package_graph.json");
         admitted.check_metadata(&tool)?;
@@ -127,8 +133,7 @@ impl Hooks {
         };
         let sdk_digest = inputs::dart_identity(sdk)?;
         let tools = toolchain::discover(root, &stage)?;
-        let config = tester_config(tools.compiler.as_ref());
-        let pubspec_bytes = fs::read(&pubspec)?;
+        let config = tester_config(&types, tools.compiler.as_ref());
         let before = basis(
             sdk_digest,
             Sha256::digest(&pubspec_bytes).into(),
@@ -144,7 +149,7 @@ impl Hooks {
             && let Some((dir, manifest)) = &previous
             && manifest.basis == before
             && inputs::matches(&manifest.inputs)
-            && let Ok((data, native)) = cached_assets(dir, &plan, &manifest.outputs)
+            && let Ok((data, native)) = cached_assets(dir, &plan, &manifest.outputs, &types)
             && let Ok(pin) = cache::Pin::acquire(&stage, dir)
         {
             process::check(None)?;
@@ -244,7 +249,7 @@ impl Hooks {
             })
             .with_context(|| format!("running build hook for {}", hook.name))?;
             let result = read_output(&output, hook.name)?;
-            validate_output(hook.name, &result, &mut data, &mut outputs)
+            validate_output(hook.name, &result, &mut data, &mut outputs, &types)
                 .with_context(|| format!("validating build hook output for {}", hook.name))?;
             inputs::observe(&mut outputs, output)?;
             for path in result.dependencies {
@@ -271,11 +276,12 @@ impl Hooks {
         admitted.check_metadata(&tool)?;
         validate_destinations(&data, &native)?;
         let finished_tools = toolchain::discover(root, &stage)?;
+        let finished_pubspec = fs::read(&pubspec)?;
         let stable = before
             == basis(
                 inputs::dart_identity(sdk)?,
-                cache::hash_file(&pubspec)?,
-                &tester_config(finished_tools.compiler.as_ref()),
+                Sha256::digest(&finished_pubspec).into(),
+                &tester_config(&tester_asset_types(sdk, &finished_pubspec)?, finished_tools.compiler.as_ref()),
                 &finished_tools,
             )?
             && inputs::matches(&observed)
@@ -296,10 +302,12 @@ impl Hooks {
                 .all(|(path, digest)| match known_inputs.get(path) {
                     Some(previous) => previous.as_ref() == Some(digest),
                     None => {
-                        fs::metadata(path)
-                            .and_then(|meta| meta.modified())
-                            .is_ok_and(|time| time <= started)
-                            || digest.is_none()
+                        digest.is_some() && path.canonicalize().is_ok_and(|canonical| {
+                            let mut route = BTreeSet::new();
+                            source_paths::record_route(path, &canonical, &mut route).is_ok()
+                                && route.iter().map(PathBuf::as_path).chain([path.as_path(), &canonical])
+                                    .all(|path| source_paths::changed_at(path).is_ok_and(|changed| changed < started))
+                        })
                     }
                 });
         ensure!(
@@ -445,7 +453,64 @@ pub(super) fn tester_arch() -> &'static str {
     }
 }
 
-fn tester_config(compiler: Option<&Value>) -> Value {
+fn tester_asset_types(sdk: &SdkArtifacts, pubspec: &[u8]) -> Result<Vec<&'static str>> {
+    let manifest: serde_norway::Value = serde_norway::from_slice(pubspec)?;
+    let local = &manifest["flutter"]["config"];
+    ensure!(
+        local.is_null() || local.is_mapping(),
+        "expected a Flutter config map"
+    );
+    let home = PathBuf::from(
+        std::env::var_os(if cfg!(windows) { "APPDATA" } else { "HOME" })
+            .unwrap_or_else(|| ".".into()),
+    );
+    let legacy = home.join(".flutter_settings");
+    let settings = if cfg!(windows) || legacy.is_file() {
+        legacy
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map_or_else(|| home.join(".config/flutter"), PathBuf::from)
+            .join("settings")
+    };
+    let global: Value = match fs::read(settings) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
+        Err(error) => return Err(error.into()),
+    };
+    let enabled = |key: &str, env, default| -> Result<bool> {
+        if !local[key].is_null() {
+            return local[key]
+                .as_bool()
+                .context("Flutter project feature must be a boolean");
+        }
+        if !global[key].is_null() {
+            return global[key]
+                .as_bool()
+                .context("Flutter global feature must be a boolean");
+        }
+        Ok(std::env::var_os(env).map_or(default, |value| value.eq_ignore_ascii_case("true")))
+    };
+    let version: Value = serde_json::from_slice(&fs::read(&sdk.versions[0])?)?;
+    let channel = version["channel"]
+        .as_str()
+        .context("missing Flutter SDK channel")?;
+    // Dart data assets are experimental on the supported Flutter tool protocol.
+    let mut types = Vec::with_capacity(2);
+    if enabled("enable-native-assets", "FLUTTER_NATIVE_ASSETS", true)? {
+        types.push(CODE);
+    }
+    if !matches!(channel, "stable" | "beta")
+        && enabled("enable-dart-data-assets", "FLUTTER_DART_DATA_ASSETS", false)?
+    {
+        types.push(DATA);
+    }
+    Ok(types)
+}
+
+fn tester_config(types: &[&str], compiler: Option<&Value>) -> Value {
+    if !types.contains(&CODE) {
+        return json!({"build_asset_types": types, "linking_enabled": false});
+    }
     let os = std::env::consts::OS;
     let arch = tester_arch();
     let mut code =
@@ -456,7 +521,7 @@ fn tester_config(compiler: Option<&Value>) -> Value {
     if let Some(compiler) = compiler {
         code["c_compiler"] = compiler.clone();
     }
-    json!({"build_asset_types": [CODE, DATA], "linking_enabled": false, "extensions": { "code_assets": code }})
+    json!({"build_asset_types": types, "linking_enabled": false, "extensions": { "code_assets": code }})
 }
 
 fn hook_environment() -> BTreeMap<OsString, OsString> {
@@ -620,6 +685,7 @@ fn cached_assets(
     dir: &Path,
     plan: &[Plan<'_>],
     expected: &inputs::Fingerprints,
+    types: &[&str],
 ) -> Result<(Vec<HookData>, Vec<Code>)> {
     let mut data = Vec::new();
     let mut native = Vec::new();
@@ -628,7 +694,7 @@ fn cached_assets(
         process::check(None)?;
         let path = dir.join(hook.name).join("output.json");
         let output = read_output(&path, hook.name)?;
-        validate_output(hook.name, &output, &mut data, &mut outputs)?;
+        validate_output(hook.name, &output, &mut data, &mut outputs, types)?;
         native.extend(code_assets(output.assets, &outputs));
         inputs::observe(&mut outputs, path)?;
     }
@@ -699,6 +765,7 @@ fn validate_output(
     result: &Output,
     data: &mut Vec<HookData>,
     outputs: &mut inputs::Fingerprints,
+    types: &[&str],
 ) -> Result<()> {
     ensure!(
         matches!(result.status.as_deref(), None | Some("success")),
@@ -718,6 +785,10 @@ fn validate_output(
             }
             match asset.kind.as_str() {
                 DATA => {
+                    ensure!(
+                        types.contains(&DATA),
+                        "hook data assets require enabled dart data assets"
+                    );
                     let name = asset.field("name").context("data asset has no name")?;
                     let key = hook_data_key(package, name)?;
                     ensure!(
@@ -732,6 +803,10 @@ fn validate_output(
                     }
                 }
                 CODE => {
+                    ensure!(
+                        types.contains(&CODE),
+                        "hook code assets require enabled native assets"
+                    );
                     let id = asset.field("id").context("code asset has no ID")?;
                     ensure!(
                         code_ids.insert((routed, id)),
