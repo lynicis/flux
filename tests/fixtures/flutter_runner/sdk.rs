@@ -1,4 +1,4 @@
-//! Process double for the SDK's frontend_server and flutter_tester executables.
+//! Process double for frontend_server, flutter_tester and impellerc.
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -12,10 +12,8 @@ fn main() {
         hold_connection(&args[2], b'D');
         return;
     }
-    if args.get(1).is_some_and(|arg| arg == "compile")
-        || args.iter().any(|arg| arg.starts_with("--config="))
-    {
-        hook_dart(&args);
+    if args.iter().any(|arg| arg == "--iplr") {
+        compile_shader(&args);
         return;
     }
     let mode = env::var("FAKE_SDK_MODE").unwrap_or_default();
@@ -141,140 +139,110 @@ fn main() {
     }
 }
 
-fn hook_dart(args: &[String]) {
-    let parameter = |prefix: &str| {
+fn compile_shader(args: &[String]) {
+    assert!(args.iter().any(|arg| arg == "--runtime-stage-vulkan"));
+    assert!(args.iter().any(|arg| arg == "--input-type=frag"));
+    let option = |prefix: &str| {
         args.iter()
-            .find_map(|argument| argument.strip_prefix(prefix))
+            .find_map(|arg| arg.strip_prefix(prefix))
             .unwrap()
     };
-    let cwd = env::current_dir().unwrap();
-    if args[1] == "compile" {
-        assert_eq!(args[2], "kernel");
-        if env::var_os("FAKE_SDK_HOOK_TOOLS_UNSUPPORTED").is_some() {
-            eprintln!("unsupported fixture Dart kernel option");
-            std::process::exit(64);
-        }
-        assert!(Path::new(parameter("--packages=")).is_file());
-        assert!(Path::new(args.last().unwrap()).is_file());
-        let escape = |path: &str| path.replace('\\', "\\\\").replace(' ', "\\ ");
-        let kernel = parameter("--output=");
-        let source = args.last().unwrap();
-        let is_probe = Path::new(source).file_name().unwrap() == "hook_probe.dart";
-        let dep = if is_probe {
-            fs::write(kernel, b"hook probe kernel").unwrap();
-            String::new()
+    let src = Path::new(option("--input="));
+    let includes: Vec<_> = args
+        .iter()
+        .filter_map(|arg| arg.strip_prefix("--include="))
+        .map(Path::new)
+        .collect();
+    assert_eq!(includes[0], src.parent().unwrap());
+    assert!(includes[1].ends_with("shader_lib"));
+    assert_eq!(includes.len(), 2);
+
+    let sksl = args.iter().any(|arg| arg == "--sksl");
+    let probe = !Path::new("pubspec.yaml").exists();
+    let phase = if probe {
+        assert_eq!(
+            src.parent().unwrap().canonicalize().unwrap(),
+            env::current_dir().unwrap().canonicalize().unwrap()
+        );
+        if sksl {
+            "shader-probe"
         } else {
-            let imported = cwd.parent().unwrap().join("imported path.dart");
-            let bytes = fs::read(&imported).unwrap_or_else(|error| {
-                eprintln!("fixture Dart import could not be read: {error}");
-                std::process::exit(1);
-            });
-            fs::write(kernel, bytes).unwrap();
-            if let Ok(address) = fs::read_to_string(cwd.join(".dart_tool/hook-compile-barrier")) {
-                hold_connection(&address, b'K');
-            }
-            format!(" {}", escape(imported.to_str().unwrap()))
-        };
-        fs::write(
-            parameter("--depfile="),
-            format!("{}: {}{dep}\n", escape(kernel), escape(source)),
-        )
-        .unwrap();
-        return;
-    }
-    assert!(Path::new(parameter("--packages=")).is_file());
-    assert!(Path::new(&args[2]).is_file());
-    let input = Path::new(parameter("--config="));
-    if input.file_name().unwrap() == "hook-probe-result" {
-        fs::write(input, "hooks protocol ok").unwrap();
-        return;
-    }
-    let controls = cwd.join(".dart_tool");
+            "shader-probe-vulkan"
+        }
+    } else if sksl {
+        "shader-sksl"
+    } else {
+        "shader-vulkan"
+    };
     OpenOptions::new()
         .create(true)
         .append(true)
-        .open(controls.join("hook-entries"))
+        .open(env::var_os("FAKE_SDK_RECORD").unwrap())
         .unwrap()
-        .write_all(b"build\n")
+        .write_all(format!("{phase}\n").as_bytes())
         .unwrap();
-    let mode = fs::read_to_string(controls.join("hook-mode")).unwrap_or_default();
-    if mode.starts_with("hold") {
-        let address = fs::read_to_string(controls.join("hook-barrier")).unwrap();
-        hold_connection(&address, b'H');
+    let mode = env::var("FAKE_SHADER_MODE").unwrap_or_default();
+    if probe && mode == "stall-probe" {
+        std::thread::sleep(Duration::from_secs(8));
     }
-    if matches!(mode.as_str(), "fail" | "hold-fail") {
-        eprintln!("fixture hook failed");
-        std::process::exit(1);
+    if mode == "reject-iplr" {
+        eprintln!("Unknown flag: --iplr");
+        std::process::exit(2);
     }
-    if mode == "native" {
-        fs::write(
-            input.with_file_name("output.json"),
-            r#"{"timestamp":"2026-01-01 00:00:00.000","status":"success","assets":[{"type":"code_assets/code","encoding":{"id":"package:example/symbols","link_mode":{"type":"dynamic_loading_process"}}}]}"#,
-        )
-        .unwrap();
+    let output = option("--sl=");
+    if mode == "bad-iplr" {
+        fs::write(output, "uncompiled GLSL").unwrap();
         return;
     }
-    let external = cwd.parent().unwrap().join("external input");
-    let external_value = if mode == "ignore-external" {
-        "not used".to_owned()
-    } else {
-        fs::read_to_string(&external).unwrap()
-    };
-    let mut contents = format!(
-        "{}:{}:{}",
-        external_value,
-        fs::read_to_string(&args[2]).unwrap(),
-        if cwd.join("src/new.c").is_file() {
-            "new C"
+    if !probe
+        && let Ok(address) = env::var("FAKE_SHADER_BARRIER")
+    {
+        hold_connection(&address, b'S');
+    }
+    fs::write(option("--spirv="), "compiler sidecar").unwrap();
+    let source = shader_source(fs::read_to_string(src).unwrap(), &includes);
+    if source.starts_with("#error") {
+        eprintln!("invalid project shader");
+        std::process::exit(3);
+    }
+    if sksl && (mode == "retry" || !probe && mode == "fail") {
+        fs::write(output, "partial shader").unwrap();
+        if probe {
+            eprintln!("probe SkSL error");
         } else {
-            "base"
+            eprintln!("first SkSL error");
         }
-    );
-    let wire = fs::read_to_string(input).unwrap();
-    for value in ["old-define", "new-define"] {
-        if wire.contains(&format!(r#""marker":"{value}""#)) {
-            contents.push(':');
-            contents.push_str(value);
-        }
+        std::process::exit(2);
     }
-    if let Ok(tool) = fs::read_to_string(controls.join("expected-tool")) {
-        assert!(
-            wire.contains("\"c_compiler\":") && wire.contains(&tool),
-            "{wire}"
-        );
-        contents.push(':');
-        contents.push_str(&fs::read_to_string(tool).unwrap());
+    if !probe && mode == "fail" {
+        eprintln!("second Vulkan error");
+        std::process::exit(3);
     }
-    let result = input.parent().unwrap();
-    let file = result.join("shared/generated.txt");
-    fs::write(&file, contents).unwrap();
-    let quote = |path: &Path| {
-        path.to_str()
-            .unwrap()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-    };
-    if let Ok(output) = fs::read_to_string(controls.join("hook-output")) {
-        fs::write(
-            result.join("output.json"),
-            output.replace("$DATA", &quote(&file)),
-        )
-        .unwrap();
-        return;
-    }
-    let dependencies = if mode == "ignore-external" {
-        String::new()
+    let mut bytes = b"\x08\0\0\0IPLR".to_vec();
+    bytes.extend(if sksl {
+        b"sksl ".as_slice()
     } else {
-        format!(r#""{}""#, quote(&external))
-    };
-    fs::write(
-        result.join("output.json"),
-        format!(
-            r#"{{"timestamp":"2026-01-01 00:00:00.000","status":"success","assets":[{{"type":"data_assets/data","encoding":{{"package":"example","name":"generated.txt","file":"{}"}}}}],"dependencies":[{dependencies}]}}"#,
-            quote(&file),
-        ),
-    )
-    .unwrap();
+        b"vulkan "
+    });
+    bytes.extend(source.bytes());
+    fs::write(output, bytes).unwrap();
+}
+
+fn shader_source(source: String, includes: &[&Path]) -> String {
+    if let Some(name) = source
+        .strip_prefix("#include <")
+        .and_then(|rest| rest.split_once('>'))
+        .map(|(name, _)| name)
+    {
+        let dependency = std::iter::once(Path::new("."))
+            .chain(includes.iter().copied())
+            .filter_map(|directory| fs::read_to_string(directory.join(name)).ok())
+            .find(|text| !text.is_empty())
+            .unwrap();
+        shader_source(dependency, includes)
+    } else {
+        source
+    }
 }
 
 fn wait_for(path: &Path) {

@@ -1,4 +1,5 @@
-pub(super) mod cache;
+mod cache;
+mod shader;
 
 use super::{SdkArtifacts, hooks, process};
 use crate::package_config::{GraphPackage, PackageGraph, TestPackages};
@@ -11,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, Metadata};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::{borrow::Cow, cmp::Ordering};
 use url::Url;
 
@@ -36,11 +38,12 @@ pub(super) struct Bundle {
     pub(super) assets: PathBuf,
     pub(super) font_config: PathBuf,
     _pin: Option<cache::Pin>,
+    _private: Option<tempfile::TempDir>,
 }
 
 impl Bundle {
     pub(super) fn probe(dir: &Path, sdk: &SdkArtifacts) -> Result<Self> {
-        let outputs = Inventory::default().outputs(sdk)?;
+        let outputs = Inventory::default().outputs(sdk, None)?;
         for (key, output) in outputs {
             let path = dir.join(key);
             fs::create_dir_all(path.parent().context("asset output has no parent")?)?;
@@ -50,6 +53,7 @@ impl Bundle {
             assets: dir.join("bundle"),
             font_config: dir.join("fonts.conf"),
             _pin: None,
+            _private: None,
         })
     }
 
@@ -65,12 +69,10 @@ impl Bundle {
         let scope = format!("{:x}", Sha256::digest(scope));
         let cache = root.join(".dart_tool/flux_test/bundles/assets").join(scope);
         cache::prepare(&cache, refresh, verbose, || {
-            let mut inventory = Inventory::discover(root, sdk, &packages.roots, flavor)?;
-            let hooks = hooks::Hooks::prepare(root, sdk, packages, refresh, verbose)?;
-            hooks.require_no_native_installation()?;
-            inventory.add_hook_data(&hooks.data)?;
-            // The cache writer will copy the sources before this hook workspace is released.
-            inventory.outputs(sdk).map(|outputs| (outputs, hooks))
+            let inventory = Inventory::discover(root, sdk, closure, flavor)?;
+            // Shader tool incompatibility must be known before any build hook can run.
+            let compiler = inventory.admit_shaders(root, sdk, refresh, verbose)?;
+            inventory.outputs(sdk, compiler)
         })
     }
 }
@@ -79,6 +81,7 @@ enum Output {
     File(PathBuf),
     Bytes(Vec<u8>),
     Notices(String),
+    Shader(shader::Shader),
 }
 
 impl Output {
@@ -89,6 +92,7 @@ impl Output {
                     .with_context(|| format!("copying asset {}", source.display()))?;
             }
             Self::Bytes(bytes) => fs::write(path, bytes)?,
+            Self::Shader(shader) => shader.compile(path)?,
             Self::Notices(text) => {
                 let mut compressed = GzEncoder::new(fs::File::create(path)?, Compression::best());
                 for chunk in text.as_bytes().chunks(64 * 1024) {
@@ -284,12 +288,17 @@ impl Inventory {
         {
             return Err(Unsupported("effective asset transformers require Flutter").into());
         }
-        if inventory
-            .files
-            .values()
-            .any(|entry| entry.kind == Kind::Shader)
-        {
-            return Err(Unsupported("declared shader compilation requires Flutter").into());
+        for (directory, file) in [
+            ("material/shaders", "ink_sparkle.frag"),
+            ("widgets/shaders", "stretch_effect.frag"),
+        ] {
+            let key = format!("shaders/{file}");
+            let directory = sdk.root.join("packages/flutter/lib/src").join(directory);
+            if !inventory.files.contains_key(&key)
+                && metadata(&directory)?.is_some_and(|meta| meta.is_dir())
+            {
+                inventory.add_entry(key, &directory.join(file), Kind::Shader, false);
+            }
         }
         if inventory.material && !inventory.files.contains_key(MATERIAL) {
             let font = sdk
@@ -555,25 +564,40 @@ impl Inventory {
         }
     }
 
-    fn add_hook_data(&mut self, data: &[hooks::HookData]) -> Result<()> {
-        for asset in data {
-            let key = &asset.key;
-            ensure!(
-                !self.files.contains_key(key) && !self.variants.contains_key(key),
-                "hook data asset {key:?} conflicts with a pubspec asset"
-            );
-            self.add_entry(key.clone(), &asset.file, Kind::Regular, false);
-            self.variants.insert(key.clone(), vec![key.clone()]);
-        }
-        Ok(())
+    fn admit_shaders(
+        &self,
+        root: &Path,
+        sdk: &SdkArtifacts,
+        refresh: bool,
+        verbose: bool,
+    ) -> Result<Option<Rc<shader::Compiler>>> {
+        self.files
+            .values()
+            .any(|entry| entry.kind == Kind::Shader)
+            .then(|| {
+                shader::Compiler::admit(root, sdk, refresh, verbose)
+                    .context(Unsupported("SDK shader capability probe failed"))
+                    .map(Rc::new)
+            })
+            .transpose()
     }
 
-    fn outputs(self, sdk: &SdkArtifacts) -> Result<BTreeMap<String, Output>> {
-        let mut outputs: BTreeMap<_, _> = self
-            .files
-            .into_iter()
-            .map(|(key, entry)| (format!("bundle/{key}"), Output::File(entry.path)))
-            .collect();
+    fn outputs(
+        self,
+        sdk: &SdkArtifacts,
+        compiler: Option<Rc<shader::Compiler>>,
+    ) -> Result<BTreeMap<String, Output>> {
+        let mut outputs = BTreeMap::new();
+        for (key, entry) in self.files {
+            let output = match entry.kind {
+                Kind::Shader => Output::Shader(shader::Shader::new(
+                    Rc::clone(compiler.as_ref().context("missing shader compiler")?),
+                    entry.path,
+                )),
+                Kind::Regular | Kind::Font => Output::File(entry.path),
+            };
+            outputs.insert(format!("bundle/{key}"), output);
+        }
         let font_dir = sdk.root.join("bin/cache/artifacts");
         let font_dir = font_dir
             .to_str()

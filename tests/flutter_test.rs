@@ -771,6 +771,165 @@ void main() {
     );
 }
 
+const SHADER_SOURCE: &str = "#version 460 core\n\
+    #include <flutter/runtime_effect.glsl>\n\
+    out vec4 fragColor;\n\
+    void main() { fragColor = vec4(0.25, 0.5, 0.75, 1.0); }\n";
+
+#[test]
+#[ignore = "requires the installed Flutter SDK and populated pub cache; build with FLUX_DEV_FLUTTER_RUNNER=1"]
+fn direct_live_shaders_match_flutter_at_framework_project_and_package_keys() {
+    let (dir, sdk) = direct_live_project();
+    let root = dir.path();
+    let stock = root.join("stock-shaders");
+    let direct = root.join("direct-shaders");
+    let package = root.join("shader_package");
+    fs::create_dir_all(package.join("lib/shaders")).unwrap();
+    fs::create_dir_all(root.join("shaders/includes")).unwrap();
+    fs::write(
+        package.join("pubspec.yaml"),
+        "name: shader_package\nenvironment:\n  sdk: '>=3.4.0 <4.0.0'\n\
+         flutter:\n  shaders: [packages/shader_package/shaders/color.frag]\n",
+    )
+    .unwrap();
+    fs::write(
+        package.join("lib/shaders/color.frag"),
+        SHADER_SOURCE.replace("0.25", "0.75"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("shaders/color.frag"),
+        SHADER_SOURCE
+            .replace("out vec4", "#include \"shared.glsl\"\nout vec4")
+            .replace("0.25", "COLOR"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("shaders/shared.glsl"),
+        "#include <includes/color.glsl>\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("shaders/includes/color.glsl"),
+        "#define COLOR 0.25\n",
+    )
+    .unwrap();
+    let manifest = root.join("pubspec.yaml");
+    let source = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        manifest,
+        source
+            .replace(
+                "dev_dependencies:\n",
+                "dev_dependencies:\n  shader_package:\n    path: shader_package\n",
+            )
+            .replace(
+                "flutter: {}\n",
+                "flutter:\n  shaders: [shaders/color.frag]\n",
+            ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/widget_test.dart"),
+        r#"
+import 'dart:io';
+import 'dart:ui' as ui;
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  test('framework, project and package shaders are loadable', () async {
+    final keys = [
+      'shaders/ink_sparkle.frag',
+      'shaders/stretch_effect.frag',
+      'shaders/color.frag',
+      'packages/shader_package/shaders/color.frag',
+    ];
+    expect((await AssetManifest.loadFromAssetBundle(rootBundle)).listAssets(),
+        unorderedEquals(keys.skip(2)));
+    final destination = Directory(Platform.environment['SHADER_CAPTURE']!)
+      ..createSync();
+    for (final (index, key) in keys.indexed) {
+      final data = await rootBundle.load(key);
+      await ui.FragmentProgram.fromAsset(key);
+      File('${destination.path}/$index').writeAsBytesSync(
+          data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes));
+    }
+  });
+}
+"#,
+    )
+    .unwrap();
+
+    let flutter = sdk.join(if cfg!(windows) {
+        "bin/flutter.bat"
+    } else {
+        "bin/flutter"
+    });
+    let setup = Command::new(&flutter)
+        .current_dir(root)
+        .args(["pub", "get", "--offline"])
+        .output()
+        .unwrap();
+    assert!(setup.status.success(), "{setup:?}");
+    let run_direct = || {
+        direct_live_command(root, &sdk)
+            .env("SHADER_CAPTURE", &direct)
+            .output()
+            .unwrap()
+    };
+    let run = run_direct();
+    assert!(run.status.success(), "{run:?}");
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains("direct Flutter execution"),
+        "{run:?}"
+    );
+    assert!(!root.join("build/unit_test_assets").exists());
+    let run_stock = || {
+        let reference = Command::new(&flutter)
+            .current_dir(root)
+            .args(["test", "--no-pub", "test/widget_test.dart"])
+            .env("SHADER_CAPTURE", &stock)
+            .output()
+            .unwrap();
+        assert!(reference.status.success(), "{reference:?}");
+    };
+    run_stock();
+    for index in ["0", "1", "2", "3"] {
+        let bytes = fs::read(direct.join(index)).unwrap();
+        assert_eq!(bytes.get(4..8), Some(b"IPLR".as_slice()));
+        assert!(
+            bytes == fs::read(stock.join(index)).unwrap(),
+            "shader {index}"
+        );
+    }
+    let original = fs::read(direct.join("2")).unwrap();
+    let warm = run_direct();
+    assert!(warm.status.success(), "{warm:?}");
+    assert!(
+        String::from_utf8_lossy(&warm.stderr).contains("Flutter Test Bundle cache hit"),
+        "{warm:?}"
+    );
+
+    fs::create_dir(root.join("includes")).unwrap();
+    fs::write(root.join("includes/color.glsl"), "#define COLOR 0.50\n").unwrap();
+    let shadowed = run_direct();
+    assert!(shadowed.status.success(), "{shadowed:?}");
+    // Flutter's incremental test bundle does not watch transitive shader includes.
+    fs::remove_dir_all(root.join("build/unit_test_assets")).unwrap();
+    run_stock();
+    let updated = fs::read(direct.join("2")).unwrap();
+    assert!(
+        updated != original,
+        "the project include did not shadow its counterpart"
+    );
+    assert!(
+        updated == fs::read(stock.join("2")).unwrap(),
+        "shadowed shader differs from Flutter"
+    );
+}
+
 fn direct_live_project() -> (tempfile::TempDir, std::path::PathBuf) {
     direct_live_project_in(&std::env::temp_dir())
 }
@@ -955,9 +1114,374 @@ impl DirectSdk {
         command
     }
 
+    fn shader_compiler(&self) -> std::path::PathBuf {
+        let host = self.icu.parent().unwrap();
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let compiler = host.join(format!("impellerc{suffix}"));
+        fs::copy(host.join(format!("flutter_tester{suffix}")), &compiler).unwrap();
+        fs::create_dir(host.join("shader_lib")).unwrap();
+        compiler
+    }
+
     fn launches(&self) -> String {
         fs::read_to_string(&self.record).unwrap_or_default()
     }
+}
+
+#[test]
+fn direct_shaders_delegate_for_tool_incompatibility_but_not_invalid_source() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = DirectSdk::new();
+    let compiler = sdk.shader_compiler();
+    fs::write(
+        sdk.root.join("pubspec.yaml"),
+        "name: example\ndev_dependencies:\n  flutter_test:\n    sdk: flutter\n\
+         flutter:\n  shaders: [color.frag]\n",
+    )
+    .unwrap();
+    let shader = sdk.root.join("color.frag");
+    fs::write(&shader, "valid project shader").unwrap();
+
+    let run = |mode| {
+        sdk.command()
+            .env("FAKE_SHADER_MODE", mode)
+            .env("FAKE_SDK_BUNDLE_CAPTURE", sdk.root.join("bundle-capture"))
+            .output()
+            .unwrap()
+    };
+    for mode in ["reject-iplr", "bad-iplr", "stall-probe"] {
+        let output = run(mode);
+        assert_eq!(output.status.code(), Some(7), "{output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .collect::<Vec<_>>(),
+            ["test", "--no-pub", "test/widget_test.dart"]
+        );
+    }
+    let launches = sdk.launches();
+    assert_eq!(launches.matches("shader-probe\n").count(), 3);
+    assert!(
+        !launches.contains("shader-sksl") && !launches.contains("suite-worker"),
+        "{launches}"
+    );
+
+    let good = run("");
+    assert!(good.status.success(), "{good:?}");
+    let warm = run("reject-iplr");
+    assert!(warm.status.success(), "{warm:?}");
+    assert_eq!(sdk.launches().matches("shader-probe\n").count(), 4);
+
+    fs::write(&shader, "#error invalid project shader").unwrap();
+    let invalid = run("");
+    assert_eq!(invalid.status.code(), Some(1), "{invalid:?}");
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr).contains("invalid project shader"),
+        "{invalid:?}"
+    );
+    assert_eq!(sdk.launches().matches("suite-worker\n").count(), 2);
+
+    // A still-present artifact with different bytes cannot reuse the admission result.
+    fs::write(compiler, "broken SDK binary").unwrap();
+    let broken_tool = run("");
+    assert_eq!(broken_tool.status.code(), Some(7), "{broken_tool:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_shaders_use_the_next_include_if_the_first_is_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = DirectSdk::new();
+    let compiler = sdk.shader_compiler();
+    let unreadable = sdk.root.join("color.glsl");
+    fs::write(&unreadable, "unreadable shadow").unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    // A privileged user can still open mode-000 files and cannot exercise this case.
+    if fs::File::open(&unreadable).is_ok() {
+        return;
+    }
+    fs::write(
+        compiler.with_file_name("shader_lib").join("color.glsl"),
+        "SDK color",
+    )
+    .unwrap();
+    fs::write(sdk.root.join("color.frag"), "#include <color.glsl>\n").unwrap();
+    fs::write(
+        sdk.root.join("pubspec.yaml"),
+        "name: example\ndev_dependencies:\n  flutter_test:\n    sdk: flutter\n\
+         flutter:\n  shaders: [color.frag]\n",
+    )
+    .unwrap();
+    let capture = sdk.root.join("bundle-capture");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let child = sdk
+        .command()
+        .env("FAKE_SDK_BUNDLE_CAPTURE", &capture)
+        .env(
+            "FAKE_SDK_BUNDLE_READER",
+            listener.local_addr().unwrap().to_string(),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let Some(reader) = accept_runner_barrier(&listener) else {
+        let output = child.wait_with_output().unwrap();
+        panic!("worker did not open the bundle: {output:?}");
+    };
+    let bundle = std::path::PathBuf::from(fs::read_to_string(capture).unwrap());
+    let shader = fs::read(bundle.join("color.frag"));
+    drop(reader);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(shader.unwrap(), b"\x08\0\0\0IPLRsksl SDK color");
+    assert!(!bundle.exists(), "uncertain shader inputs must not be published");
+}
+
+#[test]
+fn direct_shaders_retry_admission_and_compilation_without_sksl() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = DirectSdk::new();
+    sdk.shader_compiler();
+    fs::write(
+        sdk.root.join("pubspec.yaml"),
+        "name: example\ndev_dependencies:\n  flutter_test:\n    sdk: flutter\n\
+         flutter:\n  shaders: [color.frag]\n",
+    )
+    .unwrap();
+    fs::write(sdk.root.join("color.frag"), "shader source").unwrap();
+
+    let capture = sdk.root.join("bundle-capture");
+    let invoke = |mode: &str| {
+        sdk.command()
+            .env("FAKE_SDK_BUNDLE_CAPTURE", &capture)
+            .env("FAKE_SHADER_MODE", mode)
+            .arg("--no-cache")
+            .output()
+            .unwrap()
+    };
+    let recovered = invoke("retry");
+    assert!(recovered.status.success(), "{recovered:?}");
+    let stderr = String::from_utf8_lossy(&recovered.stderr);
+    assert!(
+        stderr.matches("warning:").count() == 1
+            && stderr.contains("first SkSL error")
+            && !stderr.contains("probe SkSL error"),
+        "{stderr}"
+    );
+    let bundle = std::path::PathBuf::from(fs::read_to_string(&capture).unwrap());
+    assert_eq!(
+        fs::read(bundle.join("color.frag")).unwrap(),
+        b"\x08\0\0\0IPLRvulkan shader source"
+    );
+    assert!(!bundle.join("color.frag.spirv").exists());
+
+    let failed = invoke("fail");
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("second Vulkan error") && !stderr.contains("warning:"),
+        "{stderr}"
+    );
+    assert_eq!(
+        sdk.launches()
+            .lines()
+            .filter(|line| matches!(*line, "shader-sksl" | "shader-vulkan" | "suite-worker"))
+            .collect::<Vec<_>>(),
+        [
+            "shader-sksl",
+            "shader-vulkan",
+            "suite-worker",
+            "shader-sksl",
+            "shader-vulkan"
+        ]
+    );
+    assert_eq!(
+        fs::read(bundle.join("color.frag")).unwrap(),
+        b"\x08\0\0\0IPLRvulkan shader source"
+    );
+}
+
+#[test]
+fn direct_shaders_reuse_only_while_transitive_includes_and_precedence_match() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = DirectSdk::new();
+    let compiler = sdk.shader_compiler();
+    let library = compiler.with_file_name("shader_lib");
+    let shader_dir = sdk.root.join("paths with spaces");
+    fs::create_dir(&shader_dir).unwrap();
+    fs::write(
+        sdk.root.join("pubspec.yaml"),
+        "name: example\ndev_dependencies:\n  flutter_test:\n    sdk: flutter\n\
+         flutter:\n  assets: [ordinary]\n  shaders:\n    - path: paths with spaces/color.frag\n    - static.frag\n",
+    )
+    .unwrap();
+    fs::write(sdk.root.join("ordinary"), "first").unwrap();
+    fs::write(sdk.root.join("static.frag"), "unrelated").unwrap();
+    fs::write(shader_dir.join("color.frag"), "#include <shared.glsl>\n").unwrap();
+    fs::write(
+        shader_dir.join("shared.glsl"),
+        "#include <transitive.glsl>\n",
+    )
+    .unwrap();
+    let original = library.join("transitive.glsl");
+    fs::write(&original, "library").unwrap();
+
+    let capture = sdk.root.join("bundle-capture");
+    let run = |args: &[&str]| {
+        let output = sdk
+            .command()
+            .env("FAKE_SDK_BUNDLE_CAPTURE", &capture)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        std::path::PathBuf::from(fs::read_to_string(&capture).unwrap())
+    };
+    let compilations = || {
+        sdk.launches()
+            .lines()
+            .filter(|line| *line == "shader-sksl")
+            .count()
+    };
+    let key = "paths%20with%20spaces/color.frag";
+    let first = run(&[]);
+    assert_eq!(
+        fs::read(first.join(key)).unwrap(),
+        b"\x08\0\0\0IPLRsksl library"
+    );
+    assert_eq!(compilations(), 2);
+    assert_eq!(run(&[]), first);
+    assert_eq!(compilations(), 2, "warm run recompiled a shader");
+
+    let mtime = fs::metadata(&original).unwrap().modified().unwrap();
+    fs::write(&original, "changed").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&original)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    let changed = run(&[]);
+    assert_eq!(
+        fs::read(changed.join(key)).unwrap(),
+        b"\x08\0\0\0IPLRsksl changed"
+    );
+    assert_eq!(compilations(), 3);
+
+    fs::write(shader_dir.join("transitive.glsl"), "parent").unwrap();
+    let shadow = run(&[]);
+    assert_eq!(
+        fs::read(shadow.join(key)).unwrap(),
+        b"\x08\0\0\0IPLRsksl parent"
+    );
+    assert_eq!(compilations(), 4);
+    fs::write(sdk.root.join("transitive.glsl"), "working directory").unwrap();
+    let shadow = run(&[]);
+    assert_eq!(
+        fs::read(shadow.join(key)).unwrap(),
+        b"\x08\0\0\0IPLRsksl working directory"
+    );
+    assert_eq!(compilations(), 5);
+
+    fs::write(sdk.root.join("ordinary"), "second").unwrap();
+    let assets_changed = run(&[]);
+    assert_eq!(
+        fs::read(assets_changed.join("ordinary")).unwrap(),
+        b"second"
+    );
+    assert_eq!(compilations(), 5);
+    fs::write(assets_changed.join(key), "corrupt").unwrap();
+    let repaired = run(&[]);
+    assert_eq!(
+        fs::read(repaired.join(key)).unwrap(),
+        b"\x08\0\0\0IPLRsksl working directory"
+    );
+    assert_eq!(compilations(), 6);
+    let refreshed = run(&["--no-cache"]);
+    assert_ne!(refreshed, repaired);
+    assert_eq!(compilations(), 8);
+}
+
+#[test]
+fn direct_shaders_reject_a_generation_if_reused_inputs_change_during_compilation() {
+    if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
+        return;
+    }
+    let sdk = DirectSdk::new();
+    sdk.shader_compiler();
+    fs::write(
+        sdk.root.join("pubspec.yaml"),
+        "name: example\ndev_dependencies:\n  flutter_test:\n    sdk: flutter\n\
+         flutter:\n  shaders: [color.frag, static.frag]\n",
+    )
+    .unwrap();
+    let color = sdk.root.join("color.frag");
+    let stable = sdk.root.join("static.frag");
+    fs::write(&color, "old color").unwrap();
+    fs::write(&stable, "old stable").unwrap();
+
+    let capture = sdk.root.join("bundle-capture");
+    let command = || {
+        let mut command = sdk.command();
+        command.env("FAKE_SDK_BUNDLE_CAPTURE", &capture);
+        command
+    };
+    let first = command().output().unwrap();
+    assert!(first.status.success(), "{first:?}");
+    let bundle = std::path::PathBuf::from(fs::read_to_string(&capture).unwrap());
+    fs::write(&color, "new color").unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let child = command()
+        .env(
+            "FAKE_SHADER_BARRIER",
+            listener.local_addr().unwrap().to_string(),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let connection = accept_runner_barrier(&listener);
+    let Some(connection) = connection else {
+        drop(listener);
+        let output = child.wait_with_output().unwrap();
+        panic!("shader compiler did not enter the process barrier: {output:?}");
+    };
+    fs::write(&stable, "new stable").unwrap();
+    drop(connection);
+    drop(listener);
+
+    let failed = child.wait_with_output().unwrap();
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    assert!(
+        String::from_utf8_lossy(&failed.stderr)
+            .contains("asset changed while building \"bundle/static.frag\""),
+        "{failed:?}"
+    );
+    assert_eq!(
+        sdk.launches()
+            .lines()
+            .filter(|line| *line == "suite-worker")
+            .count(),
+        1
+    );
+    assert_eq!(
+        fs::read(bundle.join("static.frag")).unwrap(),
+        b"\x08\0\0\0IPLRsksl old stable"
+    );
 }
 
 #[test]
