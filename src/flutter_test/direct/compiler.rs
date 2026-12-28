@@ -155,7 +155,8 @@ pub(super) fn entry_uri(bootstrap: &Path) -> Result<Url> {
     Ok(Url::parse(&crate::package_config::file_uri(bootstrap)?)?)
 }
 
-fn snapshot_argument(path: &Path) -> Result<Cow<'_, Path>> {
+// The Dart VM rejects verbatim paths in its positional snapshot or kernel argument.
+pub(super) fn snapshot_argument(path: &Path) -> Result<Cow<'_, Path>> {
     let argument = snapshot_spelling(path);
     if let Cow::Owned(converted) = &argument {
         // Normal Win32 paths can resolve differently from verbatim paths.
@@ -163,14 +164,15 @@ fn snapshot_argument(path: &Path) -> Result<Cow<'_, Path>> {
             converted
                 .canonicalize()
                 .context("resolving the Dart snapshot argument")?
-                == path.canonicalize().context("resolving the SDK snapshot")?,
-            "the Dart snapshot argument resolves to a different file than the SDK snapshot"
+                == path
+                    .canonicalize()
+                    .context("resolving the original snapshot")?,
+            "the Dart snapshot argument resolves to a different file than the original snapshot"
         );
     }
     Ok(argument)
 }
 
-// The Dart VM rejects verbatim paths in its snapshot argument before the frontend starts.
 fn snapshot_spelling(path: &Path) -> Cow<'_, Path> {
     #[cfg(windows)]
     {

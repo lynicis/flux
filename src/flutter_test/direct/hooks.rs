@@ -4,6 +4,7 @@ mod toolchain;
 use super::{
     SdkArtifacts,
     bundle::{Unsupported, cache, hook_data_key},
+    compiler,
     evidence::Evidence,
     process, source_paths,
 };
@@ -248,7 +249,7 @@ impl Hooks {
                 .env_clear()
                 .envs(&environment)
                 .arg(option("--packages=", &package_config))
-                .arg(&kernel)
+                .arg(compiler::snapshot_argument(&kernel)?.as_ref())
                 .arg(option("--config=", &input));
             run(&mut dart, &dir, deadline, |command| {
                 let child = process::Process::spawn_build_hook(command)?;
@@ -662,7 +663,7 @@ void main(List<String> args) =>
             .env_clear()
             .envs(environment)
             .arg(option("--packages=", &packages))
-            .arg(&kernel)
+            .arg(compiler::snapshot_argument(&kernel)?.as_ref())
             .arg(option("--config=", &result));
         run(&mut dart, dir, deadline, process::Process::spawn)
             .context("running compiled Dart hook probe")?;
