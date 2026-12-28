@@ -492,18 +492,34 @@ impl Race<'_> {
 }
 
 #[test]
-#[ignore = "release-only randomized races; set FLUX_QUALIFICATION_OUT and compile with the development runner"]
+#[ignore = "release-only randomized races; set FLUX_QUALIFICATION_OUT and compile with FLUX_DEV_FLUTTER_RUNNER=1 cargo test --release"]
 fn daemon_release_randomized() -> Result<()> {
     ensure!(
-        option_env!("FLUX_DEV_FLUTTER_RUNNER") == Some("1"),
-        "compile with FLUX_DEV_FLUTTER_RUNNER=1"
+        option_env!("FLUX_DEV_FLUTTER_RUNNER") == Some("1") && !cfg!(debug_assertions),
+        "compile the race harness with FLUX_DEV_FLUTTER_RUNNER=1 cargo test --release"
     );
     let out =
         PathBuf::from(env::var_os("FLUX_QUALIFICATION_OUT").context("set FLUX_QUALIFICATION_OUT")?)
             .canonicalize()?;
+    let smoke = env::var("FLUX_QUALIFICATION_RACE_SMOKE").as_deref() == Ok("1");
+    let head = Command::new("git")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["rev-parse", "HEAD"])
+        .output()?;
+    ensure!(head.status.success(), "could not identify Flux commit");
+    let commit = std::str::from_utf8(&head.stdout)?.trim().to_owned();
+    if !smoke {
+        ensure!(
+            Command::new("git")
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .args(["diff", "--quiet", "HEAD", "--"])
+                .status()?
+                .success(),
+            "qualify a committed Flux candidate, not a modified worktree"
+        );
+    }
     let output = out.join("races-raw");
     fs::create_dir(&output)?;
-    let smoke = env::var("FLUX_QUALIFICATION_RACE_SMOKE").as_deref() == Ok("1");
     let count = if smoke { SCENARIOS.len() } else { 100 };
     let base = match env::var("FLUX_QUALIFICATION_SEED") {
         Ok(seed) => seed.parse::<u64>()?,
@@ -552,15 +568,10 @@ fn daemon_release_randomized() -> Result<()> {
         serde_json::to_writer_pretty(fs::File::create_new(artifact.join("result.json"))?, &row)?;
         results.push(row);
     }
-    let commit = Command::new("git")
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args(["rev-parse", "HEAD"])
-        .output()?;
-    ensure!(commit.status.success(), "could not identify Flux commit");
     serde_json::to_writer_pretty(
         fs::File::create_new(out.join("races.json"))?,
         &json!({"version": 1,
-        "profile": if smoke { "smoke" } else { "release" }, "commit": std::str::from_utf8(&commit.stdout)?.trim(),
+        "profile": if smoke { "smoke" } else { "release" }, "commit": commit,
         "os": env::consts::OS, "arch": env::consts::ARCH, "base_seed": base, "iterations": results}),
     )?;
     ensure!(

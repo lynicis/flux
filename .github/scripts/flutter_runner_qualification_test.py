@@ -1,14 +1,35 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import flutter_runner_qualification as qualification
 
 
 class ReleaseValidator(unittest.TestCase):
+    def test_collect_runs_correctness_checks_with_the_requested_profile(self):
+        commands = []
+
+        def run(command, **_):
+            commands.append(command)
+            return subprocess.CompletedProcess(command, 0, stdout='test result: ok. 1 passed; 0 failed;\n')
+
+        with tempfile.TemporaryDirectory() as temp:
+            for release in (False, True):
+                commands.clear()
+                with mock.patch.object(qualification.subprocess, 'run', run):
+                    outcome = qualification.collect(SimpleNamespace(
+                        kind='hermetic', output=Path(temp) / f'out-{release}', commit='a' * 40, release=release))
+                self.assertEqual(outcome, 0)
+                self.assertEqual(len(commands), len(qualification.TESTS['hermetic']))
+                for command in commands:
+                    self.assertEqual(('--release' in command), release,
+                                     f'cargo profile mismatch for --release={release}: {command}')
+
     def test_missing_native_evidence_is_not_a_successful_release(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

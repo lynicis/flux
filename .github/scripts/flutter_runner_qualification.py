@@ -349,9 +349,10 @@ def collect(args):
         data.update(flutter=version, dart=raw_sdk['dartSdkVersion'], framework_revision=raw_sdk['frameworkRevision'], engine_revision=raw_sdk['engineRevision'])
         if args.release:
             tests['stock_hook_data'] = STOCK_HOOK_DATA
+    profile = ['--release'] if args.release else []
     for name, cargo in tests.items():
         with (directory / f'{name}.log').open('x', encoding='utf-8') as log:
-            result = subprocess.run(['cargo', 'test', '--locked', *cargo], stdout=subprocess.PIPE,
+            result = subprocess.run(['cargo', 'test', '--locked', *profile, *cargo], stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, encoding='utf-8', errors='replace', check=False)
             log.write(result.stdout)
         print(result.stdout, end='', flush=True)
