@@ -16,10 +16,12 @@ use std::time::{Duration, Instant};
 
 pub(super) const POLL: Duration = Duration::from_millis(10);
 
+type RemoteCheck = Box<dyn FnMut() -> Result<()>>;
+
 thread_local! {
     // Compiler pipe polling and SDK waits use the same cancellation checkpoint.
     static PREPARATION: RefCell<Option<Arc<AtomicU8>>> = const { RefCell::new(None) };
-    static REMOTE_CHECK: RefCell<Option<Box<dyn FnMut() -> Result<()>>>> = const { RefCell::new(None) };
+    static REMOTE_CHECK: RefCell<Option<RemoteCheck>> = const { RefCell::new(None) };
 }
 
 pub(super) fn with_remote_check<T>(

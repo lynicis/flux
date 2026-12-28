@@ -242,7 +242,6 @@ fn daemon_cancels_only_the_active_request_and_keeps_queued_peer_running() {
         .spawn()
         .unwrap();
     let (mut compiling, _) = accept_sdk_connection(&listener, &mut first);
-    compiling.set_nonblocking(false).unwrap();
     compiling
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();

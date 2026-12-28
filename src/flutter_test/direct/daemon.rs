@@ -734,9 +734,9 @@ impl Activity {
         self.draining
     }
 
-    fn retire(&mut self, now: Instant) {
+    fn retire(&mut self, now: Instant, compiled: bool) {
         self.active -= 1;
-        if self.active == 0 {
+        if compiled {
             self.idle_since = now;
         }
     }
@@ -745,6 +745,7 @@ impl Activity {
 struct Work<'a> {
     activity: &'a Mutex<Activity>,
     guard: Option<File>,
+    compiled: bool,
 }
 
 impl Drop for Work<'_> {
@@ -753,7 +754,7 @@ impl Drop for Work<'_> {
         self.activity
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .retire(Instant::now());
+            .retire(Instant::now(), self.compiled);
     }
 }
 
@@ -852,12 +853,12 @@ impl Server<'_> {
                     return peer.reply(id, Reply::Stopping);
                 }
                 Request::Compile(selection) if hello == self.identity => {
-                    let Some(work) = self.admit() else {
+                    let Some(mut work) = self.admit() else {
                         return peer.reply(id, Reply::Refused);
                     };
                     peer.reply(id, Reply::Queued)?;
                     let peer = Rc::new(RefCell::new(peer));
-                    let reply = match self.compile(id, &peer, &selection) {
+                    let reply = match self.compile(id, &peer, &selection, &mut work.compiled) {
                         Ok(()) => Reply::Retired,
                         Err(error) if error.is::<Interrupted>() => Reply::Retired,
                         Err(error) if error.is::<Infrastructure>() => Reply::Infrastructure,
@@ -887,6 +888,7 @@ impl Server<'_> {
         Some(Work {
             activity: &self.activity,
             guard: Some(guard),
+            compiled: false,
         })
     }
 
@@ -895,6 +897,7 @@ impl Server<'_> {
         id: u64,
         peer: &Rc<RefCell<Channel>>,
         selection: &Selection<'_>,
+        compiled: &mut bool,
     ) -> Result<()> {
         // Check the same stream while queued, compiling and validating. A disconnect
         // is treated like cancellation, and cannot invalidate a different request.
@@ -929,6 +932,7 @@ impl Server<'_> {
                 base.as_ref(),
                 true,
                 |bootstrap, delta| {
+                    *compiled = true;
                     let mut current = frontend.take();
                     if delta.is_none() {
                         drop(current.take());
@@ -1022,12 +1026,21 @@ mod tests {
         let mut queued = Activity::new(start);
         queued.active = 2;
         let delayed = start + Duration::from_secs(1200);
-        queued.retire(delayed);
+        queued.retire(delayed, true);
         assert!(!queued.drain_if_idle(delayed + Duration::from_secs(600)));
         let last = delayed + Duration::from_secs(700);
-        queued.retire(last);
+        queued.retire(last, true);
         assert!(!queued.drain_if_idle(last + Duration::from_secs(599)));
         assert!(queued.drain_if_idle(last + Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn a_queued_disk_hit_does_not_extend_idle_lifetime() {
+        let ready = Instant::now();
+        let mut activity = Activity::new(ready);
+        activity.active = 1;
+        activity.retire(ready + Duration::from_secs(590), false);
+        assert!(activity.drain_if_idle(ready + Duration::from_secs(600)));
     }
 
     #[cfg(unix)]

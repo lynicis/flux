@@ -74,7 +74,11 @@ impl Endpoint {
         }
         // SAFETY: this opens an AF_UNIX stream and transfers sole ownership of its descriptor.
         let socket = unsafe {
-            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+            #[cfg(target_os = "linux")]
+            let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+            #[cfg(not(target_os = "linux"))]
+            let kind = libc::SOCK_STREAM;
+            let fd = libc::socket(libc::AF_UNIX, kind, 0);
             if fd == -1 {
                 return Err(io::Error::last_os_error());
             }
@@ -83,6 +87,7 @@ impl Endpoint {
         // SAFETY: the socket is live, and address is initialized for length bytes.
         unsafe {
             let fd = socket.as_raw_fd();
+            #[cfg(not(target_os = "linux"))]
             if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == -1 {
                 return Err(io::Error::last_os_error());
             }

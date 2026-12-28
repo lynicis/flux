@@ -2467,14 +2467,16 @@ fn daemon_live_executes_suite_and_transitive_edits_from_standalone_kernels() {
     fs::create_dir(root.join("lib")).unwrap();
     let helper = root.join("lib/helper.dart");
     let suite = root.join("test/widget_test.dart");
-    let suite_source = |letter: char| format!(
-        "import 'dart:io';\n\
+    let suite_source = |letter: char| {
+        format!(
+            "import 'dart:io';\n\
          import 'package:example/helper.dart';\n\
          import 'package:flutter_test/flutter_test.dart';\n\
          void main() {{ test('resident edit', () {{\n\
            File('results').writeAsStringSync('${{answer}}{letter}', mode: FileMode.append);\n\
          }}); }}\n"
-    );
+        )
+    };
     fs::write(&helper, "const answer = 'a';\n").unwrap();
     fs::write(&suite, suite_source('1')).unwrap();
     let run = || {
@@ -2492,7 +2494,10 @@ fn daemon_live_executes_suite_and_transitive_edits_from_standalone_kernels() {
     let edited_suite = run();
     let mtime = fs::metadata(&helper).unwrap().modified().unwrap();
     fs::write(&helper, "const answer = 'b';\n").unwrap();
-    fs::File::open(&helper).unwrap().set_modified(mtime).unwrap();
+    fs::File::open(&helper)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
     let edited_library = run();
     let clean = Command::new(env!("CARGO_BIN_EXE_flux"))
         .arg("-C")
@@ -2560,8 +2565,16 @@ fn daemon_recompiles_a_content_edit_in_the_existing_frontend_server() {
     assert!(edited.status.success(), "{edited:?}");
     assert!(changed_graph.status.success(), "{changed_graph:?}");
     let launches = sdk.launches();
-    assert_eq!(launches.matches("suite-compiler\n").count(), 1, "{launches}");
-    assert_eq!(launches.matches("suite-recompile\n").count(), 2, "{launches}");
+    assert_eq!(
+        launches.matches("suite-compiler\n").count(),
+        1,
+        "{launches}"
+    );
+    assert_eq!(
+        launches.matches("suite-recompile\n").count(),
+        2,
+        "{launches}"
+    );
 }
 
 #[test]
@@ -2846,7 +2859,10 @@ fn accept_sdk_connection(
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         match listener.accept() {
-            Ok(peer) => return peer,
+            Ok(peer) => {
+                peer.0.set_nonblocking(false).unwrap();
+                return peer;
+            }
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
                 if let Some(status) = child.try_wait().unwrap() {
                     panic!("Flux exited before the SDK connected: {status}");
