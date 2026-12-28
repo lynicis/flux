@@ -1,4 +1,4 @@
-//! Process double for the SDK's frontend_server and flutter_tester executables.
+//! Process double for frontend_server, flutter_tester and impellerc.
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -10,6 +10,10 @@ fn main() {
     let args: Vec<_> = env::args().collect();
     if args.get(1).is_some_and(|arg| arg == "--job-descendant") {
         hold_connection(&args[2], b'D');
+        return;
+    }
+    if args.iter().any(|arg| arg == "--iplr") {
+        compile_shader(&args);
         return;
     }
     let mode = env::var("FAKE_SDK_MODE").unwrap_or_default();
@@ -106,6 +110,77 @@ fn main() {
             lose_protocol,
             phase == "suite-worker" && mode == "parallel-loss",
         )
+    }
+}
+
+fn compile_shader(args: &[String]) {
+    assert!(args.iter().any(|arg| arg == "--runtime-stage-vulkan"));
+    assert!(args.iter().any(|arg| arg == "--input-type=frag"));
+    assert!(Path::new("pubspec.yaml").is_file());
+    let option = |prefix: &str| {
+        args.iter()
+            .find_map(|arg| arg.strip_prefix(prefix))
+            .unwrap()
+    };
+    let src = Path::new(option("--input="));
+    let includes: Vec<_> = args
+        .iter()
+        .filter_map(|arg| arg.strip_prefix("--include="))
+        .map(Path::new)
+        .collect();
+    assert_eq!(includes[0], src.parent().unwrap());
+    assert!(includes[1].ends_with("shader_lib"));
+    assert_eq!(includes.len(), 2);
+
+    let sksl = args.iter().any(|arg| arg == "--sksl");
+    let phase = if sksl { "shader-sksl" } else { "shader-vulkan" };
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(env::var_os("FAKE_SDK_RECORD").unwrap())
+        .unwrap()
+        .write_all(format!("{phase}\n").as_bytes())
+        .unwrap();
+    if let Ok(address) = env::var("FAKE_SHADER_BARRIER") {
+        hold_connection(&address, b'S');
+    }
+    let output = option("--sl=");
+    fs::write(option("--spirv="), "compiler sidecar").unwrap();
+    let mode = env::var("FAKE_SHADER_MODE").unwrap_or_default();
+    if sksl && matches!(mode.as_str(), "retry" | "fail") {
+        fs::write(output, "partial shader").unwrap();
+        eprintln!("first SkSL error");
+        std::process::exit(2);
+    }
+    if mode == "fail" {
+        eprintln!("second Vulkan error");
+        std::process::exit(3);
+    }
+    let mut bytes = b"\x08\0\0\0IPLR".to_vec();
+    bytes.extend(if sksl {
+        b"sksl ".as_slice()
+    } else {
+        b"vulkan "
+    });
+    bytes.extend(shader_source(src, &includes).bytes());
+    fs::write(output, bytes).unwrap();
+}
+
+fn shader_source(path: &Path, includes: &[&Path]) -> String {
+    let source = fs::read_to_string(path).unwrap();
+    if let Some(name) = source
+        .strip_prefix("#include <")
+        .and_then(|rest| rest.split_once('>'))
+        .map(|(name, _)| name)
+    {
+        let dependency = std::iter::once(Path::new("."))
+            .chain(includes.iter().copied())
+            .map(|directory| directory.join(name))
+            .find(|path| path.is_file())
+            .unwrap();
+        shader_source(&dependency, includes)
+    } else {
+        source
     }
 }
 

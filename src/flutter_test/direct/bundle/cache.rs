@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 const VERSION: u32 = 1;
 const GENERATION: &str = "generation-";
-type Fingerprint = [u8; 32];
+pub(super) type Fingerprint = [u8; 32];
 
 #[derive(Deserialize, Serialize)]
 struct Manifest {
@@ -62,10 +62,13 @@ pub(super) fn prepare(
     let mut inputs = BTreeMap::new();
     for (key, output) in &outputs {
         let input = match output {
-            Output::File(path) => hash_file(path)
-                .with_context(|| format!("fingerprinting asset {}", path.display()))?,
-            Output::Bytes(bytes) => Sha256::digest(bytes).into(),
-            Output::Notices(text) => Sha256::digest(text.as_bytes()).into(),
+            Output::File(path) => Some(
+                hash_file(path)
+                    .with_context(|| format!("fingerprinting asset {}", path.display()))?,
+            ),
+            Output::Bytes(bytes) => Some(Sha256::digest(bytes).into()),
+            Output::Notices(text) => Some(Sha256::digest(text.as_bytes()).into()),
+            Output::Shader(shader) => shader.fingerprint()?,
         };
         inputs.insert(key.as_str(), input);
     }
@@ -83,8 +86,9 @@ pub(super) fn prepare(
         for (key, record) in manifest.entries {
             process::check(None)?;
             let path = dir.join(&key);
-            if inputs.get(key.as_str()) == Some(&record.input)
-                && (record.content == record.input || matches!(outputs[&key], Output::Notices(_)))
+            if inputs.get(key.as_str()).copied().flatten() == Some(record.input)
+                && (record.content == record.input
+                    || matches!(outputs[&key], Output::Notices(_) | Output::Shader(_)))
                 && files.contains(&path)
                 && hash_file(&path).is_ok_and(|digest| digest == record.content)
             {
@@ -115,13 +119,14 @@ pub(super) fn prepare(
 fn rebuild(
     cache: &Path,
     outputs: &BTreeMap<String, Output>,
-    inputs: BTreeMap<&str, Fingerprint>,
+    inputs: BTreeMap<&str, Option<Fingerprint>>,
     current: Option<&Path>,
     reusable: &BTreeMap<String, Entry>,
     verbose: bool,
 ) -> Result<Bundle> {
+    let publish = inputs.values().all(Option::is_some);
     let generation = tempfile::Builder::new()
-        .prefix(GENERATION)
+        .prefix(if publish { GENERATION } else { "private-" })
         .tempdir_in(cache)?;
     let dir = generation.path();
     let mut entries = BTreeMap::new();
@@ -142,14 +147,48 @@ fn rebuild(
             }
             entries.insert(key.to_owned(), record.clone());
         } else {
-            outputs[key].write(&destination)?;
-            let content = hash_file(&destination)?;
+            let output = &outputs[key];
+            output.write(&destination)?;
+            if let Some(input) = input {
+                let content = hash_file(&destination)?;
+                ensure!(
+                    matches!(output, Output::Notices(_) | Output::Shader(_)) || content == input,
+                    "asset changed while building {key:?}"
+                );
+                entries.insert(key.to_owned(), Entry { input, content });
+            }
+        }
+    }
+    let mut shaders = outputs
+        .iter()
+        .filter_map(|(key, output)| match output {
+            Output::Shader(shader) => Some((key, shader)),
+            _ => None,
+        })
+        .peekable();
+    if let Some((_, shader)) = shaders.peek() {
+        shader.compiler.check_identity()?;
+    }
+    for (key, shader) in shaders {
+        if let Some(entry) = entries.get(key) {
             ensure!(
-                matches!(outputs[key], Output::Notices(_)) || content == input,
+                shader.fingerprint()? == Some(entry.input),
                 "asset changed while building {key:?}"
             );
-            entries.insert(key.to_owned(), Entry { input, content });
         }
+    }
+    if !publish {
+        if verbose {
+            eprintln!(
+                "flux: using private Flutter Test Bundle (shader include inputs could not be verified)"
+            );
+        }
+        return Ok(Bundle {
+            assets: dir.join("bundle"),
+            font_config: dir.join("fonts.conf"),
+            _pin: None,
+            _private: Some(generation),
+        });
     }
     fs::write(
         dir.join("manifest.json"),
@@ -187,10 +226,11 @@ fn pinned(cache: &Path, dir: &Path) -> Result<Bundle> {
             lock: Some(lock),
             cache: cache.to_owned(),
         }),
+        _private: None,
     })
 }
 
-fn hash_file(path: &Path) -> Result<Fingerprint> {
+pub(super) fn hash_file(path: &Path) -> Result<Fingerprint> {
     let mut file = File::open(path)?;
     let mut sha = Sha256::new();
     let mut buf = [0; 64 * 1024];
