@@ -647,10 +647,7 @@ void main(List<String> args) =>
         let mut compiler = compile_command(sdk, dir, &packages, &kernel, &depfile);
         compiler.arg(&source);
         run(&mut compiler, dir, deadline, process::Process::spawn)?;
-        ensure!(
-            inputs::depfile(&depfile, dir)?.contains(&source),
-            "hook probe depfile did not report its entry"
-        );
+        check_probe_depfile(&depfile, dir, &source)?;
         let mut dart = Command::new(&sdk.dart);
         dart.current_dir(dir)
             .env_clear()
@@ -673,6 +670,18 @@ void main(List<String> args) =>
     }
     process::check(None)?;
     crate::cache::atomic_write(&successful, &identity)?;
+    Ok(())
+}
+
+fn check_probe_depfile(depfile: &Path, cwd: &Path, source: &Path) -> Result<()> {
+    // Dart reports ordinary Windows paths; Rust canonical paths may be verbatim.
+    let source = source.canonicalize()?;
+    ensure!(
+        inputs::depfile(depfile, cwd)?
+            .iter()
+            .any(|path| path.canonicalize().is_ok_and(|path| path == source)),
+        "hook probe depfile did not report its entry"
+    );
     Ok(())
 }
 
@@ -908,4 +917,54 @@ pub(super) fn valid_asset_name(name: &str) -> bool {
                 && !matches!(part, "." | "..")
                 && (!cfg!(windows) || !part.as_bytes().contains(&b':'))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_depfile_checks_entry_identity_not_spelling() {
+        let temp = tempfile::Builder::new()
+            .prefix("hook probe ")
+            .tempdir()
+            .unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let source = dir.join("hook_probe.dart");
+        let other_dir = dir.join("other");
+        fs::create_dir(&other_dir).unwrap();
+        let unrelated = other_dir.join("hook_probe.dart");
+        fs::write(&source, b"void main() {}").unwrap();
+        fs::write(&unrelated, b"void main() {}").unwrap();
+
+        #[cfg(windows)]
+        let reported = url::Url::parse(&crate::package_config::file_uri(&source).unwrap())
+            .unwrap()
+            .to_file_path()
+            .unwrap();
+        #[cfg(not(windows))]
+        let reported = other_dir.join("../hook_probe.dart");
+        assert_ne!(source, reported);
+
+        let depfile = dir.join("probe.d");
+        let write_depfile = |entry: &Path| {
+            let escape = |path: &Path| {
+                path.to_str()
+                    .unwrap()
+                    .replace('\\', r"\\")
+                    .replace(' ', r"\ ")
+            };
+            let target = dir.join("probe.dill");
+            fs::write(
+                &depfile,
+                format!("{}: {}\n", escape(&target), escape(entry)),
+            )
+            .unwrap();
+        };
+        write_depfile(&reported);
+        check_probe_depfile(&depfile, &dir, &source).unwrap();
+
+        write_depfile(&unrelated);
+        assert!(check_probe_depfile(&depfile, &dir, &source).is_err());
+    }
 }

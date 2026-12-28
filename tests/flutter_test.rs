@@ -1983,6 +1983,9 @@ fn direct_bundle_fallback_does_not_emit_isolated_compile_failures() {
 
 #[test]
 fn direct_bundle_failure_drains_a_started_compiler_before_returning() {
+    use std::io::{ErrorKind, Read};
+    use std::time::Duration;
+
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
     }
@@ -2017,24 +2020,47 @@ fn direct_bundle_failure_drains_a_started_compiler_before_returning() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let connection = accept_runner_barrier(&listener);
+    // Accepting the socket alone can race cancellation before the compiler sends its marker.
+    let mut connection = None;
+    let mut marker = [0];
+    let started = wait_runner_condition(|| {
+        if connection.is_none() {
+            match listener.accept() {
+                Ok((socket, _)) => {
+                    socket.set_nonblocking(true).unwrap();
+                    connection = Some(socket);
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return false,
+                Err(error) => panic!("accepting the compiler barrier: {error}"),
+            }
+        }
+        match connection.as_mut().unwrap().read(&mut marker) {
+            Ok(1) => true,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => false,
+            result => panic!("compiler barrier closed before its marker: {result:?}"),
+        }
+    });
     drop(lock);
     let finished = wait_runner_condition(|| child.try_wait().unwrap().is_some());
-    let was_started = connection.is_some();
-    let compiler_drained = connection.as_ref().is_some_and(|mut socket| {
-        use std::io::Read as _;
+    let drained = connection.as_mut().is_some_and(|socket| {
+        socket.set_nonblocking(false).unwrap();
         socket
-            .set_read_timeout(Some(std::time::Duration::from_millis(100)))
+            .set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();
-        let mut marker = [0];
-        socket.read_exact(&mut marker).is_ok()
-            && marker == *b"C"
-            && socket.read(&mut marker).is_ok_and(|count| count == 0)
+        match socket.read(&mut [0]) {
+            Ok(0) => true,
+            Err(error) if cfg!(windows) && error.kind() == ErrorKind::ConnectionReset => true,
+            _ => false,
+        }
     });
     drop(connection);
     drop(listener);
     let output = child.wait_with_output().unwrap();
-    assert!(was_started && finished && compiler_drained, "{output:?}");
+    assert!(
+        started && marker == *b"C",
+        "compiler did not start: {output:?}"
+    );
+    assert!(finished && drained, "compiler was not drained: {output:?}");
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("no file or variants"),
@@ -3531,13 +3557,14 @@ fn direct_worker_descendant_does_not_outlive_flux() {
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
     }
-    let fixture = DirectSdk::new();
     let cases: &[bool] = if cfg!(windows) {
         &[false, true]
     } else {
         &[false]
     };
     for &kill_runner in cases {
+        // The previous case's clean removes the package metadata needed by the next run.
+        let fixture = DirectSdk::new();
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let mut flux = fixture

@@ -869,10 +869,30 @@ impl Manifest {
         // churns for unrelated reasons; every other route entry is specific enough to be
         // evidence that a dependency's own path changed during compilation.
         route.retain(|dir| !inputs.owned.iter().any(|owned| owned.starts_with(dir)));
-        if let Some(path) = route
-            .iter()
-            .find(|path| !changed_at(path).is_ok_and(|changed| changed < started))
-        {
+        if let Some(path) = route.iter().find(|path| {
+            if changed_at(path).is_ok_and(|changed| changed < started) {
+                return false;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt as _;
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+                // File URIs use ordinary Windows paths; owned roots use verbatim paths.
+                // Only directories, never links, may be exempted through their canonical name.
+                if path.canonicalize().is_ok_and(|canonical| {
+                    inputs
+                        .owned
+                        .iter()
+                        .any(|owned| owned.starts_with(&canonical))
+                }) && path.symlink_metadata().is_ok_and(|meta| {
+                    meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                }) {
+                    return false;
+                }
+            }
+            true
+        }) {
             if verbose {
                 eprintln!(
                     "flux: could not verify unchanged compiler dependency path: {}",
