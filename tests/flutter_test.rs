@@ -3579,21 +3579,6 @@ fn direct_admits_generated_localizations_and_non_tester_plugins() {
 }
 
 #[test]
-fn a_production_build_ignores_runtime_requests_to_enable_the_dev_runner() {
-    if option_env!("FLUX_DEV_FLUTTER_RUNNER") == Some("1") {
-        return;
-    }
-    let fixture = DirectSdk::new();
-    let output = fixture
-        .command()
-        .env("FLUX_DEV_FLUTTER_RUNNER", "1")
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(7), "{output:?}");
-    assert!(fixture.launches().is_empty());
-}
-
-#[test]
 fn direct_worker_descendant_does_not_outlive_flux() {
     use std::io::{ErrorKind, Read};
     use std::net::TcpListener;
@@ -4771,10 +4756,7 @@ fn runs_flutter_from_relative_sdk_root_and_preserves_output_and_exit_code() {
 
 #[test]
 fn discovers_flutter_on_path_and_leaves_test_discovery_to_flutter() {
-    if option_env!("FLUX_DEV_FLUTTER_RUNNER") == Some("1") {
-        // The direct runner reports Flutter's empty-selection diagnostic itself.
-        return;
-    }
+    // The direct runner is the default; forced delegation checks PATH discovery.
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let bin = root.join("path-bin");
@@ -4799,6 +4781,7 @@ fn discovers_flutter_on_path_and_leaves_test_discovery_to_flutter() {
         let result = flux(root)
             .env("FLUTTER_ROOT", root.join("invalid-sdk"))
             .env("PATH", &bin)
+            .arg("--flutter")
             .output()
             .unwrap();
         assert_eq!(result.status.code(), Some(7), "{declaration}: {result:?}");
@@ -4813,10 +4796,6 @@ fn discovers_flutter_on_path_and_leaves_test_discovery_to_flutter() {
 
 #[test]
 fn detects_a_transitive_flutter_sdk_dependency_before_or_after_dependency_setup() {
-    if option_env!("FLUX_DEV_FLUTTER_RUNNER") == Some("1") {
-        // The direct runner reports Flutter's empty-selection diagnostic itself.
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let sdk = root.join("flutter-sdk");
@@ -4873,7 +4852,12 @@ fn detects_a_transitive_flutter_sdk_dependency_before_or_after_dependency_setup(
     ] {
         fs::write(root.join("pubspec.lock"), lock).unwrap();
         let result = run();
-        assert_eq!(result.status.code(), Some(7), "{result:?}");
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("does not appear to contain any test files"),
+            "{result:?}"
+        );
     }
 }
 

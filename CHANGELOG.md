@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-29
+
+### Added
+
+- `flux test` now runs eligible Flutter suites through Flux's own test runner
+  with a resident compiler daemon, warm kernel cache, and verified native build
+  hooks, falling back to `flutter test --no-pub` before any test executes
+  whenever the project, SDK, or request is not supported. Pass `--flutter` to
+  force delegation.
+- Host Dart plugins are admitted on verified stable Flutter SDKs by matching
+  each SDK's stock test behavior.
+
+### Changed
+
+- Hardware-accelerated SHA-256 for SDK probes and build-hook validation on
+  supported CPUs.
+
+### Fixed
+
+- Windows: launch the Dart frontend and hook kernels with paths Dart accepts,
+  and stop the compiler daemon from holding redirected client output open.
+- Cache validation no longer treats shared-directory churn or same-tick file
+  edits as publishable compiler inputs.
+
 ## [0.2.1] - 2026-12-13
 
 ### Changed

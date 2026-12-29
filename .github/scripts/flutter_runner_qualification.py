@@ -275,6 +275,33 @@ def benchmark(path, kind, os, commit, independent_sdk):
     return sanitized
 
 
+def rss_total(sample, *, idle=False):
+    frontends = sample['frontends']
+    need(len(frontends) <= 1 and integer(sample['daemon_bytes'], 1)
+         and all(integer(pid, 1) and integer(bytes_) for pid, bytes_ in frontends),
+         'invalid combined RSS or multiple frontend processes')
+    if idle:
+        need(len(frontends) == 1 and frontends[0][1] > 0, 'idle RSS lacks a resident frontend')
+    return sample['daemon_bytes'] + sum(bytes_ for _, bytes_ in frontends)
+
+
+def sampled_peak(samples):
+    peak, preceding_pid, retired = 0, None, set()
+    for index, sample in enumerate(samples):
+        peak = max(peak, rss_total(sample))
+        if not sample['frontends']:
+            preceding_pid = None
+            continue
+        (pid, bytes_), = sample['frontends']
+        need(pid not in retired, 'frontend returned after zero RSS')
+        if bytes_ == 0:
+            # A retiring frontend can still be listed after releasing its resident pages.
+            need(pid == preceding_pid and index + 1 < len(samples), 'zero RSS without an observed frontend retirement')
+            retired.add(pid)
+        preceding_pid = pid
+    return peak
+
+
 def lifecycle(path, idle_path, review_path, os, commit, independent_sdk):
     data, idle, review = map(read, (path, idle_path, review_path))
     identity = data['identity']
@@ -301,14 +328,10 @@ def lifecycle(path, idle_path, review_path, os, commit, independent_sdk):
     checkpoints = memory['checkpoints']
     stages = [('initial', 0)] + [('edit', i) for i in range(1, memory['edit_count'] + 1)] + [('selection', i) for i in range(1, memory['selection_count'] + 1)]
     need([(point['stage'], point['index']) for point in checkpoints] == stages, 'missing memory checkpoints')
-    def total(sample):
-        frontends = sample['frontends']
-        need(len(frontends) <= 1 and integer(sample['daemon_bytes'], 1) and all(integer(bytes_, 1) for _, bytes_ in frontends), 'invalid combined RSS or multiple frontend processes')
-        return sample['daemon_bytes'] + sum(bytes_ for _, bytes_ in frontends)
-    idle_bytes = [total(point['sample']) for point in checkpoints]
-    need(all(len(point['sample']['frontends']) == 1 for point in checkpoints) and idle_bytes == [point['total_bytes'] for point in checkpoints], 'idle RSS lacks a resident frontend or has the wrong total')
+    idle_bytes = [rss_total(point['sample'], idle=True) for point in checkpoints]
+    need(idle_bytes == [point['total_bytes'] for point in checkpoints], 'idle RSS has the wrong total')
     peak = memory['sampled_peak_bytes']
-    need(memory['samples'] and max(idle_bytes + [total(sample) for sample in memory['samples']]) == peak, 'missing or inconsistent raw peak RSS')
+    need(memory['samples'] and max(max(idle_bytes), sampled_peak(memory['samples'])) == peak, 'missing or inconsistent raw peak RSS')
     need(idle['identity'] == identity and idle['passed'] is True and idle['production_idle_us'] == 600_000_000
          and integer(idle['compile_window_us']) and 600_000_000 <= idle['expired_us'] <= 603_000_000 + idle['compile_window_us'], 'missing real-time idle expiry on the same controlled host and binary')
     need(review['lifecycle_sha256'] == hashlib.sha256(path.read_bytes()).hexdigest()

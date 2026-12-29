@@ -81,13 +81,9 @@ fn run_with_evidence(
     }
     arguments::protect_project_graph(command.get_args().skip(2))?;
     let launch = Arc::new(launch::Gate::default());
-    // Only explicitly opted-in developer builds include this route, regardless of optimization.
     let reason = if forced {
         drop(admission);
         "--flutter requested".into()
-    } else if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
-        drop(admission);
-        "direct execution is not enabled".into()
     } else {
         evidence.record(|report| report.route = Some(Route::Direct));
         let admitted = direct::admit(root, &flutter, command.get_args().skip(2), packages);

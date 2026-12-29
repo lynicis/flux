@@ -1312,12 +1312,30 @@ fn direct_hooks_validate_selected_macos_compiler_and_sdk() {
         let bundle = PathBuf::from(fs::read_to_string(&capture).unwrap());
         fs::read_to_string(bundle.join("packages/example/generated.txt")).unwrap()
     };
+    let overwrite = |path: PathBuf, contents: &str| {
+        let metadata = fs::metadata(&path).unwrap();
+        assert_eq!(metadata.len(), contents.len() as u64);
+        fs::write(&path, contents).unwrap();
+        let modified = metadata.modified().unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+    };
     assert_eq!(run(), "first:import1:base:tool-one");
     assert_eq!(run(), "first:import1:base:tool-one");
     assert_eq!(fs::read(controls.join("hook-entries")).unwrap(), b"build\n");
-    fs::write(toolchain.join("clang"), "tool-two").unwrap();
+    overwrite(toolchain.join("clang"), "tool-two");
     assert_eq!(run(), "first:import1:base:tool-two");
-    fs::write(toolchain.join("SDK/SDKSettings.json"), "identity2").unwrap();
+    assert_eq!(run(), "first:import1:base:tool-two");
+    assert_eq!(
+        fs::read(controls.join("hook-entries")).unwrap(),
+        b"build\nbuild\n"
+    );
+    overwrite(toolchain.join("SDK/SDKSettings.json"), "identity2");
     assert_eq!(run(), "first:import1:base:tool-two");
     assert_eq!(
         fs::read(controls.join("hook-entries")).unwrap(),

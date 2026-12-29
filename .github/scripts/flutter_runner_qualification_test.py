@@ -141,6 +141,25 @@ class ReleaseValidator(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'timeout'):
             qualification.operation_metrics(connect, 'connect', 500_000)
 
+    def test_frontend_retirement_can_show_zero_rss_only_outside_idle(self):
+        sample = lambda frontends: {'daemon_bytes': 8192, 'frontends': frontends}
+        running = sample([[123, 4096]])
+        retiring = sample([[123, 0]])
+        replacement = sample([[456, 2048]])
+        self.assertEqual(qualification.sampled_peak([running, retiring, replacement]), 12288)
+        with self.assertRaisesRegex(ValueError, 'resident frontend'):
+            qualification.rss_total(retiring, idle=True)
+        with self.assertRaisesRegex(ValueError, 'multiple frontend'):
+            qualification.sampled_peak([sample([[123, 0], [456, 8192]])])
+        with self.assertRaisesRegex(ValueError, 'invalid combined RSS'):
+            qualification.sampled_peak([sample([[None, 0]]), replacement])
+        for samples in ([retiring, replacement], [running, retiring]):
+            with self.assertRaisesRegex(ValueError, 'observed frontend retirement'):
+                qualification.sampled_peak(samples)
+        for samples in ([running, retiring, running], [running, retiring, retiring, replacement]):
+            with self.assertRaisesRegex(ValueError, 'returned after zero RSS'):
+                qualification.sampled_peak(samples)
+
     def test_private_paths_and_case_details_are_not_rendered_in_summary(self):
         table = qualification.summary_markdown(
             'a' * 40, False, ['missing windows evidence'],

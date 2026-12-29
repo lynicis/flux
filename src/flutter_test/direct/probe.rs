@@ -3,8 +3,8 @@ use super::{
 };
 use crate::{cache, pubspec::Pubspec};
 use anyhow::{Context, Result, ensure};
+use ring::digest::{Context as Sha256, SHA256};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::Read;
@@ -222,11 +222,7 @@ impl ProbePackages {
 
     fn identity(&self, run: &Direct, deadline: Instant) -> Result<String> {
         let sdk = &run.sdk;
-        let mut hash = Fingerprint {
-            hash: Sha256::new(),
-            buffer: [0; 65536],
-            deadline,
-        };
+        let mut hash = Fingerprint::new(deadline);
         for part in [
             CAPABILITIES.as_bytes(),
             std::env::consts::OS.as_bytes(),
@@ -260,7 +256,7 @@ impl ProbePackages {
         for root in &self.roots {
             hash.tree(root)?;
         }
-        Ok(format!("{:x}", hash.hash.finalize()))
+        Ok(hex_digest(hash.hash))
     }
 }
 
@@ -271,8 +267,16 @@ struct Fingerprint {
 }
 
 impl Fingerprint {
+    fn new(deadline: Instant) -> Self {
+        Self {
+            hash: Sha256::new(&SHA256),
+            buffer: [0; 65536],
+            deadline,
+        }
+    }
+
     fn part(&mut self, bytes: &[u8]) {
-        self.hash.update((bytes.len() as u64).to_le_bytes());
+        self.hash.update(&(bytes.len() as u64).to_le_bytes());
         self.hash.update(bytes);
     }
 
@@ -280,7 +284,7 @@ impl Fingerprint {
         let mut file = File::open(path)?;
         self.part(path.as_os_str().as_encoded_bytes());
         let len = file.metadata()?.len();
-        self.hash.update(len.to_le_bytes());
+        self.hash.update(&len.to_le_bytes());
         let mut read = 0;
         loop {
             process::check(Some(self.deadline))?;
@@ -314,5 +318,46 @@ impl Fingerprint {
             self.tree(&path)?;
         }
         Ok(())
+    }
+}
+
+fn hex_digest(hash: Sha256) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = hash.finish();
+    let bytes = digest.as_ref();
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        hex.push(HEX[(byte >> 4) as usize] as char);
+        hex.push(HEX[(byte & 15) as usize] as char);
+    }
+    hex
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_matches_existing_proof_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sdk-artifact");
+        let contents = vec![0xa5; 65536 + 13];
+        fs::write(&file, &contents).unwrap();
+
+        let path_bytes = file.as_os_str().as_encoded_bytes();
+        let encoded = [
+            5u64.to_le_bytes().as_slice(),
+            b"probe",
+            &(path_bytes.len() as u64).to_le_bytes(),
+            path_bytes,
+            &(contents.len() as u64).to_le_bytes(),
+            &contents,
+        ]
+        .concat();
+        let mut fingerprint = Fingerprint::new(Instant::now() + Duration::from_secs(25));
+        fingerprint.part(b"probe");
+        fingerprint.tree(dir.path()).unwrap();
+
+        assert_eq!(hex_digest(fingerprint.hash), cache::sha256_hex(&encoded));
     }
 }

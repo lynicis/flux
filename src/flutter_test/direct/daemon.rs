@@ -695,10 +695,6 @@ fn wait_lock(path: &Path, deadline: Instant) -> Result<File> {
 }
 
 pub(in crate::flutter_test) fn entry() -> Result<()> {
-    ensure!(
-        option_env!("FLUX_DEV_FLUTTER_RUNNER") == Some("1"),
-        "Compiler Daemon is not enabled in this build"
-    );
     let root = std::env::current_dir()?.canonicalize()?;
     let guard = project_guard(&root, false)?;
     let owner = try_lock(&state_dir(&root).join(OWNER))?

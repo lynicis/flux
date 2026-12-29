@@ -1,5 +1,6 @@
 use super::{Bundle, Evidence, Output, hooks, native, process};
 use anyhow::{Context, Result, ensure};
+use ring::digest;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -308,7 +309,8 @@ pub(in crate::flutter_test::direct) fn hash_file(path: &Path) -> Result<Fingerpr
 
 pub(super) fn hash_file_until(path: &Path, deadline: Option<Instant>) -> Result<Fingerprint> {
     let mut file = File::open(path)?;
-    let mut sha = Sha256::new();
+    // Use the same hardware-accelerated SHA-256 as the kernel cache for large SDK and tool files.
+    let mut sha = digest::Context::new(&digest::SHA256);
     let mut buf = [0; 64 * 1024];
     loop {
         process::check(deadline)?;
@@ -318,7 +320,9 @@ pub(super) fn hash_file_until(path: &Path, deadline: Option<Instant>) -> Result<
         }
         sha.update(&buf[..count]);
     }
-    Ok(sha.finalize().into())
+    let mut fingerprint = Fingerprint::default();
+    fingerprint.copy_from_slice(sha.finish().as_ref());
+    Ok(fingerprint)
 }
 
 fn output_files(dir: &Path) -> Option<BTreeSet<PathBuf>> {
