@@ -35,7 +35,7 @@ npx skills add lynicis/flux
 
 ## Benchmark
 
-![Flux 0.2.1 terminal replay on garage-app](assets/benchmark.gif)
+![Terminal replay of garage-app dependency and Flutter test benchmarks](assets/benchmark.gif)
 
 ### Benchmarking `flux get`
 
@@ -320,8 +320,8 @@ cargo test --locked --release --test benchmark --test test_benchmark -- --ignore
 ```
 
 Set `FLUX_BENCHMARK_RUNS=20` for more fixture samples. The
-[asciinema replay](assets/benchmark.cast) shows the earlier Flux 0.2.1
-measurements.
+[asciinema replay](assets/benchmark.cast) shows the saved Flux 0.2.1
+dependency and Flux 0.3.0 Flutter test benchmark results.
 
 ## Limitations
 
