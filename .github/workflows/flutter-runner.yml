@@ -1,0 +1,104 @@
+name: Flutter runner correctness
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_call:
+    inputs:
+      flutter-version:
+        description: Exact stable Flutter SDK to qualify
+        type: string
+        default: '3.50.4'
+      release-checks:
+        description: Retain release receipts and require direct parity with stock hook-data availability
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flutter-runner-${{ github.workflow }}-${{ github.ref }}-${{ inputs.flutter-version || '3.50.4' }}
+  cancel-in-progress: true
+
+env:
+  FLUX_DEV_FLUTTER_RUNNER: '1'
+  NO_PROXY: 127.0.0.1,localhost
+  FLUTTER_SUPPRESS_ANALYTICS: 'true'
+
+jobs:
+  hermetic:
+    if: ${{ !inputs.release-checks || inputs.flutter-version == '3.50.4' }}
+    name: Flutter runner hermetic (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: flutter-hermetic
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Deterministic SDK, lifecycle, clock and graph checks
+        env:
+          EVIDENCE: ${{ runner.temp }}/flutter-hermetic-evidence
+        shell: pwsh
+        run: |
+          python .github/scripts/flutter_runner_qualification.py collect hermetic "$env:EVIDENCE" --commit "$env:GITHUB_SHA" ${{ inputs.release-checks && '--release' || '' }}
+          exit $LASTEXITCODE
+      - name: Retain hermetic release receipts
+        if: always() && inputs.release-checks
+        uses: actions/upload-artifact@v4
+        with:
+          name: flutter-qualification-hermetic-${{ matrix.os }}
+          path: ${{ runner.temp }}/flutter-hermetic-evidence
+          if-no-files-found: error
+
+  live:
+    name: Flutter runner stable SDK (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    env:
+      PINNED_FLUTTER: ${{ inputs.flutter-version || '3.50.4' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: flutter-live
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: ./.github/actions/flutter-runner-sdk
+        with:
+          flutter-version: ${{ env.PINNED_FLUTTER }}
+          evidence: ${{ runner.temp }}/flutter-runner-evidence
+      - name: Independent Flutter references, graph, native hooks and direct execution
+        shell: pwsh
+        run: |
+          python .github/scripts/flutter_runner_qualification.py collect live "$env:FLUX_PARITY_ARTIFACT_DIR" --commit "$env:GITHUB_SHA" ${{ inputs.release-checks && '--release' || '' }}
+          exit $LASTEXITCODE
+      - name: Retain public fixture evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.release-checks && 'flutter-qualification-live' || 'flutter-runner-evidence' }}-${{ matrix.os }}-${{ env.PINNED_FLUTTER }}
+          path: ${{ runner.temp }}/flutter-runner-evidence
+          if-no-files-found: error

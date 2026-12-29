@@ -96,6 +96,25 @@ impl Pubspec {
         Self::from_dom(Dom::Yaml(&value))
     }
 
+    pub(crate) fn read_dependency_overrides(project: &Path) -> Result<Option<String>> {
+        let path = project.join("pubspec_overrides.yaml");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Ok(Some(text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    pub(crate) fn apply_dependency_overrides(&mut self, text: Option<&str>) -> Result<()> {
+        let Some(text) = text else { return Ok(()) };
+        let value: Value =
+            serde_norway::from_str(text).context("parsing pubspec_overrides.yaml")?;
+        if let Some(section) = Dom::Yaml(&value).get(DepKind::Override.section()) {
+            self.dependency_overrides = parse_dependency_section(section, DepKind::Override)?;
+        }
+        Ok(())
+    }
+
     pub fn from_value(value: &Value) -> Result<Self> {
         Self::from_dom(Dom::Yaml(value))
     }
@@ -139,26 +158,13 @@ impl Pubspec {
             has_workspace,
             ..Default::default()
         };
-        for (key, kind, target) in [
-            ("dependencies", DepKind::Main, &mut spec.dependencies),
-            ("dev_dependencies", DepKind::Dev, &mut spec.dev_dependencies),
-            (
-                "dependency_overrides",
-                DepKind::Override,
-                &mut spec.dependency_overrides,
-            ),
+        for (kind, target) in [
+            (DepKind::Main, &mut spec.dependencies),
+            (DepKind::Dev, &mut spec.dev_dependencies),
+            (DepKind::Override, &mut spec.dependency_overrides),
         ] {
-            match value.get(key) {
-                Some(section) if section.is_mapping() => {
-                    for (dep_name, dep_value) in section.entries()? {
-                        let dep = parse_dependency(dep_value, kind)
-                            .with_context(|| format!("dependency `{dep_name}`"))?;
-                        validate_package_name(&dep_name)?;
-                        target.insert(dep_name, dep);
-                    }
-                }
-                Some(other) if !other.is_null() => bail!("`{key}` must be a mapping"),
-                _ => {}
+            if let Some(section) = value.get(kind.section()) {
+                *target = parse_dependency_section(section, kind)?;
             }
         }
         Ok(spec)
@@ -244,6 +250,26 @@ pub(crate) fn json_environment(
         Some(env) => env.environment_pair(),
         None => Ok((None, None)),
     }
+}
+
+fn parse_dependency_section(
+    section: Dom<'_>,
+    kind: DepKind,
+) -> Result<BTreeMap<String, Dependency>> {
+    let mut dependencies = BTreeMap::new();
+    if section.is_null() {
+        return Ok(dependencies);
+    }
+    if !section.is_mapping() {
+        bail!("`{}` must be a mapping", kind.section());
+    }
+    for (name, value) in section.entries()? {
+        let dependency =
+            parse_dependency(value, kind).with_context(|| format!("dependency `{name}`"))?;
+        validate_package_name(&name)?;
+        dependencies.insert(name, dependency);
+    }
+    Ok(dependencies)
 }
 
 fn parse_dependency(value: Dom<'_>, kind: DepKind) -> Result<Dependency> {

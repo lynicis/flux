@@ -1,11 +1,8 @@
 //! Repeat-`get` fast path.
 //!
-//! Once `pubspec.lock` is up to date, the only thing `get` produces is
-//! `.dart_tool/package_config.json`, but rebuilding it means parsing every
-//! package's pubspec in the cache. This module records the finished package
-//! list keyed by the exact inputs that determine it — the pubspec and lock
-//! bytes, the SDK versions, the pub-cache root, and flux's own version — so a
-//! repeated run can skip that parsing entirely.
+//! Once `pubspec.lock` is up to date, `get` only restores the install outputs
+//! in `.dart_tool/`. Cache those outputs to avoid parsing every package's
+//! pubspec again.
 //!
 //! Mutable sources (`path:`, `git:`, and SDK packages) can change without
 //! touching the lock, so their pubspec mtime and length are recorded and
@@ -19,35 +16,29 @@ use crate::resolver::Resolution;
 use crate::sdk::Sdk;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use url::Url;
 
-const CACHE_FORMAT: &str = "flux-warm-1";
+const CACHE_FORMAT: &str = "flux-warm-2";
 
-/// Data returned from a warm cache hit, including pre-serialized graph and
-/// version content so the caller can write all `.dart_tool/` files without
-/// parsing any pubspec.
+/// Install outputs that would otherwise require parsing package pubspecs.
 pub(crate) struct WarmData {
     pub packages: Vec<Entry>,
-    pub package_graph: Option<String>,
-    pub flutter_version: Option<String>,
+    pub package_graph: String,
 }
 
 #[derive(Serialize, Deserialize)]
 struct WarmEntry {
-    /// Hash of the inputs this entry was built from.
+    /// Hash of the input snapshot and cached payload.
     key: String,
     /// The finished `package_config.json` package list.
     packages: Vec<Entry>,
     /// Non-hosted package pubspecs, revalidated on every hit.
     volatile: Vec<Volatile>,
     /// Pre-serialized `package_graph.json` content.
-    #[serde(default)]
-    package_graph: Option<String>,
-    /// Pre-serialized `.dart_tool/version` content.
-    #[serde(default)]
-    flutter_version: Option<String>,
+    package_graph: String,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -61,11 +52,16 @@ struct Volatile {
 pub(crate) struct InputSnapshot {
     pubspec: Vec<u8>,
     lock: Vec<u8>,
+    overrides: Option<String>,
 }
 
 impl InputSnapshot {
-    pub(crate) fn new(pubspec: Vec<u8>, lock: Vec<u8>) -> Self {
-        Self { pubspec, lock }
+    pub(crate) fn new(pubspec: Vec<u8>, lock: Vec<u8>, overrides: Option<String>) -> Self {
+        Self {
+            pubspec,
+            lock,
+            overrides,
+        }
     }
 
     pub(crate) fn read(project_dir: &Path) -> Result<Self> {
@@ -74,6 +70,7 @@ impl InputSnapshot {
                 .context("reading pubspec.yaml for the warm cache")?,
             lock: std::fs::read(project_dir.join("pubspec.lock"))
                 .context("reading pubspec.lock for the warm cache")?,
+            overrides: crate::pubspec::Pubspec::read_dependency_overrides(project_dir)?,
         })
     }
 }
@@ -88,31 +85,43 @@ fn cache_file(warm_dir: &Path, project_dir: &Path) -> PathBuf {
     warm_dir.join(format!("{name}.json"))
 }
 
-fn cache_key(project_dir: &Path, sdk: &Sdk, pubspec: &[u8], lock: &[u8]) -> Result<String> {
-    let cache_root = Cache::new(false)?.root().to_path_buf();
-    let mut buf = Vec::with_capacity(pubspec.len() + lock.len() + 256);
-    buf.extend_from_slice(CACHE_FORMAT.as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(project_dir.as_os_str().as_encoded_bytes());
-    buf.push(0);
-    buf.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(cache_root.as_os_str().as_encoded_bytes());
-    buf.push(0);
-    buf.extend_from_slice(sdk.dart_version.to_string().as_bytes());
-    buf.push(0);
-    if let Some(root) = &sdk.flutter_root {
-        buf.extend_from_slice(root.as_os_str().as_encoded_bytes());
+fn cache_key(
+    project_dir: &Path,
+    sdk: &Sdk,
+    inputs: &InputSnapshot,
+    graph: &str,
+    packages: &[Entry],
+    volatile: &[Volatile],
+) -> Result<String> {
+    let cache = Cache::new(false)?;
+    let dart = sdk.dart_version.to_string();
+    let flutter = sdk.flutter_version.as_ref().map(ToString::to_string);
+    let mut hash = Sha256::new();
+    for part in [
+        CACHE_FORMAT.as_bytes(),
+        project_dir.as_os_str().as_encoded_bytes(),
+        env!("CARGO_PKG_VERSION").as_bytes(),
+        cache.root().as_os_str().as_encoded_bytes(),
+        dart.as_bytes(),
+        sdk.flutter_root
+            .as_deref()
+            .map_or(&[], |root| root.as_os_str().as_encoded_bytes()),
+        flutter.as_deref().unwrap_or_default().as_bytes(),
+        &inputs.pubspec,
+        &inputs.lock,
+    ] {
+        hash.update(part);
+        hash.update([0]);
     }
-    buf.push(0);
-    if let Some(flutter) = &sdk.flutter_version {
-        buf.extend_from_slice(flutter.to_string().as_bytes());
+    if let Some(overrides) = &inputs.overrides {
+        hash.update([1]);
+        hash.update(overrides.len().to_le_bytes());
+        hash.update(overrides.as_bytes());
     }
-    buf.push(0);
-    buf.extend_from_slice(pubspec);
-    buf.push(0);
-    buf.extend_from_slice(lock);
-    Ok(cache::sha256_hex(&buf))
+    // Bind the whole payload to its inputs so partial entries also miss.
+    serde_json::to_writer(&mut hash, &(packages, volatile))?;
+    hash.update(graph.as_bytes());
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 /// Return the cached package list when the inputs and every recorded package
@@ -126,14 +135,21 @@ pub(crate) fn lookup_in(
     let Ok(inputs) = InputSnapshot::read(project_dir) else {
         return Ok(None);
     };
-    let expected = cache_key(project_dir, sdk, &inputs.pubspec, &inputs.lock)?;
     let Ok(text) = std::fs::read(&file) else {
         return Ok(None);
     };
     let Ok(entry) = serde_json::from_slice::<WarmEntry>(&text) else {
         return Ok(None);
     };
-    if entry.key != expected
+    if entry.key
+        != cache_key(
+            project_dir,
+            sdk,
+            &inputs,
+            &entry.package_graph,
+            &entry.packages,
+            &entry.volatile,
+        )?
         || !volatile_matches(&entry.volatile)
         || !packages_present(&entry.packages)
     {
@@ -142,7 +158,6 @@ pub(crate) fn lookup_in(
     Ok(Some(WarmData {
         packages: entry.packages,
         package_graph: entry.package_graph,
-        flutter_version: entry.flutter_version,
     }))
 }
 
@@ -153,12 +168,20 @@ pub(crate) fn record(
     project_dir: &Path,
     sdk: &Sdk,
     inputs: Option<&InputSnapshot>,
-    root: &Pubspec,
     resolution: &Resolution,
     packages: Vec<Entry>,
+    package_graph: String,
 ) {
     if let (Some(dir), Some(inputs)) = (warm_dir, inputs) {
-        let _ = record_in(dir, project_dir, sdk, inputs, root, resolution, packages);
+        let _ = record_in(
+            dir,
+            project_dir,
+            sdk,
+            inputs,
+            resolution,
+            packages,
+            package_graph,
+        );
     }
 }
 
@@ -167,16 +190,15 @@ pub(crate) fn record_in(
     project_dir: &Path,
     sdk: &Sdk,
     inputs: &InputSnapshot,
-    root: &Pubspec,
     resolution: &Resolution,
     packages: Vec<Entry>,
+    package_graph: String,
 ) -> Result<()> {
     let file = cache_file(warm_dir, project_dir);
     let current = InputSnapshot::read(project_dir)?;
     if &current != inputs {
         return Ok(());
     }
-    let key = cache_key(project_dir, sdk, &inputs.pubspec, &inputs.lock)?;
 
     let mut volatile = Vec::new();
     for package in resolution.packages.values() {
@@ -192,15 +214,19 @@ pub(crate) fn record_in(
         volatile.push(entry);
     }
 
-    let package_graph = build_package_graph(root, resolution).ok();
-    let flutter_version = sdk.flutter_version.as_ref().map(|v| format!("{v}\n"));
-
+    let key = cache_key(
+        project_dir,
+        sdk,
+        inputs,
+        &package_graph,
+        &packages,
+        &volatile,
+    )?;
     let entry = WarmEntry {
         key,
         packages,
         volatile,
         package_graph,
-        flutter_version,
     };
     let text = serde_json::to_vec(&entry)?;
     if let Some(parent) = file.parent() {
@@ -208,38 +234,6 @@ pub(crate) fn record_in(
     }
     cache::atomic_write(&file, text)?;
     Ok(())
-}
-
-fn build_package_graph(root: &Pubspec, resolution: &Resolution) -> Result<String> {
-    use crate::package_config::{GraphPackage, PackageGraph};
-
-    let mut graph_packages = Vec::with_capacity(resolution.packages.len() + 1);
-    for package in resolution.packages.values() {
-        graph_packages.push(GraphPackage {
-            name: package.name.clone(),
-            version: package.version.to_string(),
-            dependencies: package.pubspec.dependencies.keys().cloned().collect(),
-            dev_dependencies: Vec::new(),
-        });
-    }
-    let dev_deps: Vec<String> = root.dev_dependencies.keys().cloned().collect();
-    graph_packages.push(GraphPackage {
-        name: root.name.clone(),
-        version: root
-            .version
-            .as_ref()
-            .map(|v| v.to_string())
-            .unwrap_or_default(),
-        dependencies: root.dependencies.keys().cloned().collect(),
-        dev_dependencies: dev_deps,
-    });
-
-    let graph = PackageGraph {
-        roots: vec![root.name.clone()],
-        packages: graph_packages,
-        config_version: 1,
-    };
-    Ok(serde_json::to_string_pretty(&graph)? + "\n")
 }
 
 fn resolved_volatile(package: &crate::resolver::ResolvedPackage) -> Option<Volatile> {
@@ -322,15 +316,14 @@ mod tests {
         packages: Vec<Entry>,
         volatile: Vec<Volatile>,
     ) {
-        let pubspec = std::fs::read(project_dir.join("pubspec.yaml")).unwrap();
-        let lock = std::fs::read(project_dir.join("pubspec.lock")).unwrap();
-        let key = cache_key(project_dir, sdk, &pubspec, &lock).unwrap();
+        let inputs = InputSnapshot::read(project_dir).unwrap();
+        let graph = r#"{"configVersion":1,"roots":["app"],"packages":[{"name":"app","version":"","dependencies":["pkg"]},{"name":"pkg","version":"1.0.0","dependencies":[]}]}"#.to_owned();
+        let key = cache_key(project_dir, sdk, &inputs, &graph, &packages, &volatile).unwrap();
         let entry = WarmEntry {
             key,
             packages,
             volatile,
-            package_graph: None,
-            flutter_version: None,
+            package_graph: graph,
         };
         std::fs::create_dir_all(warm).unwrap();
         cache::atomic_write(
@@ -439,21 +432,20 @@ mod tests {
         );
         let inputs = InputSnapshot::read(&project).unwrap();
         let root = Pubspec::parse("name: app\n").unwrap();
+        let graph = package_config::serialize_graph(&root, &resolution).unwrap();
 
         record_in(
             &warm,
             &project,
             &sdk,
             &inputs,
-            &root,
             &resolution,
             packages.clone(),
+            graph,
         )
         .unwrap();
         let data = lookup_in(&warm, &project, &sdk).unwrap().unwrap();
         assert_eq!(data.packages, packages);
-        assert!(data.package_graph.is_some());
-        assert!(data.flutter_version.is_some());
 
         // A path package's pubspec is stat-checked on every hit.
         std::fs::write(pkg.join("pubspec.yaml"), "name: pkg\n# changed\n").unwrap();
@@ -472,13 +464,14 @@ mod tests {
         );
         let inputs = InputSnapshot::read(&project).unwrap();
         let root = Pubspec::parse("name: app\n").unwrap();
+        let graph = package_config::serialize_graph(&root, &resolution).unwrap();
         std::fs::write(
             pkg.join("pubspec.yaml"),
             "name: pkg\nenvironment:\n  sdk: ^3.0.0\n",
         )
         .unwrap();
 
-        record_in(&warm, &project, &sdk, &inputs, &root, &resolution, packages).unwrap();
+        record_in(&warm, &project, &sdk, &inputs, &resolution, packages, graph).unwrap();
         assert!(!cache_file(&warm, &project).exists());
     }
 
@@ -494,9 +487,10 @@ mod tests {
         );
         let inputs = InputSnapshot::read(&project).unwrap();
         let root = Pubspec::parse("name: app\n").unwrap();
+        let graph = package_config::serialize_graph(&root, &resolution).unwrap();
         std::fs::remove_file(pkg.join("pubspec.yaml")).unwrap();
 
-        record_in(&warm, &project, &sdk, &inputs, &root, &resolution, packages).unwrap();
+        record_in(&warm, &project, &sdk, &inputs, &resolution, packages, graph).unwrap();
         assert!(!cache_file(&warm, &project).exists());
     }
 
@@ -512,8 +506,9 @@ mod tests {
         );
         let inputs = InputSnapshot::read(&project).unwrap();
         let root = Pubspec::parse("name: app\n").unwrap();
+        let graph = package_config::serialize_graph(&root, &resolution).unwrap();
 
-        record_in(&warm, &project, &sdk, &inputs, &root, &resolution, packages).unwrap();
+        record_in(&warm, &project, &sdk, &inputs, &resolution, packages, graph).unwrap();
         assert!(lookup_in(&warm, &project, &sdk).unwrap().is_some());
 
         std::fs::write(pkg.join("pubspec.yaml"), "name: pkg\n# changed\n").unwrap();
@@ -532,9 +527,10 @@ mod tests {
         );
         let inputs = InputSnapshot::read(&project).unwrap();
         let root = Pubspec::parse("name: app\n").unwrap();
+        let graph = package_config::serialize_graph(&root, &resolution).unwrap();
         std::fs::write(project.join("pubspec.yaml"), "name: app\n# edited\n").unwrap();
 
-        record_in(&warm, &project, &sdk, &inputs, &root, &resolution, packages).unwrap();
+        record_in(&warm, &project, &sdk, &inputs, &resolution, packages, graph).unwrap();
         assert!(!cache_file(&warm, &project).exists());
     }
 }

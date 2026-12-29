@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 use flux::commands;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -96,10 +97,11 @@ enum Command {
         json: bool,
     },
     /// Run tests with Flutter or the SDK-free Dart interpreter
-    Test {
-        /// Dart file relative to the project root (defaults to test/**/*_test.dart)
-        file: Option<PathBuf>,
-    },
+    #[command(
+        override_usage = "flux test [FLUTTER OPTIONS] [FILE|DIRECTORY ...]",
+        after_help = "Standalone Dart projects accept a single optional file."
+    )]
+    Test,
     /// Run a script from flux.yaml
     Run {
         /// List the available scripts
@@ -119,12 +121,88 @@ enum Command {
     },
 }
 
+// The open Flutter option set cannot be parsed by Clap without losing unknown
+// arguments or its `--` separator. Let Clap parse only the Flux globals.
+fn test_args(argv: &mut Vec<OsString>) -> Vec<OsString> {
+    let mut prefix = argv.iter().enumerate().skip(1);
+    let test_index = loop {
+        let Some((index, arg)) = prefix.next() else {
+            return Vec::new();
+        };
+        if arg == "test" {
+            break index;
+        }
+        match global_arg(arg) {
+            Some(true) => {
+                prefix.next();
+            }
+            Some(false) => {}
+            None => return Vec::new(),
+        }
+    };
+
+    let mut tail = argv.split_off(test_index + 1).into_iter();
+    let mut forwarded = Vec::new();
+    while let Some(arg) = tail.next() {
+        if flux::flutter_option_takes_value(&arg) {
+            forwarded.push(arg);
+            forwarded.extend(tail.next());
+            continue;
+        }
+        match global_arg(&arg) {
+            Some(separate_value) => {
+                argv.push(arg);
+                if separate_value && let Some(value) = tail.next() {
+                    argv.push(value);
+                }
+            }
+            None => {
+                let end_of_options = arg == "--";
+                forwarded.push(arg);
+                if end_of_options {
+                    forwarded.extend(tail);
+                    break;
+                }
+            }
+        }
+    }
+    forwarded
+}
+
+// Some(true) means the global takes its value from the following argument.
+fn global_arg(arg: &OsStr) -> Option<bool> {
+    let bytes = arg.as_encoded_bytes();
+    match bytes {
+        b"--directory" => Some(true),
+        b"--verbose" => Some(false),
+        _ if bytes.starts_with(b"--directory=") => Some(false),
+        [b'-', first, ..] if *first == b'C' || *first == b'v' => {
+            let rest = bytes[1..].iter().position(|&c| c != b'v');
+            match rest.map_or(&[][..], |index| &bytes[index + 1..]) {
+                [] => Some(false),
+                [b'C', value @ ..] => Some(value.is_empty()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn main() {
+    let mut argv: Vec<_> = std::env::args_os().collect();
+    if argv.len() == 2 && argv[1] == "__flux_compiler_daemon_v1" {
+        if let Err(error) = commands::flutter_compiler_daemon() {
+            eprintln!("error: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let flutter_args = test_args(&mut argv);
     let Cli {
         directory,
         verbose,
         command,
-    } = Cli::parse();
+    } = Cli::parse_from(argv);
     let dir = directory.as_deref();
     let verbose = verbose > 0;
 
@@ -148,7 +226,7 @@ fn main() {
         Command::Deps { dev, json } => commands::deps(dir, dev, json, verbose),
         Command::Search { query, limit, json } => commands::search(&query.join(" "), limit, json),
         Command::Info { package, json } => commands::info(&package, json),
-        Command::Test { file } => commands::test(dir, file.as_deref()),
+        Command::Test => commands::test(dir, &flutter_args, verbose),
         Command::Run { list, script, args } => commands::run(dir, list, script.as_deref(), &args),
         Command::Clean { all } => commands::clean(dir, all),
     };
@@ -156,6 +234,9 @@ fn main() {
     if let Err(error) = result {
         if let Some(exit) = error.downcast_ref::<flux::scripts::ScriptExit>() {
             std::process::exit(exit.0);
+        }
+        if let Some(argument) = error.downcast_ref::<clap::Error>() {
+            argument.exit();
         }
         eprintln!("error: {error:#}");
         std::process::exit(1);

@@ -1,6 +1,6 @@
 [package]
 name = "flux-pm"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.92"
 description = "A Flutter package manager and script runner in Rust"
@@ -28,9 +28,27 @@ flate2 = { version = "1", features = ["zlib-rs"] }
 tar = "0.4"
 url = "2"
 time = { version = "0.3", features = ["formatting"] }
-
-[dev-dependencies]
+base64 = "0.22"
+ring = "0.17"
 tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_IO",
+  "Win32_System_JobObjects",
+  "Win32_System_Pipes",
+  "Win32_System_ProcessStatus",
+  "Win32_System_Threading",
+] }
 
 [lib]
 name = "flux"

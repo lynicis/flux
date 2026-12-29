@@ -1,0 +1,122 @@
+name: Flutter runner public release qualification
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['qualification/flutter-test-runner']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flutter-qualification-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  FLUX_DEV_FLUTTER_RUNNER: '1'
+  NO_PROXY: 127.0.0.1,localhost
+  FLUTTER_SUPPRESS_ANALYTICS: 'true'
+
+jobs:
+  correctness:
+    name: Stable correctness (${{ matrix.flutter }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Official Linux, macOS and Windows SDK archives list these stable lines.
+        flutter: ['3.50.4', '3.47.9']
+    uses: ./.github/workflows/flutter-runner.yml
+    with:
+      flutter-version: ${{ matrix.flutter }}
+      release-checks: true
+
+  randomized:
+    name: 100 seeded lifetime races (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: flutter-release-races
+          save-if: false
+      - name: Run the seeded release stress test
+        env:
+          FLUX_QUALIFICATION_OUT: ${{ runner.temp }}/flutter-race-evidence
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory $env:FLUX_QUALIFICATION_OUT | Out-Null
+          cargo test --release --locked --test flutter_test daemon::release_races::daemon_release_randomized -- --ignored --exact
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: flutter-qualification-races-${{ matrix.os }}
+          path: ${{ runner.temp }}/flutter-race-evidence
+          if-no-files-found: error
+
+  public-benchmarks:
+    name: Public paired benchmarks; timings advisory (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: flutter-release-benchmark
+          save-if: false
+      - uses: ./.github/actions/flutter-runner-sdk
+        with:
+          flutter-version: '3.50.4'
+          evidence: ${{ runner.temp }}/flutter-benchmark-evidence
+      - name: Compare independent paired invocations of the release CLI
+        run: cargo test --release --locked --test test_benchmark flutter_runner_public_qualification -- --ignored --exact
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: flutter-qualification-public-${{ matrix.os }}
+          path: ${{ runner.temp }}/flutter-benchmark-evidence
+          if-no-files-found: error
+
+  public-report:
+    name: Validate public evidence (does not qualify a release)
+    if: ${{ always() && !cancelled() }}
+    needs: [correctness, randomized, public-benchmarks]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Test the evidence validator
+        run: python .github/scripts/flutter_runner_qualification_test.py
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: flutter-qualification-*
+          path: qualification-evidence
+      - name: Write public report
+        run: python .github/scripts/flutter_runner_qualification.py validate qualification-evidence --commit "$GITHUB_SHA" --summary qualification-report/report.md --public-only
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: flutter-qualification-public-report
+          path: qualification-report
+          if-no-files-found: error

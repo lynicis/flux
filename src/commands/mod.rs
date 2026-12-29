@@ -14,8 +14,9 @@ use crate::pubdev::{Client, SharedHttp};
 use crate::pubspec::{self, Pubspec};
 use crate::resolver::{HostedVersionFloors, LockedPackages, Resolution, Resolver};
 use crate::scripts;
-use crate::sdk::{self, Sdk};
+use crate::sdk::Sdk;
 use anyhow::{Context, Result, bail};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -24,6 +25,7 @@ pub struct Project {
     pub dir: PathBuf,
     pub pubspec: Pubspec,
     pub text: String,
+    pub(crate) overrides: Option<String>,
     pub sdk: Sdk,
     pub cache: Cache,
     pub client: Client,
@@ -39,7 +41,9 @@ impl Project {
 
     /// Load a project whose directory and SDK are already resolved.
     pub fn load_at(dir: PathBuf, sdk: Sdk, offline: bool, verbose: bool) -> Result<Self> {
-        let (pubspec, text) = Pubspec::load(&dir.join("pubspec.yaml"))?;
+        let (mut pubspec, text) = Pubspec::load(&dir.join("pubspec.yaml"))?;
+        let overrides = Pubspec::read_dependency_overrides(&dir)?;
+        pubspec.apply_dependency_overrides(overrides.as_deref())?;
         let http = SharedHttp::default();
         let cache = Cache::new_with_http(offline, http.clone())?;
         let client =
@@ -72,6 +76,7 @@ impl Project {
             dir,
             pubspec,
             text,
+            overrides,
             sdk,
             cache,
             client,
@@ -258,9 +263,8 @@ pub fn run(dir: Option<&Path>, list: bool, script: Option<&str>, args: &[String]
     scripts::execute(&project_dir, &config, script, args)
 }
 
-pub fn test(dir: Option<&Path>, file: Option<&Path>) -> Result<()> {
+pub fn test(dir: Option<&Path>, args: &[OsString], verbose: bool) -> Result<()> {
     let root = find_project_dir(dir)?;
-    let file = file.map(|path| root.join(path));
     // The lock may record Flutter dependencies not visible in local manifests.
     let lock_path = root.join("pubspec.lock");
     let needs_flutter = pubspec::requires_flutter(&root)?
@@ -274,23 +278,39 @@ pub fn test(dir: Option<&Path>, file: Option<&Path>) -> Result<()> {
                         matches!(&package.source, LockSource::Sdk { name } if name == "flutter")
                     })
                 });
-    if !needs_flutter {
-        return crate::dart_test::run(&root, file);
+    if needs_flutter {
+        return crate::flutter_test::run(&root, args, verbose);
     }
 
-    let flutter = sdk::find_flutter_executable()
-        .context("could not find Flutter; set FLUTTER_ROOT or add flutter to PATH")?;
-    let status = std::process::Command::new(absolute(&flutter)?)
-        .current_dir(root)
-        .args(["test", "--no-pub"])
-        .args(file)
-        .status()
-        .with_context(|| format!("running flutter test via {}", flutter.display()))?;
-    scripts::ScriptExit::check(status)
+    let mut file = None;
+    let mut options = true;
+    for arg in args {
+        if options && arg == "--" {
+            options = false;
+            continue;
+        }
+        let bytes = arg.as_encoded_bytes();
+        if file.is_some() || options && bytes.len() > 1 && bytes.starts_with(b"-") {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::UnknownArgument,
+                "standalone Dart tests accept at most one file and no test options",
+            )
+            .into());
+        }
+        file = Some(root.join(arg));
+    }
+    crate::dart_test::run(&root, file)
+}
+
+#[doc(hidden)]
+pub fn flutter_compiler_daemon() -> Result<()> {
+    crate::flutter_test::compiler_daemon()
 }
 
 pub fn clean(dir: Option<&Path>, all: bool) -> Result<()> {
     let dir = find_project_dir(dir)?;
+    let _guard = crate::flutter_test::lifecycle::project_guard(&dir, true)?;
+    crate::flutter_test::lifecycle::stop_daemon(&dir)?;
 
     let mut targets: Vec<(&str, bool)> = vec![
         ("build", true),
@@ -398,6 +418,7 @@ pub(crate) mod test_helpers {
         let client = Client::new(true).unwrap();
         let pubspec = Pubspec::parse(pubspec_yaml).unwrap();
         Project {
+            overrides: None,
             dir: root.to_path_buf(),
             pubspec,
             text: pubspec_yaml.to_string(),

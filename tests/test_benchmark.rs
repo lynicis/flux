@@ -5,6 +5,13 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
+#[path = "fixtures/flutter_runner/oracle.rs"]
+mod oracle;
+#[path = "fixtures/flutter_runner/qualification.rs"]
+mod qualification;
+#[path = "fixtures/flutter_runner/qualification_host.rs"]
+mod qualification_host;
+
 const CALCULATOR: &str = include_str!("fixtures/standalone_test/calculator.dart");
 const SUITE: &str = include_str!("fixtures/standalone_test/calculator_test.dart");
 const FLUX: &str = env!("CARGO_BIN_EXE_flux");
@@ -141,6 +148,82 @@ fn flux_test_vs_sdk_runners() -> Result<()> {
         "flutter test --no-pub",
         runs,
     )
+}
+
+#[test]
+fn qualification_uses_ratio_of_medians_and_keeps_slow_pairs_in_p95() {
+    let (median, p95) = qualification::distribution(&[1, 3, 7, 100]);
+    assert_eq!((median, p95), (5.0, 100));
+    let (median, p95) = qualification::distribution(&[3]);
+    assert_eq!((median, p95), (3.0, 3));
+}
+
+#[test]
+fn qualification_rejects_fallback_wrong_compiler_and_missing_invocation_evidence() {
+    let good = serde_json::json!({
+        "version": 1, "route": "direct", "compiler": "daemon_incremental",
+        "exit_code": 0, "recoveries": 0,
+        "phases_us": {"admission": 0, "probe": 0, "compiler": 0, "bundle": 0,
+            "hooks": 0, "native": 0, "assembly": 0, "workers": 0, "total": 1},
+        "cache": {"kernel": ["miss"], "kernel_storage": ["pinned"]}
+    });
+    assert!(qualification::invocation(&good, "daemon_incremental", 0).is_ok());
+    assert!(qualification::invocation(&serde_json::Value::Null, "daemon_incremental", 0).is_err());
+    for (field, value) in [("route", "flutter_fallback"), ("compiler", "stateless")] {
+        let mut invalid = good.clone();
+        invalid[field] = serde_json::json!(value);
+        assert!(qualification::invocation(&invalid, "daemon_incremental", 0).is_err());
+    }
+}
+
+#[test]
+fn qualification_detects_lost_duplicate_cases_and_worker_replay() {
+    use flux::CaseName;
+    use serde_json::json;
+
+    let path = "test/duplicate_test.dart";
+    let expected = oracle::Oracle {
+        suites: [path.to_owned()].into(),
+        cases: (0..2)
+            .map(|_| {
+                (
+                    path.to_owned(),
+                    CaseName::normalize("duplicate", std::iter::empty()),
+                    "passed",
+                )
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let case = json!({"suite": path, "name": "duplicate", "outcome": "passed"});
+    let mut evidence = json!({
+        "selected": [{"path":path}], "uncompiled": [], "worker_launches": [path],
+        "cases": [case, case],
+    });
+    expected.compare(&evidence).unwrap();
+    evidence["cases"] = json!([case]);
+    assert!(expected.compare(&evidence).is_err());
+    evidence["cases"] = json!([case, case]);
+    evidence["worker_launches"] = json!([path, path]);
+    assert!(expected.compare(&evidence).is_err());
+}
+
+#[test]
+#[ignore = "opt in with a release build, the seeded public SDK, and FLUX_QUALIFICATION_OUT"]
+fn flutter_runner_public_smoke() -> Result<()> {
+    qualification::run("smoke")
+}
+
+#[test]
+#[ignore = "opt in: 10 warm pairs or three cold pairs per public workload and mode"]
+fn flutter_runner_public_qualification() -> Result<()> {
+    qualification::run("public")
+}
+
+#[test]
+#[ignore = "opt in locally: controlled reference host and disposable private exports"]
+fn flutter_runner_garage_qualification() -> Result<()> {
+    qualification::run("garage")
 }
 
 #[test]

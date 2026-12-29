@@ -4,6 +4,9 @@ pub(crate) const MAX_CONCURRENT_REQUESTS: usize = 16;
 pub mod cache;
 pub mod commands;
 mod dart_test;
+mod flutter_test;
+#[doc(hidden)]
+pub use flutter_test::{CaseName, flutter_option_takes_value};
 pub mod lockfile;
 pub mod package_config;
 pub mod provider;

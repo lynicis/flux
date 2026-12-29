@@ -1,0 +1,17 @@
+name: flutter_runner_ci_fixture
+publish_to: none
+environment:
+  sdk: '>=3.4.0 <4.0.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  meta: 1.19.0
+  stack_trace: 1.12.2
+  hooks: 2.2.0
+  code_assets: 2.2.0
+  data_assets: 0.20.0
+  objective_c: 9.6.4
+  sqlite3: 3.9.3
+dev_dependencies:
+  flutter_test:
+    sdk: flutter

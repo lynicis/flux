@@ -51,6 +51,7 @@ fn apply(
     let warm_inputs = warm::InputSnapshot::new(
         new_text.unwrap_or(&project.text).as_bytes().to_vec(),
         plan.lock.render().into_bytes(),
+        project.overrides.clone(),
     );
     let missing = missing_hosted(&project.cache, &plan.resolution);
     if !missing.is_empty() {
@@ -74,9 +75,7 @@ fn apply(
     Ok(())
 }
 
-/// Write everything a successful resolution produces: the package config, and
-/// the warm-cache entry that lets the next `get` skip the work. The package
-/// list is built once and shared by both.
+/// Write the project outputs and record those same outputs for the next `get`.
 fn write_outputs(
     project: &Project,
     root: &Pubspec,
@@ -85,15 +84,16 @@ fn write_outputs(
     warm_inputs: Option<&warm::InputSnapshot>,
 ) -> Result<()> {
     let packages = package_config::entries(root, resolution, &project.cache)?;
-    package_config::write_entries(&project.dir, root, resolution, &project.sdk, &packages)?;
+    let package_graph =
+        package_config::write_entries(&project.dir, root, resolution, &project.sdk, &packages)?;
     warm::record(
         warm_dir,
         &project.dir,
         &project.sdk,
         warm_inputs,
-        root,
         resolution,
         packages,
+        package_graph,
     );
     Ok(())
 }
@@ -199,11 +199,11 @@ fn run_get(
         && let Some(dir) = warm_dir.as_deref()
         && let Ok(Some(warm_data)) = warm::lookup_in(dir, &project_dir, &sdk)
     {
-        package_config::write_entries_from_warm(
+        package_config::write_install_outputs(
             &project_dir,
             &warm_data.packages,
-            warm_data.package_graph.as_deref(),
-            warm_data.flutter_version.as_deref(),
+            &warm_data.package_graph,
+            &sdk,
         )?;
         println!("Got dependencies!");
         return Ok(());
@@ -629,7 +629,8 @@ pub fn add(
         );
     }
 
-    let new_pubspec = Pubspec::parse(&text).context("editing pubspec.yaml")?;
+    let mut new_pubspec = Pubspec::parse(&text).context("editing pubspec.yaml")?;
+    new_pubspec.apply_dependency_overrides(project.overrides.as_deref())?;
     println!("Resolving dependencies...");
     let plan = plan(&project, &new_pubspec, project.locked_packages(), false)?;
     let warm = warm::warm_dir();
@@ -658,7 +659,8 @@ pub fn remove(dir: Option<&Path>, names: &[String], dry_run: bool, verbose: bool
         text = pubspec::remove_dependency(&text, DepKind::Main.section(), name);
         text = pubspec::remove_dependency(&text, DepKind::Dev.section(), name);
     }
-    let new_pubspec = Pubspec::parse(&text).context("editing pubspec.yaml")?;
+    let mut new_pubspec = Pubspec::parse(&text).context("editing pubspec.yaml")?;
+    new_pubspec.apply_dependency_overrides(project.overrides.as_deref())?;
     println!("Resolving dependencies...");
     let plan = plan(&project, &new_pubspec, project.locked_packages(), false)?;
     let warm = warm::warm_dir();
@@ -1078,16 +1080,8 @@ mod tests {
         let sdk = Sdk::from_flutter_root(&root.join("flutter")).unwrap();
         let inputs = warm::InputSnapshot::read(&project).unwrap();
         let root_pubspec = Pubspec::parse("name: app\n").unwrap();
-        warm::record_in(
-            &warm,
-            &project,
-            &sdk,
-            &inputs,
-            &root_pubspec,
-            &resolution,
-            packages,
-        )
-        .unwrap();
+        let graph = package_config::serialize_graph(&root_pubspec, &resolution).unwrap();
+        warm::record_in(&warm, &project, &sdk, &inputs, &resolution, packages, graph).unwrap();
 
         run_get(
             Some(warm),
@@ -1125,16 +1119,8 @@ mod tests {
         let sdk = Sdk::from_flutter_root(&root.join("flutter")).unwrap();
         let inputs = warm::InputSnapshot::read(&project).unwrap();
         let root_pubspec = Pubspec::parse("name: app\n").unwrap();
-        warm::record_in(
-            &warm,
-            &project,
-            &sdk,
-            &inputs,
-            &root_pubspec,
-            &resolution,
-            packages,
-        )
-        .unwrap();
+        let graph = package_config::serialize_graph(&root_pubspec, &resolution).unwrap();
+        warm::record_in(&warm, &project, &sdk, &inputs, &resolution, packages, graph).unwrap();
 
         for (dry_run, verbose) in [(true, false), (false, true)] {
             let error = run_get(
