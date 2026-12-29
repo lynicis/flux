@@ -23,6 +23,7 @@ It shares the pub cache and writes a pub-compatible `pubspec.lock` and
 | Chocolatey | `choco install flux-cli` |
 | Ubuntu (PPA) | `sudo add-apt-repository ppa:lynicis/flux && sudo apt install flux` |
 | Cargo (Rust 1.92+) | `cargo install flux-pm` |
+| NPM | `npm i -g flux-pm` |
 
 ### Agent Skills
 
