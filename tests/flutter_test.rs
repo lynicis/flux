@@ -3487,22 +3487,65 @@ fn direct_delegates_suite_annotations_without_probing() {
 }
 
 #[test]
-fn direct_delegates_before_start_when_a_dependency_requires_plugin_preparation() {
+fn direct_delegates_before_start_when_host_dart_plugin_support_is_unproven() {
     if option_env!("FLUX_DEV_FLUTTER_RUNNER") != Some("1") {
         return;
     }
     let fixture = DirectSdk::new();
     let plugin = fixture.sdk.join("packages/flutter_test/pubspec.yaml");
-    let mut manifest = fs::OpenOptions::new().append(true).open(plugin).unwrap();
     writeln!(
-        manifest,
+        fs::OpenOptions::new().append(true).open(&plugin).unwrap(),
         "flutter:\n  plugin:\n    platforms:\n      {}:\n        dartPluginClass: Fixture",
         std::env::consts::OS,
     )
     .unwrap();
-    let output = fixture.command().output().unwrap();
-    assert_eq!(output.status.code(), Some(7), "{output:?}");
-    assert!(fixture.launches().is_empty());
+    let assert_fallback = |case: &str, args: &[&str]| {
+        let output = fixture.command().args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(7), "{case}: {output:?}");
+        assert!(fixture.launches().is_empty(), "{case}: {output:?}");
+    };
+    assert_fallback("unknown SDK", &[]);
+
+    let cache = fixture.sdk.join("bin/cache");
+    fs::write(cache.join("dart-sdk/version"), "3.14.4").unwrap();
+    let mut version = json!({
+        "frameworkVersion": "3.50.4",
+        "channel": "stable",
+        "repositoryUrl": "https://github.com/flutter/flutter.git",
+        "frameworkRevision": "fd84ba6db81a704a5cc59ea539c3ecc244c930b0",
+        "engineRevision": "9cd60c2018612c4602571f959abc20236181c996",
+        "dartSdkVersion": "3.14.4"
+    });
+    let version_file = cache.join("flutter.version.json");
+    fs::write(&version_file, version.to_string()).unwrap();
+    assert_fallback("mismatched full framework revision", &[]);
+
+    version["frameworkRevision"] = json!("fd84ba6db81a704a5cc59ea539c3ecc244c930b3");
+    fs::write(&version_file, version.to_string()).unwrap();
+    fs::write(cache.join("dart-sdk/version"), "3.14.3").unwrap();
+    assert_fallback("mismatched bundled Dart version", &[]);
+    fs::write(cache.join("dart-sdk/version"), "3.14.4").unwrap();
+    assert_fallback(
+        "custom Dart plugin registrant",
+        &["--dart-define=flutter.dart_plugin_registrant=custom.dart"],
+    );
+
+    let root_manifest = fixture.root.join("pubspec.yaml");
+    let manifest = fs::read_to_string(&root_manifest).unwrap();
+    fs::write(
+        &root_manifest,
+        manifest.replace("flutter: {}", "flutter:\n  plugin: invalid"),
+    )
+    .unwrap();
+    assert_fallback("malformed plugin in another manifest", &[]);
+
+    fs::write(root_manifest, manifest).unwrap();
+    writeln!(
+        fs::OpenOptions::new().append(true).open(plugin).unwrap(),
+        "environment:\n  flutter: false"
+    )
+    .unwrap();
+    assert_fallback("malformed Flutter plugin constraint", &[]);
 }
 
 #[test]

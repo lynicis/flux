@@ -4,6 +4,7 @@ pub(in crate::flutter_test) mod daemon;
 mod hooks;
 mod isolation;
 mod kernel_cache;
+mod plugins;
 mod probe;
 pub(in crate::flutter_test) mod process;
 mod reporter;
@@ -266,21 +267,20 @@ pub(super) fn admit<'a>(
         .into_iter()
         .map(|path| suite_configuration(&root, path))
         .collect::<Result<_>>()?;
-    for package in closure.values() {
-        let manifest: serde_norway::Value =
+    let mut declarations = Vec::new();
+    let mut host_dart_plugin = false;
+    for (name, package) in closure {
+        let mut manifest: serde_norway::Value =
             serde_norway::from_slice(&fs::read(package.join("pubspec.yaml"))?)?;
-        let flutter = &manifest["flutter"];
+        let Some(flutter) = manifest.get_mut("flutter") else {
+            continue;
+        };
         if !flutter.is_null() && !flutter.is_mapping() {
             return Err(InvalidBundleInput("expected a flutter map").into());
         }
         if !flutter["generate"].is_null() && !flutter["generate"].is_bool() {
             return Err(InvalidBundleInput("flutter generate must be a boolean").into());
         }
-        let host_plugin = &flutter["plugin"]["platforms"][std::env::consts::OS];
-        ensure!(
-            host_plugin["dartPluginClass"].is_null(),
-            "host Dart plugin registration needs Flutter"
-        );
         if package == &root && flutter["generate"].as_bool() == Some(true) {
             check_localizations(&root)?;
         }
@@ -292,6 +292,34 @@ pub(super) fn admit<'a>(
                 request.flavor = Some(default_flavor.to_owned());
             }
         }
+        if let Some(plugin) = flutter
+            .as_mapping_mut()
+            .and_then(|map| map.remove("plugin"))
+        {
+            host_dart_plugin = host_dart_plugin
+                || plugin["platforms"][std::env::consts::OS]
+                    .get("dartPluginClass")
+                    .is_some();
+            let environment = manifest
+                .as_mapping_mut()
+                .and_then(|map| map.remove("environment"))
+                .unwrap_or(serde_norway::Value::Null);
+            declarations.push(plugins::Declaration {
+                name,
+                plugin,
+                environment,
+            });
+        }
+    }
+    if host_dart_plugin {
+        ensure!(
+            !request
+                .defines
+                .iter()
+                .any(|define| define.starts_with("-Dflutter.dart_plugin_registrant=")),
+            "custom Dart plugin registrant needs Flutter"
+        );
+        plugins::validate(&declarations)?;
     }
     if let Some(flavor) = &request.flavor {
         request
@@ -308,7 +336,7 @@ pub(super) fn admit<'a>(
         .all(|key| std::env::var_os(key).is_none()),
         "reserved Flutter defines in the environment require Flutter"
     );
-    let sdk = SdkArtifacts::discover(launcher)?;
+    let sdk = SdkArtifacts::discover(launcher, host_dart_plugin)?;
     let flutter_test = sdk
         .root
         .join("packages/flutter_test")
@@ -704,7 +732,7 @@ struct SdkArtifacts {
 }
 
 impl SdkArtifacts {
-    fn discover(launcher: &Path) -> Result<Self> {
+    fn discover(launcher: &Path, host_dart_plugin: bool) -> Result<Self> {
         let launcher = launcher
             .canonicalize()
             .context("resolving Flutter SDK launcher")?;
@@ -746,6 +774,38 @@ impl SdkArtifacts {
         let version: serde_json::Value = serde_json::from_slice(
             &fs::read(&versions[0]).context("Flutter SDK identity is unavailable")?,
         )?;
+        if host_dart_plugin {
+            // These exact stock SDKs omit the registrant from ordinary JIT test compilation.
+            ensure!(
+                version["channel"].as_str() == Some("stable")
+                    && matches!(
+                        (
+                            version["frameworkVersion"].as_str(),
+                            version["frameworkRevision"].as_str(),
+                            version["engineRevision"].as_str(),
+                            version["dartSdkVersion"].as_str(),
+                        ),
+                        (
+                            Some("3.47.9"),
+                            Some("c197ca5199e9ee5661e865596c9c07294dfab51c"),
+                            Some("89c39edfdfae2949f6806e4a315c0c08522238b7"),
+                            Some("3.13.7"),
+                        ) | (
+                            Some("3.50.4"),
+                            Some("fd84ba6db81a704a5cc59ea539c3ecc244c930b3"),
+                            Some("9cd60c2018612c4602571f959abc20236181c996"),
+                            Some("3.14.4"),
+                        )
+                    ),
+                "host Dart plugins need an SDK verified for stock test behavior"
+            );
+            let bundled_dart = fs::read_to_string(&versions[1])
+                .context("reading the bundled Dart SDK version for host plugins")?;
+            ensure!(
+                version["dartSdkVersion"].as_str() == Some(bundled_dart.trim()),
+                "bundled Dart SDK version does not match the verified Flutter SDK"
+            );
+        }
         let defines = [
             ("FLUTTER_VERSION", "frameworkVersion"),
             ("FLUTTER_CHANNEL", "channel"),
