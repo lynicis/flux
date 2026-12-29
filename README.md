@@ -35,14 +35,14 @@ npx skills add lynicis/flux
 
 ## Benchmark
 
-![Terminal replay of dependency and dashboard widget test benchmarks on garage-app](assets/benchmark.gif)
-
-Measured on `garage-app` at `bcb58941007` using an Apple M5 (16 GB RAM, macOS
-27.3), a Flux 0.2.1 release build (`2a87290`), Flutter 3.50.3, and Dart 3.14.3.
-Each command ran five times after an untimed warmup, with the order reversed
-on alternating rounds.
+![Flux 0.2.1 terminal replay on garage-app](assets/benchmark.gif)
 
 ### Benchmarking `flux get`
+
+Measured on `garage-app` at `bcb58941007` using an Apple M5 (16 GB RAM, macOS
+27.3), Flux 0.2.1 (`2a87290`), Flutter 3.50.3, and Dart 3.14.3. Each command
+ran five times after an untimed warmup, with the order reversed on
+alternating rounds.
 
 The app's lockfile contains 210 direct and transitive dependencies: 202 from
 pub.dev and 8 bundled with the Flutter SDK. An empty pub cache would mean
@@ -68,17 +68,26 @@ unlocked dependency solve.
 
 ### Benchmarking `flux test`
 
-Both commands ran the 67 tests in `test/ui/features/dashboard/widgets/`
-after dependencies had been installed. All 67 passed on every run.
+Measured on `garage-app` at `8bb755f7f1e` using Flux 0.3.0 (`2cafe790`),
+Flutter 3.50.4, and Dart 3.14.4 on an Apple M5 (16 GB RAM, macOS 27.3.1).
+These are end-to-end medians with each runner's default concurrency and
+dependencies installed. Run order alternated within each set of pairs.
+Warm rows use ten measured pairs after one untimed warmup. Cold rows use
+three measured pairs with fresh test build caches.
 
-| Command                |  Median |    Best |
-| ---------------------- | ------: | ------: |
-| `flutter test --no-pub` | 12.86 s |  9.62 s |
-| `flux test`            | 15.93 s | 10.51 s |
+| Workload | `flutter test --no-pub` | `flux test` | Speedup |
+| --- | ---: | ---: | ---: |
+| Single suite, warm | 1.80 s | 0.76 s | 2.37× |
+| Single suite after a test file edit | 1.85 s | 0.87 s | 2.13× |
+| Single suite after a library edit | 1.87 s | 0.89 s | 2.11× |
+| Dashboard widgets (12 suites), warm | 7.61 s | 6.64 s | 1.15× |
+| Full project (145 suites), warm | 49.06 s | 37.74 s | 1.30× |
+| Single suite, cold | 7.60 s | 5.04 s | 1.51× |
+| Dashboard widgets (12 suites), cold | 13.12 s | 11.21 s | 1.17× |
 
-`flux test` delegates to the same Flutter runner. Individual runs ranged
-from 9.62 s to 21.57 s, so the median difference does not isolate the
-wrapper's overhead.
+Across all 224 measured pairs, including equal-worker and stateless runs
+not shown here, Flux matched the independent Flutter test results without
+delegating. The timings are specific to this macOS host and workload.
 
 ### Quick start
 
@@ -153,17 +162,21 @@ SDK, and the required packages must already be available locally.
 Flux recognizes Flutter projects by their Flutter SDK dependencies, Flutter
 environment constraint, or `flutter:` section in `pubspec.yaml`. It also
 checks transitive Flutter requirements in `pubspec.lock` and local path
-dependencies. It runs `flutter test --no-pub` from the project root using
-`FLUTTER_ROOT` or `flutter` on `PATH`. It accepts valid package metadata from
-Flux or the SDK. If the metadata is missing or outdated, run `flux get` to
-repair it; testing never rewrites the package graph or configuration.
-Flutter receives options and targets in order, relative to the project root.
-Flux controls (`--flutter`, `--no-cache`, `--no-daemon`, `-v`/`--verbose`,
-and `-C`/`--directory`) are not forwarded. `--flutter` explicitly selects
-the default Flutter runner; the cache and daemon controls have no effect
-on delegated runs. Use `--option=value` for a Flutter value that looks like a
-Flux control. Dependency installation stays off even if `--pub` is supplied.
-Flutter's output and exit status pass through unchanged. Press Ctrl+C to cancel.
+dependencies. Using `FLUTTER_ROOT` or `flutter` on `PATH`, Flux runs eligible
+Flutter tests directly with a compiler daemon and a reusable kernel cache.
+In CI it uses the cache without starting a daemon. It accepts valid package
+metadata from Flux or the SDK. If the metadata is missing or outdated, run
+`flux get` to repair it; testing never rewrites the package graph or
+configuration.
+
+If the project, SDK, or arguments aren't supported by the direct runner,
+Flux can fall back to `flutter test --no-pub` before tests start. Pass
+`--flutter` to force that route, `--no-daemon` to run directly without the
+daemon, or `--no-cache` to bypass the direct runner's caches. When delegating,
+Flux preserves the order of Flutter arguments and passes through Flutter's
+output and exit status. Flux options are not forwarded, and dependency
+installation stays off even if `--pub` is supplied. Use `--option=value`
+for a Flutter value that looks like a Flux option. Press Ctrl+C to cancel.
 
 ### Standalone Dart tests
 
@@ -289,12 +302,14 @@ to `cmd /C`.
 
 ### Reproducing the benchmarks
 
-For the app results above, build Flux with `cargo build --locked --release`
-and use disposable copies of the stated `garage-app` revision. Use the same
-populated `PUB_CACHE` for both tools and keep the original `pubspec.lock`.
-Warm each command before collecting samples. Prepare the test copy with
-`flutter pub get` in the app root and in `widgetbook/`, then pass
-`test/ui/features/dashboard/widgets/` to both test commands.
+For the app results above, build the stated Flux revision with
+`cargo build --locked --release` and use separate disposable copies of the
+matching `garage-app` revision. Use the same populated `PUB_CACHE` and keep
+the original `pubspec.lock`. For the test comparison, prepare each copy
+with `flutter pub get --offline --enforce-lockfile`. Alternate
+`flutter test --no-pub` and `flux test` on the same selection; keep build
+caches for warm runs and use fresh build caches for cold runs. Compare the
+test outcomes before comparing timings.
 
 For a self-contained comparison, run the separate [dependency fixture](tests/benchmark.rs)
 and [test-runner fixtures](tests/test_benchmark.rs) with Flutter on `PATH` and
@@ -305,8 +320,8 @@ cargo test --locked --release --test benchmark --test test_benchmark -- --ignore
 ```
 
 Set `FLUX_BENCHMARK_RUNS=20` for more fixture samples. The
-[asciinema replay](assets/benchmark.cast) shows the saved `garage-app`
-measurements from the tables above.
+[asciinema replay](assets/benchmark.cast) shows the earlier Flux 0.2.1
+measurements.
 
 ## Limitations
 
