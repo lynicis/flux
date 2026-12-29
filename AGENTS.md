@@ -53,3 +53,17 @@ cargo test --all-targets --locked
 - Add inline `#[cfg(test)]` regressions for behavior changes. Prefer `FakeProvider`, temporary directories, and loopback HTTP over live pub.dev. Run `cargo test --locked resolver::tests` or `cargo test --locked --test upgrade` for focused checks.
 - Follow `tests/upgrade.rs` for end-to-end coverage: run Cargo’s built `flux` with a fake SDK and isolated caches; keep loopback requests out of proxies. CI tests Linux, macOS, and Windows and has no configured coverage threshold.
 - The advisory benchmark needs `flutter` on `PATH` and pub.dev access: `cargo test --release --test benchmark -- --ignored --nocapture`. It is skipped by the normal test run.
+
+## Agent skills
+
+### Issue tracker
+
+Local markdown files under `.scratch/<feature>/`. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default canonical labels (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `docs/agents/domain.md`.

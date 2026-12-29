@@ -46,7 +46,7 @@ jobs:
         with:
           key: flutter-hermetic
           save-if: ${{ github.ref == 'refs/heads/master' }}
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Deterministic SDK, lifecycle, clock and graph checks
@@ -58,7 +58,7 @@ jobs:
           exit $LASTEXITCODE
       - name: Retain hermetic release receipts
         if: always() && inputs.release-checks
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: flutter-qualification-hermetic-${{ matrix.os }}
           path: ${{ runner.temp }}/flutter-hermetic-evidence
@@ -83,7 +83,7 @@ jobs:
         with:
           key: flutter-live
           save-if: ${{ github.ref == 'refs/heads/master' }}
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - uses: ./.github/actions/flutter-runner-sdk
@@ -97,7 +97,7 @@ jobs:
           exit $LASTEXITCODE
       - name: Retain public fixture evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ inputs.release-checks && 'flutter-qualification-live' || 'flutter-runner-evidence' }}-${{ matrix.os }}-${{ env.PINNED_FLUTTER }}
           path: ${{ runner.temp }}/flutter-runner-evidence

@@ -55,7 +55,7 @@ jobs:
           New-Item -ItemType Directory $env:FLUX_QUALIFICATION_OUT | Out-Null
           cargo test --release --locked --test flutter_test daemon::release_races::daemon_release_randomized -- --ignored --exact
           exit $LASTEXITCODE
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: flutter-qualification-races-${{ matrix.os }}
@@ -85,7 +85,7 @@ jobs:
           evidence: ${{ runner.temp }}/flutter-benchmark-evidence
       - name: Compare independent paired invocations of the release CLI
         run: cargo test --release --locked --test test_benchmark flutter_runner_public_qualification -- --ignored --exact
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: flutter-qualification-public-${{ matrix.os }}
@@ -102,19 +102,19 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Test the evidence validator
         run: python .github/scripts/flutter_runner_qualification_test.py
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         continue-on-error: true
         with:
           pattern: flutter-qualification-*
           path: qualification-evidence
       - name: Write public report
         run: python .github/scripts/flutter_runner_qualification.py validate qualification-evidence --commit "$GITHUB_SHA" --summary qualification-report/report.md --public-only
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: flutter-qualification-public-report
