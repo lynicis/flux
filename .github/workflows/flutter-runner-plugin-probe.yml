@@ -1,0 +1,45 @@
+name: Flutter runner Dart plugin parity probe
+
+on:
+  push:
+    branches: ['qualification/dart-plugin-probe']
+
+permissions:
+  contents: read
+
+env:
+  FLUX_DEV_FLUTTER_RUNNER: '1'
+  NO_PROXY: 127.0.0.1,localhost
+  FLUTTER_SUPPRESS_ANALYTICS: 'true'
+
+jobs:
+  parity:
+    name: Host Dart plugin (${{ matrix.os }}, Flutter ${{ matrix.flutter }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        flutter: ['3.50.4', '3.47.9']
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: flutter-live
+          save-if: false
+      - uses: ./.github/actions/flutter-runner-sdk
+        with:
+          flutter-version: ${{ matrix.flutter }}
+          evidence: ${{ runner.temp }}/flutter-plugin-evidence
+      - name: Compare independent stock and direct plugin behavior
+        run: cargo test --release --locked --test flutter_test plugins::direct_live_host_dart_plugin_matches_stock -- --ignored --exact --nocapture
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: flutter-plugin-probe-${{ matrix.os }}-${{ matrix.flutter }}
+          path: ${{ runner.temp }}/flutter-plugin-evidence
+          if-no-files-found: error
