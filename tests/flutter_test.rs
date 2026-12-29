@@ -17,6 +17,8 @@ mod live;
 mod oracle;
 #[path = "fixtures/flutter_runner/parity.rs"]
 mod parity;
+#[path = "fixtures/flutter_runner/plugins.rs"]
+mod plugins;
 #[path = "fixtures/flutter_runner/qualification_hooks.rs"]
 mod release_hooks;
 use parity::Execution;
