@@ -10,6 +10,8 @@ Flux resolves dependencies directly against pub.dev without running `flutter pub
 It shares the pub cache and writes a pub-compatible `pubspec.lock` and
 `.dart_tool/package_config.json`. It also runs named project scripts and tests.
 
+[flux-blood](https://github.com/lynicis/flux-blood) is a port of Flux written in Blood.
+
 > Flux is pre-1.0; releases may introduce breaking changes. See the
 > [changelog](CHANGELOG.md). Use `flutter pub` or `dart pub` for
 > [workspaces and publishing](#limitations).
